@@ -2569,7 +2569,12 @@ impl LighterExecutionClient {
             spawn_order_probe(&pending, probe_context, false);
 
             if let Err(e) = ws_client
-                .send_tx_on_connection(LighterTxType::ModifyOrder as u8, tx_info, connection_epoch)
+                .send_tx_on_connection(
+                    LighterTxType::ModifyOrder as u8,
+                    tx_info,
+                    Some(&pending.tx_hash),
+                    connection_epoch,
+                )
                 .await
             {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
@@ -2892,13 +2897,14 @@ impl LighterExecutionClient {
                 submitted_at: clock.get_time_ns(),
                 nonce: captured_nonce,
                 api_key_index: captured_api_key_index,
-                tx_hash: captured_tx_hash,
+                tx_hash: captured_tx_hash.clone(),
             });
 
             if let Err(e) = ws_client
                 .send_tx_on_connection(
                     LighterTxType::UpdateLeverage as u8,
                     tx_info,
+                    Some(&captured_tx_hash),
                     connection_epoch,
                 )
                 .await
@@ -3539,7 +3545,10 @@ impl FanoutDispatchContext {
 
                 rollback_guard.disarm();
                 let response = ws_client.send_tx_on_connection(
-                    LighterTxType::CancelAllOrders as u8, tx_info, connection_epoch,
+                    LighterTxType::CancelAllOrders as u8,
+                    tx_info,
+                    Some(&dispatched_hash),
+                    connection_epoch,
                 ).await;
 
                 if let Err(e) = &response {
@@ -4003,13 +4012,18 @@ impl FanoutDispatchContext {
             submitted_at: self.clock.get_time_ns(),
             nonce,
             api_key_index,
-            tx_hash,
+            tx_hash: tx_hash.clone(),
         });
 
         CreateSendTrace::mark(&mut trace, CreateSendMark::WsCall);
         let ws_result = self
             .ws_client
-            .send_tx_on_connection(LighterTxType::CreateOrder as u8, tx_info, connection_epoch)
+            .send_tx_on_connection(
+                LighterTxType::CreateOrder as u8,
+                tx_info,
+                Some(&tx_hash),
+                connection_epoch,
+            )
             .await;
         // This is when the adapter observes the writer result, not the physical wire time.
         let observation = trace.as_ref().map(|trace| CreateSendReturn {
@@ -4169,6 +4183,7 @@ impl FanoutDispatchContext {
             .send_tx_on_connection(
                 LighterTxType::CancelOrder as u8,
                 prepared.tx_info.clone(),
+                Some(&prepared.tx_hash),
                 connection_epoch,
             )
             .await;
