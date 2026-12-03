@@ -342,6 +342,7 @@ impl StreamingConfig {
         instrument_types = None,
         record_filters = None,
         params = None,
+        max_file_size = None,
     ))]
     fn py_new(
         writer_path: String,
@@ -358,6 +359,7 @@ impl StreamingConfig {
         instrument_types: Option<&Bound<'_, PyAny>>,
         record_filters: Option<&Bound<'_, PyAny>>,
         params: Option<Py<PyDict>>,
+        max_file_size: Option<u64>,
     ) -> pyo3::PyResult<Self> {
         let mut config = Self::new(
             writer_path,
@@ -366,6 +368,7 @@ impl StreamingConfig {
             replace_existing,
             rotation_config.map_or(RotationConfig::NoRotation, Into::into),
         );
+        config.max_file_size = max_file_size;
         config.promotion_interval_ms = promotion_interval_ms;
         config.promote_on_close = promote_on_close;
         config.delete_feather_after_promotion = delete_feather_after_promotion;
@@ -413,6 +416,11 @@ impl StreamingConfig {
     #[getter]
     fn rotation_config(&self) -> PyRotationConfig {
         self.rotation_config.clone().into()
+    }
+
+    #[getter]
+    const fn max_file_size(&self) -> Option<u64> {
+        self.max_file_size
     }
 
     #[getter]

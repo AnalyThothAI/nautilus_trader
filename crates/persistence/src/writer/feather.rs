@@ -349,6 +349,7 @@ impl FeatherFile {
         path: &Path,
         schema: &Schema,
         rotation_config: &RotationConfig,
+        max_file_size: Option<u64>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let partial_path = path.with_extension(FEATHER_PARTIAL_EXTENSION);
         if let Some(parent) = path.parent() {
@@ -370,9 +371,12 @@ impl FeatherFile {
 
         let writer = StreamWriter::try_new(CountingWriter::new(BufWriter::new(file)), schema)?;
 
+        // The writer's size cap applies under every policy; under `Size` the smaller limit wins
         let max_size = match rotation_config {
-            RotationConfig::Size { max_size } => Some(*max_size),
-            _ => None,
+            RotationConfig::Size { max_size } => {
+                Some(max_file_size.map_or(*max_size, |cap| cap.min(*max_size)))
+            }
+            _ => max_file_size,
         };
 
         Ok(Self {
@@ -546,6 +550,8 @@ pub struct FeatherWriter {
     path_sequences: HashMap<CatalogDataType, (UnixNanos, u64)>,
     sealed_tx: Option<Sender<PathBuf>>,
     next_rotation_times: HashMap<FileWriterPath, UnixNanos>,
+    /// Largest file in bytes under any `rotation_config` (see [`Self::with_max_file_size`]).
+    max_file_size: Option<u64>,
     flush_interval_ms: u64,
     last_flush_ns: UnixNanos,
     pending_write_error: Option<String>,
@@ -574,10 +580,21 @@ impl FeatherWriter {
             path_sequences: HashMap::new(),
             sealed_tx: None,
             next_rotation_times: HashMap::new(),
+            max_file_size: None,
             flush_interval_ms,
             last_flush_ns,
             pending_write_error: None,
         }
+    }
+
+    /// Caps every file at `max_file_size` bytes on top of the rotation policy: a file that reaches
+    /// the cap rotates before the next row with a later `ts_init`, as `RotationConfig::Size` does,
+    /// and a scheduled or interval rotation still happens when due. Promotion holds a multiple of
+    /// one file in memory, so the cap bounds it whatever the data rate.
+    #[must_use]
+    pub const fn with_max_file_size(mut self, max_file_size: Option<u64>) -> Self {
+        self.max_file_size = max_file_size;
+        self
     }
 
     /// Sets typed record-family filter for subsequent writes.
@@ -777,7 +794,12 @@ impl FeatherWriter {
         self.seal_file(&path)?;
 
         let path = self.reserve_writer_path(data_type);
-        let file = FeatherFile::create(&path.path, &schema, &self.rotation_config)?;
+        let file = FeatherFile::create(
+            &path.path,
+            &schema,
+            &self.rotation_config,
+            self.max_file_size,
+        )?;
         self.writers.insert(path.clone(), file);
         // This row is the new file's first: it sets the file's next rotation
         self.scheduled_rotation_due(&path, ts_init);
@@ -951,7 +973,12 @@ impl FeatherWriter {
             &T::get_schema(Some(metadata)),
         ));
 
-        let file = FeatherFile::create(&path.path, &schema, &self.rotation_config)?;
+        let file = FeatherFile::create(
+            &path.path,
+            &schema,
+            &self.rotation_config,
+            self.max_file_size,
+        )?;
         self.writers.insert(path, file);
         Ok(())
     }
@@ -975,8 +1002,13 @@ impl FeatherWriter {
         let schema =
             Self::schema_with_delta_staging_columns(&schema_with_identifier_column(&schema));
 
-        let file = FeatherFile::create(&path.path, &schema, &self.rotation_config)
-            .map_err(|e| format!("Failed to create Feather file for custom {type_name}: {e}"))?;
+        let file = FeatherFile::create(
+            &path.path,
+            &schema,
+            &self.rotation_config,
+            self.max_file_size,
+        )
+        .map_err(|e| format!("Failed to create Feather file for custom {type_name}: {e}"))?;
         self.writers.insert(path, file);
         Ok(())
     }
@@ -2361,6 +2393,71 @@ mod tests {
         );
     }
 
+    // The cap rotates under every policy as `Size` does, before the next later `ts_init`
+    #[rstest]
+    #[case::scheduled(RotationConfig::ScheduledDates {
+        interval_ns: 3_600_000_000_000,
+        rotation_time: UnixNanos::default(),
+        rotation_timezone: jiff::tz::TimeZone::UTC,
+    })]
+    #[case::interval(RotationConfig::Interval { interval_ns: 3_600_000_000_000 })]
+    #[case::larger_size(RotationConfig::Size { max_size: u64::MAX })]
+    #[case::no_rotation(RotationConfig::NoRotation)]
+    fn a_file_size_cap_rotates_between_ts_inits_under_any_policy(
+        #[case] rotation_config: RotationConfig,
+    ) {
+        let temp_dir = TempDir::new().unwrap();
+
+        let mut writer = FeatherWriter::new(
+            temp_dir.path().to_path_buf(),
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            rotation_config,
+            None,
+            None,
+        )
+        .with_max_file_size(Some(1));
+
+        for ts in [1, 1, 2, 2, 3] {
+            writer.write(quote_at(ts)).unwrap();
+        }
+        writer.close().unwrap();
+
+        assert_eq!(
+            sealed_timestamps(temp_dir.path()),
+            vec![vec![1, 1], vec![2, 2], vec![3]]
+        );
+    }
+
+    #[rstest]
+    fn a_scheduled_boundary_rotates_under_a_file_size_cap() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let mut writer = FeatherWriter::new(
+            temp_dir.path().to_path_buf(),
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            RotationConfig::ScheduledDates {
+                interval_ns: 3_600_000_000_000,
+                rotation_time: UnixNanos::default(),
+                rotation_timezone: jiff::tz::TimeZone::UTC,
+            },
+            None,
+            None,
+        )
+        .with_max_file_size(Some(u64::MAX));
+
+        // 2026-11-07 17:47:15 UTC, then two rows at 18:14:41.380125727 UTC
+        let (before, after) = (1_794_073_635_000_000_000_u64, 1_794_075_281_380_125_727_u64);
+        for ts in [before, after, after] {
+            writer.write(quote_at(ts)).unwrap();
+        }
+        writer.close().unwrap();
+
+        assert_eq!(
+            sealed_timestamps(temp_dir.path()),
+            vec![vec![before], vec![after, after]]
+        );
+    }
+
     #[rstest]
     #[case::modify(true)]
     #[case::cancel(false)]
@@ -2492,7 +2589,8 @@ mod tests {
 
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("quotes.feather");
-        let mut file = FeatherFile::create(&path, &schema, &RotationConfig::NoRotation).unwrap();
+        let mut file =
+            FeatherFile::create(&path, &schema, &RotationConfig::NoRotation, None).unwrap();
         file.write_record_batch(&batch).unwrap();
         file.seal().unwrap();
 

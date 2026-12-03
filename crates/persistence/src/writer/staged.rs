@@ -348,11 +348,16 @@ impl<B> StagedFeatherWriter<B>
 where
     B: StagedPromotionBackend,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments describe one staged writer's storage, session and Feather options"
+    )]
     pub(crate) fn new(
         storage: StorageBackend,
         source: &FeatherSessionSource,
         clock: WriterClock,
         rotation_config: RotationConfig,
+        max_file_size: Option<u64>,
         included_types: Option<HashSet<CatalogDataType>>,
         flush_interval_ms: Option<u64>,
         record_filter: Option<WriterRecordFilter>,
@@ -369,7 +374,8 @@ where
             included_types,
             flush_interval_ms,
         )
-        .with_record_filter(record_filter);
+        .with_record_filter(record_filter)
+        .with_max_file_size(max_file_size);
         let last_promotion_ns = clock.timestamp_ns();
 
         let (error_tx, pending_errors) = mpsc::channel();
@@ -784,6 +790,7 @@ mod tests {
             WriterClock::Live,
             RotationConfig::Size { max_size: 1 },
             None,
+            None,
             Some(0),
             None,
         )
@@ -921,6 +928,7 @@ mod tests {
             WriterClock::Test(Arc::new(AtomicU64::new(0))),
             RotationConfig::Size { max_size: 1 },
             None,
+            None,
             Some(0),
             None,
         )
@@ -1000,6 +1008,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -1035,6 +1044,7 @@ mod tests {
             &source,
             WriterClock::Test(Arc::new(AtomicU64::new(0))),
             RotationConfig::NoRotation,
+            None,
             None,
             Some(0),
             None,

@@ -500,6 +500,11 @@ pub struct StreamingConfig {
     pub replace_existing: bool,
     /// Rotation configuration.
     pub rotation_config: RotationConfig,
+    /// Largest Feather file in bytes, under any `rotation_config`: a file that reaches it rotates
+    /// before the next row with a later `ts_init`, never between rows sharing one. Promotion
+    /// converts one file at a time and holds a multiple of it in memory, so the cap bounds
+    /// promotion memory whatever the data rate. Omit to rotate by `rotation_config` alone.
+    pub max_file_size: Option<u64>,
     /// Interval in milliseconds for promoting sealed files into `catalog`; omit for no interval.
     pub promotion_interval_ms: Option<u64>,
     /// Whether closing the writer promotes remaining files into `catalog`.
@@ -555,6 +560,7 @@ impl StreamingConfig {
             flush_interval_ms,
             replace_existing,
             rotation_config,
+            max_file_size: None,
             promotion_interval_ms: None,
             promote_on_close: default_promote_on_close(),
             delete_feather_after_promotion: false,
@@ -600,6 +606,16 @@ impl StreamingConfig {
             ),
         );
         errors.collect(self.rotation_config.validate());
+
+        if let Some(max_file_size) = self.max_file_size {
+            errors.check(
+                max_file_size > 0,
+                ConfigError::range(
+                    "max_file_size",
+                    "must be a positive number of bytes; omit the field for no size cap",
+                ),
+            );
+        }
 
         if let Some(promotion_interval_ms) = self.promotion_interval_ms {
             errors.check(
@@ -1123,6 +1139,16 @@ read_only = true
 
         assert!(
             matches!(config.validate(), Err(ConfigError::Range { field, .. }) if field == "promotion_interval_ms")
+        );
+    }
+
+    #[rstest]
+    fn streaming_config_zero_max_file_size_rejected() {
+        let mut config = streaming_config(Some(local_catalog()));
+        config.max_file_size = Some(0);
+
+        assert!(
+            matches!(config.validate(), Err(ConfigError::Range { field, .. }) if field == "max_file_size")
         );
     }
 
