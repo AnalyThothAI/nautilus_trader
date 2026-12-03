@@ -214,7 +214,6 @@ impl NautilusKernel {
             .map(DataCatalogConfig::connect_config);
         let mut connect = WriterConnectConfig::new(&uri, catalog);
         connect.rotation_config = config.rotation_config.to_writer_rotation_config()?;
-        connect.max_file_size = config.max_file_size;
         connect.flush_interval_ms = Some(config.flush_interval_ms);
         connect.params.clone_from(&config.params);
         connect.record_filter = Self::writer_record_filter(config);

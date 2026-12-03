@@ -115,8 +115,7 @@ fn register_builtin_writer_factories(registry: &mut writer_factory::WriterFactor
                         None,
                         config.flush_interval_ms,
                     )
-                    .with_record_filter(config.record_filter.clone())
-                    .with_max_file_size(config.max_file_size),
+                    .with_record_filter(config.record_filter.clone()),
                 ) as writer_traits::StreamingDataSink)
             },
         ),

@@ -57,8 +57,6 @@ pub struct WriterConnectConfig {
     pub catalog: Option<CatalogConnectConfig>,
     /// Rotation settings used by built-in streaming writer backends.
     pub rotation_config: RotationConfig,
-    /// Largest Feather file in bytes under any rotation setting (`StreamingConfig::max_file_size`).
-    pub max_file_size: Option<u64>,
     /// Optional automatic flush interval in milliseconds.
     pub flush_interval_ms: Option<u64>,
     /// Optional record-family and identifier filter.
@@ -83,7 +81,6 @@ impl WriterConnectConfig {
             uri: uri.into(),
             catalog,
             rotation_config: RotationConfig::NoRotation,
-            max_file_size: None,
             flush_interval_ms: None,
             record_filter: None,
             promotion_interval_ms: None,

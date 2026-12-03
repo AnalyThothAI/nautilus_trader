@@ -122,7 +122,6 @@ impl ParquetWriter {
             &source,
             clock,
             config.rotation_config.clone(),
-            config.max_file_size,
             None,
             config.flush_interval_ms,
             config.record_filter.clone(),
