@@ -35,7 +35,7 @@ use std::{
     rc::Rc,
 };
 
-use ahash::AHashSet;
+use ahash::AHashSet; // dst-ok: membership lookup only
 use indexmap::{IndexMap, IndexSet};
 use jiff::SignedDuration;
 use nautilus_common::{
@@ -145,7 +145,7 @@ pub struct OrderMatchingEngine {
     ask_consumption: IndexMap<PriceRaw, (QuantityRaw, QuantityRaw)>,
     bid_touch: TouchObservation,
     ask_touch: TouchObservation,
-    unconsumed_trade_ids: AHashSet<TradeId>,
+    unconsumed_trade_ids: AHashSet<TradeId>, // dst-ok: only queried by trade ID
     queue_pending: IndexMap<ClientOrderId, PriceRaw>,
     queue_ahead_orders: IndexMap<ClientOrderId, IndexMap<OrderId, QuantityRaw>>,
     queue_ahead_total: IndexMap<ClientOrderId, (PriceRaw, QuantityRaw)>,
@@ -248,7 +248,7 @@ impl OrderMatchingEngine {
             ask_consumption: IndexMap::new(),
             bid_touch: TouchObservation::default(),
             ask_touch: TouchObservation::default(),
-            unconsumed_trade_ids: AHashSet::new(),
+            unconsumed_trade_ids: AHashSet::new(), // dst-ok: empty membership filter
             queue_pending: IndexMap::new(),
             queue_ahead_orders: IndexMap::new(),
             queue_ahead_total: IndexMap::new(),
@@ -328,7 +328,10 @@ impl OrderMatchingEngine {
     /// the liquidity it took already consumed. Such a print still updates the last price and
     /// drives trade execution; a simulated fill of that liquidity consumes it as usual. The set
     /// replaces any previous one and survives [`Self::reset`], like the config.
-    pub fn set_unconsumed_trade_ids(&mut self, trade_ids: AHashSet<TradeId>) {
+    pub fn set_unconsumed_trade_ids(
+        &mut self,
+        trade_ids: AHashSet<TradeId>, // dst-ok: stores the membership filter supplied by the venue
+    ) {
         self.unconsumed_trade_ids = trade_ids;
     }
 
