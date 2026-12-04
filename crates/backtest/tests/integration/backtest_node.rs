@@ -2920,6 +2920,7 @@ fn test_run_streams_custom_data_interleaved_with_quotes(
         DeliveredEvent::Quote(UnixNanos::from(quote_ts[2])),
         DeliveredEvent::CustomData(UnixNanos::from(custom_ts[2])),
     ];
+
     if custom_first {
         expected.swap(2, 3);
     }
