@@ -41,7 +41,11 @@ use nautilus_live::book::{
     recovery::{BookRecoveryOutcome, BookRecoveryState},
     snapshot::{PendingSnapshot, SnapshotGate},
 };
-use nautilus_model::{identifiers::AccountId, instruments::InstrumentAny, types::Currency};
+use nautilus_model::{
+    identifiers::AccountId,
+    instruments::{Instrument, InstrumentAny},
+    types::Currency,
+};
 use nautilus_network::{
     RECONNECTED,
     error::SendError,
@@ -1883,12 +1887,21 @@ impl FeedHandler {
 
         match parse_ws_quote_tick(ticker, instrument.value(), timestamp, ts_init) {
             Ok(Some(quote)) => vec![NautilusWsMessage::Quote(quote)],
-            Ok(None) => {
-                log::debug!(
-                    "Skipping Lighter ticker for market_index={market_index}: one-sided book",
-                );
-                Vec::new()
-            }
+            Ok(None) => match crate::common::parse::parse_millis_to_nanos(timestamp) {
+                Ok(ts_event) => vec![NautilusWsMessage::QuoteUnavailable(
+                    crate::data_types::LighterQuoteUnavailable {
+                        instrument_id: instrument.id(),
+                        ts_event,
+                        ts_init,
+                    },
+                )],
+                Err(e) => {
+                    log::error!(
+                        "Invalid Lighter ticker timestamp for market_index={market_index}: {e}"
+                    );
+                    Vec::new()
+                }
+            },
             Err(e) => {
                 log::error!("Error parsing Lighter ticker frame: {e}");
                 Vec::new()

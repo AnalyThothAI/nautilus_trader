@@ -128,6 +128,10 @@ impl LighterDataClient {
     ///
     /// Returns an error if the proxy URL is invalid or the HTTP client fails to initialize.
     pub fn new(client_id: ClientId, config: LighterDataClientConfig) -> anyhow::Result<Self> {
+        #[cfg(feature = "arrow")]
+        nautilus_serialization::ensure_custom_data_registered::<
+            crate::data_types::LighterQuoteUnavailable,
+        >();
         validate_proxy_url(config.proxy_url.as_ref())?;
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
@@ -447,6 +451,11 @@ impl LighterDataClient {
                                     .send(DataEvent::Data(Data::Quote(quote)))
                                 {
                                     log::error!("Failed to send quote tick: {e}");
+                                }
+                            }
+                            Some(NautilusWsMessage::QuoteUnavailable(event)) => {
+                                if let Err(e) = data_sender.send(DataEvent::Data(Data::Custom(event.into_custom()))) {
+                                    log::error!("Failed to send ticker invalidation: {e}");
                                 }
                             }
                             Some(NautilusWsMessage::Deltas(deltas)) => {
