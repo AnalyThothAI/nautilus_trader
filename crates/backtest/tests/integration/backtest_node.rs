@@ -2963,6 +2963,7 @@ fn test_run_reports_unregistered_custom_data_in_a_populated_family(
     let config = BacktestRunConfig::builder()
         .venues(vec![binance_venue_config()])
         .data(vec![data])
+        .raise_exception(true)
         .maybe_chunk_size(chunk_size)
         .build()
         .unwrap();
