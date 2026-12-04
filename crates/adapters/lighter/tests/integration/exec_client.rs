@@ -79,13 +79,14 @@ use nautilus_common::{
         },
         system::SocketState,
     },
-    msgbus::{MessageBus, set_message_bus},
+    msgbus::{MessageBus, MessagingSwitchboard, set_message_bus},
     testing::wait_until_async,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    execution::submission::{SubmissionRecoveryExhausted, SubmissionRecoverySource},
     manager::{ExecutionManager, ExecutionManagerConfig},
 };
 use nautilus_model::{
@@ -3911,18 +3912,18 @@ async fn test_query_recovers_unanswered_ioc_on_connected_socket(#[case] scenario
     }
 
     if scenario == "retained" {
-        let diagnostic = nautilus_live::execution::submission::SubmissionRecoveryExhausted {
+        let diagnostic = SubmissionRecoveryExhausted {
             trader_id: trader_id(),
             client_id: Some(client_id()),
             strategy_id: strategy_id(),
             instrument_id: eth_perp_id(),
             client_order_id: cloid,
-            source: nautilus_live::execution::submission::SubmissionRecoverySource::Inflight,
+            source: SubmissionRecoverySource::Inflight,
             retry_count: 5,
             ts_event: UnixNanos::default(),
         };
         nautilus_common::msgbus::publish_any(
-            nautilus_common::msgbus::MessagingSwitchboard::submission_recovery_exhausted_topic(),
+            MessagingSwitchboard::submission_recovery_exhausted_topic(),
             &diagnostic,
         );
         assert!(client.retained_iocs.lock().contains(&cloid));
@@ -4370,6 +4371,7 @@ async fn test_native_ioc_position_coverage_before_original_fill(
         None,
         None,
     );
+
     for worker in [false, true] {
         let own = generate_position_status_reports(&client, &scoped, worker).await;
         let all = generate_position_status_reports(&client, &bulk, worker).await;
@@ -4423,6 +4425,7 @@ async fn test_native_ioc_position_coverage_before_original_fill(
     trade["usd_amount"] = json!("4.70546");
     *state.trades_response.lock().await = Some(json!({"code":200,"trades":[trade.clone()]}));
     query_submitted_order(&client, cloid);
+
     for expected in [
         OrderStatus::Accepted,
         OrderStatus::PartiallyFilled,
@@ -4475,6 +4478,7 @@ async fn test_native_ioc_position_coverage_before_original_fill(
         .await
         .is_none()
     );
+
     for worker in [false, true] {
         assert_eq!(
             generate_position_status_reports(&client, &scoped, worker)
