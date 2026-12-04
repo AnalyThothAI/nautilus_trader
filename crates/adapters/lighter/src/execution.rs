@@ -653,6 +653,7 @@ impl LighterExecutionClient {
                 {
                     return;
                 }
+
                 if core
                     .cache()
                     .order_ref(&event.client_order_id)
@@ -1783,6 +1784,7 @@ impl LighterExecutionClient {
                             Some(
                                 NautilusWsMessage::Trades(_)
                                 | NautilusWsMessage::Quote(_)
+                                | NautilusWsMessage::QuoteUnavailable(_)
                                 | NautilusWsMessage::Deltas(_)
                                 | NautilusWsMessage::Depth(_)
                                 | NautilusWsMessage::Bar(_)
@@ -2112,7 +2114,8 @@ impl LighterExecutionClient {
                 order.trigger_price(),
             );
         }
-        if let Err(error) =
+
+        if let Err(e) =
             validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)
         {
             // Lighter accepts a reduce-only market order for the entire remaining position
@@ -2130,8 +2133,9 @@ impl LighterExecutionClient {
                             && p.quantity == order.quantity()
                             && order.would_reduce_only(p.side, p.quantity)
                     });
+
             if !full_exit {
-                return Err(error);
+                return Err(e);
             }
         }
 
@@ -4091,6 +4095,7 @@ impl FanoutDispatchContext {
             utc_ns: CreateSendTrace::utc_ns(),
             ok: ws_result.is_ok(),
         });
+
         if let Err(e) = ws_result {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
             let reason = command_failure_reason(&failure);
@@ -4115,6 +4120,7 @@ impl FanoutDispatchContext {
             }
         }
         send_reservation.release();
+
         if let (Some(trace), Some(observation)) = (trace, observation) {
             trace.emit(
                 client_order_id,
@@ -8249,11 +8255,13 @@ impl LighterExecutionClient {
             })
             .collect();
         drop(cache);
+
         if probes.is_empty() {
             return;
         }
         self.spawn_task("retained IOC recovery", async move {
             let _guard = guard;
+
             for probe in probes {
                 let cmd = QueryOrder::new(
                     probe.order.trader_id(), None, probe.order.strategy_id(),
@@ -9448,9 +9456,11 @@ async fn query_unanswered_create(
             && identity.client_order_index == probe.client_order_index
             && identity.instrument_id == cmd.instrument_id
     });
+
     if identity.signed_ioc().is_some() && !signed_matches {
         return Ok(());
     }
+
     if !signed_matches
         && !context.dispatch.create_submission_is_pending(
             &cmd.client_order_id,
@@ -9541,6 +9551,7 @@ async fn query_unanswered_create(
             .lock()
             .get(&cmd.client_order_id)
             .is_some_and(|terminal| terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS);
+
         if exhausted {
             tokio::time::timeout(
                 TERMINAL_RECOVERY_TIMEOUT,

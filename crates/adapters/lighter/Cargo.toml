@@ -21,6 +21,7 @@ crate-type = ["rlib"]
 
 [features]
 default = ["high-precision"]
+arrow = ["dep:arrow", "dep:nautilus-serialization"]
 fuzz = ["nautilus-live/fuzz"]
 examples = [
   "dep:serde_urlencoded",
@@ -48,13 +49,17 @@ python = [
   "pyo3-async-runtimes",
   "pyo3-stub-gen",
 ]
-high-precision = ["nautilus-model/high-precision"]
+high-precision = [
+  "nautilus-model/high-precision",
+  "nautilus-serialization?/high-precision",
+]
 
 [package.metadata]
 cargo-fuzz = true
 
 [package.metadata.cargo-machete]
 ignored = [
+  "arrow", # Referenced by the arrow_custom_data derive expansion
   "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
 ]
 
@@ -70,6 +75,9 @@ nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
+nautilus-serialization = { workspace = true, features = [
+  "arrow",
+], optional = true }
 nautilus-system = { workspace = true, optional = true }
 
 ahash = { workspace = true }
@@ -98,6 +106,7 @@ url = { workspace = true }
 ustr = { workspace = true }
 zeroize = { workspace = true }
 
+arrow = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
