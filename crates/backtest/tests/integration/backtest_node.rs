@@ -2818,7 +2818,7 @@ fn test_run_streams_custom_data_interleaved_with_quotes(
     #[case] custom_first: bool,
 ) {
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let base_ts = 1_000_000_000u64;
+    let base_ts: u64 = 1_000_000_000;
     ensure_custom_data_registered::<RustTestCustomData>();
 
     let temp_dir = TempDir::new().unwrap();
@@ -2879,7 +2879,7 @@ fn test_run_streams_custom_data_interleaved_with_quotes(
         .data_type(NautilusDataType::Custom {
             type_name: "RustTestCustomData".to_string(),
         })
-        .catalog(DataCatalogConfig::new(catalog_path.clone(), None, None))
+        .catalog(DataCatalogConfig::new(catalog_path, None, None))
         .build()
         .unwrap();
     let data = if custom_first {
