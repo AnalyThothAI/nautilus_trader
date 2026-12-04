@@ -21,6 +21,7 @@ crate-type = ["rlib"]
 
 [features]
 default = ["high-precision"]
+arrow = ["dep:arrow", "dep:nautilus-serialization"]
 fuzz = ["nautilus-live/fuzz"]
 examples = [
   "dep:serde_urlencoded",
@@ -48,7 +49,10 @@ python = [
   "pyo3-async-runtimes",
   "pyo3-stub-gen",
 ]
-high-precision = ["nautilus-model/high-precision"]
+high-precision = [
+  "nautilus-model/high-precision",
+  "nautilus-serialization?/high-precision",
+]
 
 [package.metadata]
 cargo-fuzz = true
@@ -64,6 +68,10 @@ features = ["examples", "high-precision"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+arrow = { workspace = true, optional = true }
+nautilus-serialization = { workspace = true, features = [
+  "arrow",
+], optional = true }
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
 nautilus-execution = { workspace = true }

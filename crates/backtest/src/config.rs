@@ -1003,6 +1003,7 @@ impl BacktestDataConfig {
                     | NautilusDataType::InstrumentStatus
                     | NautilusDataType::InstrumentClose
                     | NautilusDataType::Instrument
+                    | NautilusDataType::Custom { .. }
             ),
             ConfigError::unsupported_value(
                 "data_type",
@@ -1398,6 +1399,7 @@ mod tests {
     #[case(NautilusDataType::OptionGreeks)]
     #[case(NautilusDataType::InstrumentStatus)]
     #[case(NautilusDataType::InstrumentClose)]
+    #[case(NautilusDataType::Custom { type_name: "Signal".to_string() })]
     fn test_data_config_accepts_supported_family(#[case] data_type: NautilusDataType) {
         let config = data_builder!(data_type.clone(), "/tmp/catalog".to_string())
             .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
@@ -1415,23 +1417,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.data_type(), &NautilusDataType::Instrument);
-    }
-
-    #[rstest]
-    #[case(NautilusDataType::Custom { type_name: "Signal".to_string() })]
-    fn test_data_config_rejects_unsupported_family(#[case] data_type: NautilusDataType) {
-        let error = data_builder!(data_type.clone(), "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap_err();
-
-        assert_eq!(
-            error,
-            ConfigError::unsupported_value(
-                "data_type",
-                format!("{data_type} is not supported by BacktestDataConfig"),
-            ),
-        );
     }
 
     macro_rules! minimal_simulated_builder {

@@ -1783,6 +1783,7 @@ impl LighterExecutionClient {
                             Some(
                                 NautilusWsMessage::Trades(_)
                                 | NautilusWsMessage::Quote(_)
+                                | NautilusWsMessage::QuoteUnavailable(_)
                                 | NautilusWsMessage::Deltas(_)
                                 | NautilusWsMessage::Depth(_)
                                 | NautilusWsMessage::Bar(_)
