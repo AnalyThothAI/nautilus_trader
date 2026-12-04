@@ -1827,6 +1827,28 @@ async fn test_ticker_frame_resolves_via_channel_index() {
 }
 
 #[tokio::test]
+async fn test_empty_ticker_invalidates_the_instruments_quote() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let mut frame = load_json("ws_ticker_update.json");
+    frame["ticker"]["a"]["size"] = json!("0");
+    state.enqueue_push(frame).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    harness.client.subscribe_quotes(id).await.unwrap();
+    let event = next_event_within(&mut harness.client, Duration::from_secs(2))
+        .await
+        .unwrap();
+    let NautilusWsMessage::QuoteUnavailable(empty) = event else {
+        panic!("expected ticker invalidation, was {event:?}");
+    };
+    assert_eq!(empty.instrument_id, id);
+    assert_eq!(empty.ts_event.as_u64(), 1_774_883_844_933_000_000);
+    assert_ne!(empty.ts_init.as_u64(), 0);
+    harness.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_market_stats_frame_emits_mark_index_and_funding_updates() {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
@@ -1926,9 +1948,7 @@ async fn test_one_sided_ticker_frame_does_not_emit_quote() {
     let addr = start_ws_server(state.clone()).await;
     let mut harness = ClientHarness::build(addr).await;
 
-    // Lighter emits empty `price`/`size` strings on a side that currently has
-    // no resting orders; the parser must skip the frame rather than error or
-    // emit a malformed Quote.
+    // Empty wire strings invalidate the top without putting a malformed quote in Cache.
     let mut frame = load_json("ws_ticker_update.json");
     frame["ticker"]["b"]["price"] = json!("");
     frame["ticker"]["b"]["size"] = json!("");
@@ -1941,10 +1961,15 @@ async fn test_one_sided_ticker_frame_does_not_emit_quote() {
         .await
         .expect("subscribe_quotes");
 
-    let event = next_event_within(&mut harness.client, Duration::from_millis(300)).await;
+    let event = next_event_within(&mut harness.client, Duration::from_secs(2)).await;
+    assert!(matches!(
+        event,
+        Some(NautilusWsMessage::QuoteUnavailable(_))
+    ));
     assert!(
-        event.is_none(),
-        "one-sided ticker must not emit a Quote event, was {event:?}",
+        next_event_within(&mut harness.client, Duration::from_millis(300))
+            .await
+            .is_none()
     );
 
     harness.client.disconnect().await.expect("disconnect");

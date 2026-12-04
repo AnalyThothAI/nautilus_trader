@@ -348,6 +348,11 @@ See [Funding rates](#funding-rates) for live and historical funding semantics.
 
 `request_quotes` is not implemented: the adapter's REST endpoints provide no timestamped quote snapshot
 or history suitable for `QuoteTick`. Subscribe to WebSocket `ticker` for live best bid and offer data.
+A ticker with a zero price or size on either side publishes an instrument-scoped
+`LighterQuoteUnavailable` on the local custom-data topic. It invalidates the previous two-sided
+quote. The event carries the instrument, venue time, and receipt time. A subsequent complete
+ticker publishes a standard `QuoteTick`. Both observations use the existing ticker subscription.
+Socket-state events report connection changes separately.
 
 `request_book_depth` is not implemented: REST books lack the venue timestamp for `OrderBookDepth.ts_event`.
 Use `subscribe_book_depth` for live depth or `request_book_snapshot` for a REST `OrderBook` snapshot.

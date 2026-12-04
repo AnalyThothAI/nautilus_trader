@@ -64,6 +64,7 @@ pub(crate) const TX_ID_PREFIX: &str = "tx:";
 pub enum NautilusWsMessage {
     Trades(Vec<TradeTick>),
     Quote(QuoteTick),
+    QuoteUnavailable(crate::data_types::LighterQuoteUnavailable),
     Deltas(OrderBookDeltas),
     Depth(Box<OrderBookDepth>),
     Bar(Bar),
