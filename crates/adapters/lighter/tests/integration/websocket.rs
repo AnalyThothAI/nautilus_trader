@@ -1916,9 +1916,7 @@ async fn test_one_sided_ticker_frame_does_not_emit_quote() {
     let addr = start_ws_server(state.clone()).await;
     let mut harness = ClientHarness::build(addr).await;
 
-    // Lighter emits empty `price`/`size` strings on a side that currently has
-    // no resting orders; the parser must skip the frame rather than error or
-    // emit a malformed Quote.
+    // Empty wire strings invalidate the top without putting a malformed quote in Cache.
     let mut frame = load_json("ws_ticker_update.json");
     frame["ticker"]["b"]["price"] = json!("");
     frame["ticker"]["b"]["size"] = json!("");
@@ -1931,10 +1929,15 @@ async fn test_one_sided_ticker_frame_does_not_emit_quote() {
         .await
         .expect("subscribe_quotes");
 
-    let event = next_event_within(&mut harness.client, Duration::from_millis(300)).await;
+    let event = next_event_within(&mut harness.client, Duration::from_secs(2)).await;
+    assert!(matches!(
+        event,
+        Some(NautilusWsMessage::QuoteUnavailable(_))
+    ));
     assert!(
-        event.is_none(),
-        "one-sided ticker must not emit a Quote event, was {event:?}",
+        next_event_within(&mut harness.client, Duration::from_millis(300))
+            .await
+            .is_none()
     );
 
     harness.client.disconnect().await.expect("disconnect");
