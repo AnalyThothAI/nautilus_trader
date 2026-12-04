@@ -988,27 +988,33 @@ impl BacktestDataConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
-        errors.check(
-            matches!(
-                self.data_type,
-                NautilusDataType::OrderBookDelta
-                    | NautilusDataType::OrderBookDepth
-                    | NautilusDataType::QuoteTick
-                    | NautilusDataType::TradeTick
-                    | NautilusDataType::Bar
-                    | NautilusDataType::MarkPriceUpdate
-                    | NautilusDataType::IndexPriceUpdate
-                    | NautilusDataType::FundingRateUpdate
-                    | NautilusDataType::OptionGreeks
-                    | NautilusDataType::InstrumentStatus
-                    | NautilusDataType::InstrumentClose
-                    | NautilusDataType::Instrument
-            ),
-            ConfigError::unsupported_value(
-                "data_type",
-                format!("{} is not supported by BacktestDataConfig", self.data_type),
-            ),
-        );
+        if let NautilusDataType::Custom { type_name } = &self.data_type {
+            if type_name.trim().is_empty() {
+                errors.push(ConfigError::empty_field("data_type.type_name"));
+            }
+        } else {
+            errors.check(
+                matches!(
+                    self.data_type,
+                    NautilusDataType::OrderBookDelta
+                        | NautilusDataType::OrderBookDepth
+                        | NautilusDataType::QuoteTick
+                        | NautilusDataType::TradeTick
+                        | NautilusDataType::Bar
+                        | NautilusDataType::MarkPriceUpdate
+                        | NautilusDataType::IndexPriceUpdate
+                        | NautilusDataType::FundingRateUpdate
+                        | NautilusDataType::OptionGreeks
+                        | NautilusDataType::InstrumentStatus
+                        | NautilusDataType::InstrumentClose
+                        | NautilusDataType::Instrument
+                ),
+                ConfigError::unsupported_value(
+                    "data_type",
+                    format!("{} is not supported by BacktestDataConfig", self.data_type),
+                ),
+            );
+        }
 
         #[cfg(feature = "streaming")]
         {
@@ -1036,7 +1042,7 @@ impl BacktestDataConfig {
                 .is_some_and(|ids| !ids.is_empty())
             || self.bar_types.as_ref().is_some_and(|bars| !bars.is_empty());
         errors.check(
-            has_identifier,
+            has_identifier || matches!(self.data_type, NautilusDataType::Custom { .. }),
             ConfigError::required_one_of(["instrument_id", "instrument_ids", "bar_types"]),
         );
 
@@ -1418,20 +1424,27 @@ mod tests {
     }
 
     #[rstest]
-    #[case(NautilusDataType::Custom { type_name: "Signal".to_string() })]
-    fn test_data_config_rejects_unsupported_family(#[case] data_type: NautilusDataType) {
-        let error = data_builder!(data_type.clone(), "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
+    #[case("")]
+    #[case("  ")]
+    fn test_custom_family_requires_a_nonblank_name(#[case] name: &str) {
+        let kind = NautilusDataType::Custom {
+            type_name: name.to_string(),
+        };
+        let error = data_builder!(kind, "/tmp/catalog".to_string())
             .build()
             .unwrap_err();
+        assert_eq!(error, ConfigError::empty_field("data_type.type_name"));
+    }
 
-        assert_eq!(
-            error,
-            ConfigError::unsupported_value(
-                "data_type",
-                format!("{data_type} is not supported by BacktestDataConfig"),
-            ),
-        );
+    #[rstest]
+    fn test_custom_family_can_query_without_an_instrument() {
+        let kind = NautilusDataType::Custom {
+            type_name: "Signal".to_string(),
+        };
+        let config = data_builder!(kind, "/tmp/catalog".to_string())
+            .build()
+            .unwrap();
+        assert_eq!(config.query_identifiers(), None);
     }
 
     macro_rules! minimal_simulated_builder {
