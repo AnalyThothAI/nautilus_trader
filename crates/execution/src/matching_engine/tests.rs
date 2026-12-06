@@ -10400,3 +10400,14 @@ fn test_queue_decrease_proportional_spreads_cancellations_over_the_level() {
     set_level(&mut engine, OrderSide::Buy, "100.00", "1.000", 6);
     assert!(ahead(&engine, id) <= Quantity::from("1.000").raw());
 }
+
+#[rstest]
+fn test_queue_decrease_proportional_floors_to_the_size_precision() {
+    let (mut engine, _cache, id) = queue_decrease_engine(QueueDecreasePolicy::Proportional);
+    set_level(&mut engine, OrderSide::Buy, "100.00", "30.000", 2);
+    // 1 of 30 cancels: a thirtieth of the 10 ahead is 0.333..., floored to the size precision.
+    set_level(&mut engine, OrderSide::Buy, "100.00", "29.000", 3);
+    let ahead_raw = ahead(&engine, id);
+    assert_eq!(ahead_raw, Quantity::from("9.667").raw());
+    assert_eq!(Quantity::from_raw(ahead_raw, 3), Quantity::from("9.667"));
+}

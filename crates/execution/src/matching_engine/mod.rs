@@ -1154,6 +1154,11 @@ impl OrderMatchingEngine {
             return;
         }
 
+        // Advances floor to the size precision: the estimate stays a representable quantity
+        let scale = QuantityRaw::pow(
+            10,
+            u32::from(FIXED_PRECISION.saturating_sub(self.instrument.size_precision())),
+        );
         let keys = self.take_queue_ids_at_price(price_raw);
 
         for client_order_id in keys.iter().copied() {
@@ -1175,6 +1180,7 @@ impl OrderMatchingEngine {
                 || (ahead_raw as f64 * (cancelled_raw as f64 / base_raw as f64)) as QuantityRaw,
                 |product| product / base_raw,
             );
+            let advance_raw = advance_raw - advance_raw % scale;
             self.reduce_queue_ahead(
                 client_order_id,
                 price_raw,
