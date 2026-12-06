@@ -108,10 +108,25 @@ the latest snapshot does not contain.
 Use the two feeds with care:
 
 - A trade must have the opposite aggressor side to fill a resting order.
-- A book update can cross an order independently of a trade.
+- A book update can cross an order independently of a trade (see the policy below).
 - A fill at a missing trade-price level uses the trade-driven quantity cap.
 - With consumption enabled, the engine accounts for trade volume already removed from an L2 or L3
   book before triggered orders consume the remaining depth.
+
+### Resting orders crossed by the book
+
+A recorded book never contains the simulated order. When a book update, not a trade, moves the other
+side to or through a resting maker order's price, the quote that crossed it would in fact have been
+refused (post-only) or have traded against it as a taker. `book_cross_fill_policy` chooses how such
+an order fills:
+
+- `IMMEDIATE` (default): at once; the book is authoritative.
+- `DELAYED`: only once the order has stayed resting and crossed for `book_cross_fill_delay_ns`
+  since an update first crossed it, as a taker held by a venue's speed bump would; an uncrossing
+  restarts the delay, and a cancel that lands first wins.
+- `NEVER`: never from a book update; only trades fill the order.
+
+Trade-driven fills are unaffected. `DELAYED` and `NEVER` bound the fills a recording cannot show.
 
 ## Queue position tracking
 
