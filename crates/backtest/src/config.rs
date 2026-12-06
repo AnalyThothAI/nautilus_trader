@@ -29,7 +29,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
-    matching_engine::config::{BookCrossFillPolicy, OrderPriorityResetPolicy},
+    matching_engine::config::{BookCrossFillPolicy, OrderPriorityResetPolicy, QueueDecreasePolicy},
     models::{
         fee::{FeeModelAny, FeeModelHandle},
         fill::{FillModelAny, FillModelHandle},
@@ -369,6 +369,9 @@ pub struct SimulatedVenueConfig {
     /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
     #[builder(default)]
     pub book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    pub queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl<S: simulated_venue_config_builder::IsComplete> SimulatedVenueConfigBuilder<S> {
@@ -560,6 +563,9 @@ pub struct BacktestVenueConfig {
     /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
     #[builder(default)]
     book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl<S: backtest_venue_config_builder::IsComplete> BacktestVenueConfigBuilder<S> {
@@ -771,6 +777,11 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn queue_decrease_policy(&self) -> QueueDecreasePolicy {
+        self.queue_decrease_policy
+    }
+
+    #[must_use]
     pub fn queue_position(&self) -> bool {
         self.queue_position
     }
@@ -929,6 +940,7 @@ fn build_simulated_venue(
         .order_priority_reset_policy(config.order_priority_reset_policy())
         .book_cross_fill_policy(config.book_cross_fill_policy())
         .book_cross_fill_delay_ns(config.book_cross_fill_delay_ns())
+        .queue_decrease_policy(config.queue_decrease_policy())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())

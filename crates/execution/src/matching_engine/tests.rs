@@ -61,6 +61,7 @@ use super::{
 use crate::{
     matching_engine::config::{
         BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy,
+        QueueDecreasePolicy,
     },
     models::{
         fee::{FeeModel, FeeModelAny, FeeModelHandle, MakerTakerFeeModel},
@@ -10296,4 +10297,106 @@ fn test_book_cross_delayed_restarts_after_the_book_uncrosses() {
     );
     move_ask(&mut engine, &clock, 220, true);
     assert!(filled(&cache, id) > Quantity::from("0.000"));
+}
+
+/// An L2 queue engine under `policy` with a resting buy limit of 1.000 at 100.00 behind 10.000
+/// displayed there (bid 100.00 x 10, ask 101.00 x 5).
+fn queue_decrease_engine(
+    policy: QueueDecreasePolicy,
+) -> (OrderMatchingEngine, Rc<RefCell<Cache>>, ClientOrderId) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let config = OrderMatchingEngineConfig {
+        trade_execution: true,
+        queue_position: true,
+        queue_decrease_policy: policy,
+        ..Default::default()
+    };
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L2_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        config,
+    );
+    let handler_cache = Rc::clone(&cache);
+    engine.set_event_handler(Rc::new(move |event: OrderEventAny| {
+        if let Ok(mut cache) = handler_cache.try_borrow_mut() {
+            let _ = cache.update_order(&event);
+        }
+    }));
+
+    for (side, price, size) in [
+        (OrderSide::Buy, "100.00", "10.000"),
+        (OrderSide::Sell, "101.00", "5.000"),
+    ] {
+        set_level(&mut engine, side, price, size, 1);
+    }
+    let client_order_id = ClientOrderId::from("O-QUEUE-DECREASE");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from("1.000"))
+        .client_order_id(client_order_id)
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    (engine, cache, client_order_id)
+}
+
+fn set_level(engine: &mut OrderMatchingEngine, side: OrderSide, price: &str, size: &str, ts: u64) {
+    let delta = OrderBookDelta::new(
+        engine.instrument.id(),
+        BookAction::Update,
+        BookOrder::new(side, Price::from(price), Quantity::from(size), 0),
+        RecordFlag::F_LAST as u8,
+        ts,
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    );
+    engine.process_order_book_delta(&delta).unwrap();
+}
+
+fn ahead(engine: &OrderMatchingEngine, client_order_id: ClientOrderId) -> QuantityRaw {
+    engine.queue_ahead_total[&client_order_id].1
+}
+
+#[rstest]
+fn test_queue_decrease_cap_takes_cancellations_from_behind() {
+    let (mut engine, _cache, id) = queue_decrease_engine(QueueDecreasePolicy::Cap);
+    set_level(&mut engine, OrderSide::Buy, "100.00", "20.000", 2);
+    set_level(&mut engine, OrderSide::Buy, "100.00", "15.000", 3);
+    assert_eq!(ahead(&engine, id), Quantity::from("10.000").raw());
+}
+
+#[rstest]
+fn test_queue_decrease_proportional_spreads_cancellations_over_the_level() {
+    let (mut engine, _cache, id) = queue_decrease_engine(QueueDecreasePolicy::Proportional);
+    // Others join behind; then 5 of the 20 cancel, a quarter of them ahead of the order.
+    set_level(&mut engine, OrderSide::Buy, "100.00", "20.000", 2);
+    set_level(&mut engine, OrderSide::Buy, "100.00", "15.000", 3);
+    assert_eq!(ahead(&engine, id), Quantity::from("7.500").raw());
+    // A trade takes 2 from the front; the level's matching decrease is no cancellation.
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Quantity::from("2.000"),
+        AggressorSide::Sell,
+        TradeId::from("QUEUE-SELL"),
+        4.into(),
+        4.into(),
+    ));
+    assert_eq!(ahead(&engine, id), Quantity::from("5.500").raw());
+    set_level(&mut engine, OrderSide::Buy, "100.00", "13.000", 5);
+    assert_eq!(ahead(&engine, id), Quantity::from("5.500").raw());
+    // The cap still holds: a level smaller than the estimate bounds it.
+    set_level(&mut engine, OrderSide::Buy, "100.00", "1.000", 6);
+    assert!(ahead(&engine, id) <= Quantity::from("1.000").raw());
 }

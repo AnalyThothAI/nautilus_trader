@@ -204,7 +204,10 @@ For example:
 For L2 books and aggregate L3 updates:
 
 - A DELETE clears the price level and its queue.
-- An UPDATE caps quantity ahead at the level's new displayed size.
+- An UPDATE caps quantity ahead at the level's new displayed size: cancellations come from behind
+  (`queue_decrease_policy = CAP`, the default). With `PROPORTIONAL`, the part of a decrease that the
+  trades at the level since its last update do not explain is spread over the level, and the
+  quantity ahead first loses its share of it.
 - A completed book snapshot rebases each tracked queue position against the new visible quantity at its price.
   Quantity ahead is capped at the snapshot size. Newly added liquidity does not move an existing simulated
   order further back. Snapshot batches may start with a `F_SNAPSHOT` clear and finish with a later `F_LAST`

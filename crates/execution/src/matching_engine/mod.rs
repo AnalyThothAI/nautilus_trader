@@ -82,7 +82,10 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use ustr::Ustr;
 
 use self::{
-    config::{BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+    config::{
+        BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy,
+        QueueDecreasePolicy,
+    },
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
@@ -155,6 +158,9 @@ pub struct OrderMatchingEngine {
     /// When a book update first crossed each resting maker order still crossed, under
     /// `BookCrossFillPolicy::Delayed`.
     book_cross_since: IndexMap<ClientOrderId, UnixNanos>,
+    /// Each tracked L2 level's displayed size when last seen and the trade volume at it since,
+    /// under `QueueDecreasePolicy::Proportional`.
+    queue_level_seen: IndexMap<PriceRaw, (QuantityRaw, QuantityRaw)>,
     queue_id_scratch: Vec<ClientOrderId>,
     queue_pending_scratch: Vec<(ClientOrderId, PriceRaw)>,
     queue_stale_scratch: Vec<ClientOrderId>,
@@ -259,6 +265,7 @@ impl OrderMatchingEngine {
             queue_ids_by_price: IndexMap::new(),
             queue_excess: IndexMap::new(),
             book_cross_since: IndexMap::new(),
+            queue_level_seen: IndexMap::new(),
             queue_id_scratch: Vec::new(),
             queue_pending_scratch: Vec::new(),
             queue_stale_scratch: Vec::new(),
@@ -380,6 +387,7 @@ impl OrderMatchingEngine {
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
         self.book_cross_since.clear();
+        self.queue_level_seen.clear();
         self.queue_id_scratch.clear();
         self.queue_pending_scratch.clear();
         self.queue_stale_scratch.clear();
@@ -732,6 +740,11 @@ impl OrderMatchingEngine {
         self.queue_ahead_total
             .insert(client_order_id, (price.raw(), qty_ahead.raw()));
 
+        if self.tracks_level_decreases() {
+            self.queue_level_seen
+                .insert(price.raw(), (qty_ahead.raw(), 0));
+        }
+
         // L3 books identify orders, so track which specific orders are ahead
         if self.book_type == BookType::L3_MBO {
             let orders_ahead: IndexMap<OrderId, QuantityRaw> = self
@@ -765,6 +778,7 @@ impl OrderMatchingEngine {
 
             if remove_price {
                 self.queue_ids_by_price.shift_remove(&price_raw);
+                self.queue_level_seen.shift_remove(&price_raw);
             }
         }
     }
@@ -789,6 +803,10 @@ impl OrderMatchingEngine {
         }
 
         self.queue_excess.clear();
+
+        if let Some((_, traded_raw)) = self.queue_level_seen.get_mut(&price_raw) {
+            *traded_raw = traded_raw.saturating_add(trade_size_raw);
+        }
 
         let keys = self.take_queue_ids_at_price(price_raw);
         let mut entries = Self::take_cleared(&mut self.queue_entry_scratch);
@@ -1057,6 +1075,31 @@ impl OrderMatchingEngine {
         }
 
         self.queue_stale_scratch = stale;
+
+        if self.tracks_level_decreases() {
+            let side_of_level: Vec<(PriceRaw, ClientOrderId)> = self
+                .queue_ahead_total
+                .iter()
+                .map(|(&client_order_id, &(price_raw, _))| (price_raw, client_order_id))
+                .collect();
+            self.queue_level_seen.clear();
+
+            for (price_raw, client_order_id) in side_of_level {
+                let Some(order_side) = self.queue_order_side(client_order_id) else {
+                    continue;
+                };
+                let price = Price::from_raw(price_raw, price_precision);
+                let visible_raw = self
+                    .book
+                    .get_quantity_at_level(
+                        price,
+                        OrderCore::opposite_side(order_side),
+                        size_precision,
+                    )
+                    .raw();
+                self.queue_level_seen.insert(price_raw, (visible_raw, 0));
+            }
+        }
     }
 
     fn adjust_queue_for_delta(&mut self, delta: &OrderBookDelta) {
@@ -1065,11 +1108,17 @@ impl OrderMatchingEngine {
                 self.advance_l3_queue_on_delete(delta.order.order_id);
             } else {
                 self.clear_queue_on_delete(delta.order.price.raw(), delta.order.side);
+                self.queue_level_seen.shift_remove(&delta.order.price.raw());
             }
         } else if delta.action == BookAction::Update {
             if self.is_order_granular_delta(delta.flags) {
                 self.adjust_l3_queue_on_update(&delta.order);
             } else {
+                self.advance_queue_proportionally(
+                    delta.order.price.raw(),
+                    delta.order.size.raw(),
+                    delta.order.side,
+                );
                 self.cap_queue_ahead(
                     delta.order.price.raw(),
                     delta.order.size.raw(),
@@ -1077,6 +1126,64 @@ impl OrderMatchingEngine {
                 );
             }
         }
+    }
+
+    /// Whether aggregate level decreases move tracked queues in proportion.
+    fn tracks_level_decreases(&self) -> bool {
+        self.config.queue_decrease_policy == QueueDecreasePolicy::Proportional
+            && self.book_type == BookType::L2_MBP
+    }
+
+    /// Under `QueueDecreasePolicy::Proportional`, advances each order tracked at the level by its
+    /// share of the decrease the trades there since the last update do not explain (the
+    /// cancellations, spread evenly over the level), and remembers the new size.
+    fn advance_queue_proportionally(
+        &mut self,
+        price_raw: PriceRaw,
+        size_raw: QuantityRaw,
+        order_side: Option<OrderSide>,
+    ) {
+        let Some((seen_raw, traded_raw)) = self.queue_level_seen.get(&price_raw).copied() else {
+            return;
+        };
+        self.queue_level_seen.insert(price_raw, (size_raw, 0));
+        let base_raw = seen_raw.saturating_sub(traded_raw);
+        let cancelled_raw = base_raw.saturating_sub(size_raw);
+
+        if cancelled_raw == 0 || base_raw == 0 {
+            return;
+        }
+
+        let keys = self.take_queue_ids_at_price(price_raw);
+
+        for client_order_id in keys.iter().copied() {
+            let Some((order_price_raw, ahead_raw)) =
+                self.queue_ahead_total.get(&client_order_id).copied()
+            else {
+                continue;
+            };
+
+            if order_price_raw != price_raw
+                || ahead_raw == 0
+                || self.queue_order_side(client_order_id) != order_side
+            {
+                continue;
+            }
+
+            // The share of the cancellations ahead: exact while the product fits, a ratio otherwise
+            let advance_raw = ahead_raw.checked_mul(cancelled_raw).map_or_else(
+                || (ahead_raw as f64 * (cancelled_raw as f64 / base_raw as f64)) as QuantityRaw,
+                |product| product / base_raw,
+            );
+            self.reduce_queue_ahead(
+                client_order_id,
+                price_raw,
+                ahead_raw,
+                ahead_raw.saturating_sub(advance_raw),
+            );
+        }
+
+        self.queue_id_scratch = keys;
     }
 
     fn clear_queue_on_delete(

@@ -40,7 +40,10 @@ use nautilus_execution::{
     matching::RestingOrder,
     matching_engine::{
         OrderMatchingEngine,
-        config::{BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+        config::{
+            BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy,
+            QueueDecreasePolicy,
+        },
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -212,6 +215,7 @@ pub struct SimulatedExchange {
     order_priority_reset_policy: OrderPriorityResetPolicy,
     book_cross_fill_policy: BookCrossFillPolicy,
     book_cross_fill_delay_ns: u64,
+    queue_decrease_policy: QueueDecreasePolicy,
     oto_full_trigger: bool,
     defer_option_settlement: bool,
     price_protection_points: u32,
@@ -308,6 +312,7 @@ impl SimulatedExchange {
             order_priority_reset_policy: config.order_priority_reset_policy,
             book_cross_fill_policy: config.book_cross_fill_policy,
             book_cross_fill_delay_ns: config.book_cross_fill_delay_ns,
+            queue_decrease_policy: config.queue_decrease_policy,
             oto_full_trigger: config.oto_full_trigger,
             defer_option_settlement: config.defer_option_settlement,
             price_protection_points: config.price_protection_points,
@@ -547,6 +552,7 @@ impl SimulatedExchange {
             .order_priority_reset_policy(self.order_priority_reset_policy)
             .book_cross_fill_policy(self.book_cross_fill_policy)
             .book_cross_fill_delay_ns(self.book_cross_fill_delay_ns)
+            .queue_decrease_policy(self.queue_decrease_policy)
             .oto_full_trigger(self.oto_full_trigger)
             .defer_option_settlement(self.defer_option_settlement)
             .maybe_price_protection_points(price_protection)

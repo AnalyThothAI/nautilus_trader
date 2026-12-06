@@ -64,6 +64,9 @@ pub struct OrderMatchingEngineConfig {
     /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
     #[builder(default)]
     pub book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    pub queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl Default for OrderMatchingEngineConfig {
@@ -120,6 +123,20 @@ pub enum BookCrossFillPolicy {
     Never = 2,
 }
 
+/// Determines how an aggregate (L2) size decrease at a tracked order's level moves the quantity
+/// ahead of it, when `queue_position` is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QueueDecreasePolicy {
+    /// Cap the quantity ahead at the level's new displayed size: cancellations come from behind.
+    #[default]
+    Cap = 0,
+    /// Spread the part of the decrease that the trades at the level since its last update do not
+    /// explain over the level in proportion: the quantity ahead loses its share of those
+    /// cancellations, then is capped at the new size.
+    Proportional = 1,
+}
+
 #[cfg(feature = "python")]
 #[pyo3::pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -163,6 +180,7 @@ mod tests {
             BookCrossFillPolicy::Immediate
         );
         assert_eq!(config.book_cross_fill_delay_ns, 0);
+        assert_eq!(config.queue_decrease_policy, QueueDecreasePolicy::Cap);
         assert!(!config.oto_full_trigger);
         assert!(!config.defer_option_settlement);
         assert_eq!(config.price_protection_points, None);
