@@ -152,6 +152,7 @@ pub(crate) struct SignedIoc {
     pub(crate) nonce: i64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
+    pub(crate) submitted_at: UnixNanos,
 }
 
 #[derive(Clone, Debug)]
@@ -465,6 +466,7 @@ impl OrderIdentity {
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
             tx_hash: pending.tx_hash.clone(),
+            submitted_at: pending.submitted_at,
         });
     }
 
@@ -474,6 +476,14 @@ impl OrderIdentity {
             return None;
         }
         binding.signed_ioc.clone()
+    }
+
+    /// The nonce of this order's create once venue evidence confirmed the create was applied.
+    fn applied_submission_nonce(&self) -> Option<i64> {
+        let binding = self.binding.lock();
+        (binding.create_resolution == CreateResolution::Confirmed)
+            .then_some(binding.submission_nonce)
+            .flatten()
     }
 
     fn bind_venue_order_id(&self, venue_order_id: VenueOrderId) -> bool {
@@ -793,6 +803,19 @@ impl RetiredOrderCache {
             .get(&index)?
             .get(&Some(venue_order_id))
             .map(|(retired, _)| retired.cloid)
+    }
+
+    fn applied_at_nonce(&self, nonce: i64, excluded: &ClientOrderId) -> Option<ClientOrderId> {
+        let inner = self.inner.lock();
+        inner
+            .by_index
+            .values()
+            .flat_map(|bindings| bindings.values())
+            .find_map(|(retired, _)| {
+                (retired.cloid != *excluded
+                    && retired.identity.applied_submission_nonce() == Some(nonce))
+                .then_some(retired.cloid)
+            })
     }
 
     fn identity_for_cloid(&self, cloid: &ClientOrderId) -> Option<OrderIdentity> {
@@ -2006,6 +2029,23 @@ impl WsDispatchState {
         self.order_identities
             .get(cloid)
             .is_some_and(|identity| identity.submission_is_pending(client_order_index, nonce))
+    }
+
+    /// Another order, active or retired, whose create venue evidence confirmed was applied at
+    /// `nonce`. Lighter applies one transaction per nonce of an API key, and every create here
+    /// is signed with this client's one key.
+    pub(crate) fn create_applied_at_nonce(
+        &self,
+        nonce: i64,
+        excluded: &ClientOrderId,
+    ) -> Option<ClientOrderId> {
+        self.order_identities
+            .iter()
+            .find_map(|entry| {
+                (entry.key() != excluded && entry.value().applied_submission_nonce() == Some(nonce))
+                    .then_some(*entry.key())
+            })
+            .or_else(|| self.retired_orders.applied_at_nonce(nonce, excluded))
     }
 
     pub(crate) fn confirm_create_submission(
