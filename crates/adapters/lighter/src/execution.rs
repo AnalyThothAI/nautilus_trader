@@ -5972,7 +5972,7 @@ async fn check_unapplied_create(
 
     if let Some(applied) = context
         .dispatch
-        .create_applied_at_nonce(probe.nonce, &client_order_id)
+        .create_applied_at_nonce(probe.nonce, &probe.tx_hash)
     {
         let reason = format!(
             "{LIGHTER_CREATE_NOT_APPLIED}: transaction {} superseded at nonce {} by applied order {applied}",
@@ -17277,9 +17277,11 @@ mod tests {
         assert!(client.prepare_oco_cancel_plans(&override_venue).is_none());
 
         if !acknowledged {
-            client
-                .dispatch
-                .mark_order_submission(&orders[2].client_order_id(), signed.pending.nonce + 1);
+            client.dispatch.mark_order_submission(
+                &orders[2].client_order_id(),
+                signed.pending.nonce + 1,
+                "tx-next",
+            );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
         }
     }
@@ -20882,7 +20884,7 @@ mod tests {
             ),
         );
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
     }
 
     fn register_unowned_identity(rig: &DispatcherRig) {
@@ -21265,7 +21267,7 @@ mod tests {
                 .build();
             rig.dispatch.register_create_identity(&child).unwrap();
             rig.dispatch
-                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         } else {
             register_identity_for(&rig, OrderType::StopLimit);
         }
@@ -21660,7 +21662,7 @@ mod tests {
         assert!(!rig.dispatch.venue_id_map.contains_key(&rig.cloid));
 
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         dispatch_lighter_order(
             &order,
             &rig.dispatch,
@@ -21747,7 +21749,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &frame,
@@ -22351,7 +22353,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         let mut raw = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &raw,
@@ -26910,7 +26912,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Pending);
         frame.initial_base_amount = Decimal::ZERO;
         frame.remaining_base_amount = Decimal::ZERO;
@@ -27052,7 +27054,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&parent).unwrap();
         rig.dispatch
-            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE, "tx-test");
         let mut parent_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         parent_frame.order_index = 562_947_905_631_053;
         parent_frame.order_id = parent_frame.order_index.to_string();
@@ -27102,7 +27104,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&child).unwrap();
         rig.dispatch
-            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE, "tx-test");
         let mut child_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         child_frame.initial_base_amount = Decimal::from_str("0.0400").unwrap();
         child_frame.remaining_base_amount = child_frame.initial_base_amount;
@@ -27152,7 +27154,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&extra).unwrap();
         rig.dispatch
-            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1);
+            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
         let mut extra_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         extra_frame.order_index += 5;
         extra_frame.order_id = extra_frame.order_index.to_string();
@@ -28140,7 +28142,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-submission");
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -30772,7 +30774,7 @@ mod tests {
         let index = client.dispatch.register_create_identity(&cached).unwrap();
         client
             .dispatch
-            .mark_order_submission(&id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&id, TEST_SUBMISSION_NONCE, "tx-test");
         cache_accepted_order(&cache, cached, venue, Some(client_id()));
         client.dispatch.mark_accepted_emitted(id);
         let mut order = reconciliation_raw_order(index, venue, LighterOrderStatus::Canceled);
@@ -31937,7 +31939,7 @@ mod tests {
             .build();
         let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap();
         rig.dispatch
-            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1);
+            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
         cache
             .borrow_mut()
             .add_order(sell_order, None, Some(client_id()), false)
@@ -32702,7 +32704,9 @@ mod tests {
         let later = later_order(rig.instrument_id, later_id);
         let later_index = if acceptance_pending {
             let index = client.dispatch.register_create_identity(&later).unwrap();
-            client.dispatch.mark_order_submission(&later_id, 21);
+            client
+                .dispatch
+                .mark_order_submission(&later_id, 21, "tx-test");
             assert_eq!(
                 client
                     .dispatch
@@ -33503,7 +33507,9 @@ mod tests {
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
         let target = order.venue_order_id().unwrap();
         let index = client.dispatch.register_create_identity(&order).unwrap();
-        client.dispatch.mark_order_submission(&rig.cloid, 11);
+        client
+            .dispatch
+            .mark_order_submission(&rig.cloid, 11, "tx-test");
         enqueue_modify(&client, rig.instrument_id, rig.cloid, target, 13);
         let pending = client.dispatch.pop_pending_sendtx_head().unwrap();
         frame.client_order_index = index;
@@ -33657,7 +33663,9 @@ mod tests {
         }
 
         if first_live {
-            client.dispatch.mark_order_submission(&rig.cloid, 11);
+            client
+                .dispatch
+                .mark_order_submission(&rig.cloid, 11, "tx-test");
             dispatch_lighter_trade(
                 &trade,
                 &client.dispatch,
