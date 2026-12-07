@@ -29,7 +29,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
-    matching_engine::config::OrderPriorityResetPolicy,
+    matching_engine::config::{BookCrossFillPolicy, OrderPriorityResetPolicy, QueueDecreasePolicy},
     models::{
         fee::{FeeModelAny, FeeModelHandle},
         fill::{FillModelAny, FillModelHandle},
@@ -363,6 +363,15 @@ pub struct SimulatedVenueConfig {
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
     pub order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// How a resting maker order fills when a book update, not a trade, crosses its price.
+    #[builder(default)]
+    pub book_cross_fill_policy: BookCrossFillPolicy,
+    /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
+    #[builder(default)]
+    pub book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    pub queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl<S: simulated_venue_config_builder::IsComplete> SimulatedVenueConfigBuilder<S> {
@@ -548,6 +557,15 @@ pub struct BacktestVenueConfig {
     liquidation_cancel_open_orders: bool,
     #[builder(default)]
     order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// How a resting maker order fills when a book update, not a trade, crosses its price.
+    #[builder(default)]
+    book_cross_fill_policy: BookCrossFillPolicy,
+    /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
+    #[builder(default)]
+    book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl<S: backtest_venue_config_builder::IsComplete> BacktestVenueConfigBuilder<S> {
@@ -749,6 +767,21 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn book_cross_fill_policy(&self) -> BookCrossFillPolicy {
+        self.book_cross_fill_policy
+    }
+
+    #[must_use]
+    pub fn book_cross_fill_delay_ns(&self) -> u64 {
+        self.book_cross_fill_delay_ns
+    }
+
+    #[must_use]
+    pub fn queue_decrease_policy(&self) -> QueueDecreasePolicy {
+        self.queue_decrease_policy
+    }
+
+    #[must_use]
     pub fn queue_position(&self) -> bool {
         self.queue_position
     }
@@ -905,6 +938,9 @@ fn build_simulated_venue(
         .frozen_account(config.frozen_account())
         .queue_position(config.queue_position())
         .order_priority_reset_policy(config.order_priority_reset_policy())
+        .book_cross_fill_policy(config.book_cross_fill_policy())
+        .book_cross_fill_delay_ns(config.book_cross_fill_delay_ns())
+        .queue_decrease_policy(config.queue_decrease_policy())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())

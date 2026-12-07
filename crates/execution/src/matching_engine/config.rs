@@ -57,6 +57,16 @@ pub struct OrderMatchingEngineConfig {
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
     pub order_priority_reset_policy: OrderPriorityResetPolicy,
+    /// How a resting maker limit order fills when a book update, not a trade, moves the other
+    /// side to or through its price.
+    #[builder(default)]
+    pub book_cross_fill_policy: BookCrossFillPolicy,
+    /// The delay for [`BookCrossFillPolicy::Delayed`], in nanoseconds.
+    #[builder(default)]
+    pub book_cross_fill_delay_ns: u64,
+    /// How an aggregate (L2) decrease of a tracked level moves the quantity ahead.
+    #[builder(default)]
+    pub queue_decrease_policy: QueueDecreasePolicy,
 }
 
 impl Default for OrderMatchingEngineConfig {
@@ -91,6 +101,40 @@ pub enum OrderPriorityResetPolicy {
     PriceOrQuantityIncrease = 1,
     /// Reset after every successful modify command, including unchanged values.
     AnyModify = 2,
+}
+
+/// Determines how a resting maker limit order fills when a book update, not a trade, moves the
+/// other side to or through its price.
+///
+/// A recorded book does not contain the simulated order. A quote that reached its price in the
+/// recording either would have been refused (post-only) or would have traded against it as a
+/// taker. Venues that delay takers behind a speed bump let a resting order cancel first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BookCrossFillPolicy {
+    /// Fill at once: the book is authoritative.
+    #[default]
+    Immediate = 0,
+    /// Fill once the order has stayed resting and crossed for `book_cross_fill_delay_ns` since a
+    /// book update first crossed it, as a taker held by the venue's speed bump would.
+    Delayed = 1,
+    /// Never fill from a book update: only trades fill a resting order, as if every crossing quote
+    /// were post-only.
+    Never = 2,
+}
+
+/// Determines how an aggregate (L2) size decrease at a tracked order's level moves the quantity
+/// ahead of it, when `queue_position` is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QueueDecreasePolicy {
+    /// Cap the quantity ahead at the level's new displayed size: cancellations come from behind.
+    #[default]
+    Cap = 0,
+    /// Spread the part of the decrease that the trades at the level since its last update do not
+    /// explain over the level in proportion: the quantity ahead loses its share of those
+    /// cancellations, then is capped at the new size.
+    Proportional = 1,
 }
 
 #[cfg(feature = "python")]
@@ -131,6 +175,12 @@ mod tests {
             config.order_priority_reset_policy,
             OrderPriorityResetPolicy::PriceChange
         );
+        assert_eq!(
+            config.book_cross_fill_policy,
+            BookCrossFillPolicy::Immediate
+        );
+        assert_eq!(config.book_cross_fill_delay_ns, 0);
+        assert_eq!(config.queue_decrease_policy, QueueDecreasePolicy::Cap);
         assert!(!config.oto_full_trigger);
         assert!(!config.defer_option_settlement);
         assert_eq!(config.price_protection_points, None);
