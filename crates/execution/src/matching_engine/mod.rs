@@ -83,7 +83,7 @@ use ustr::Ustr;
 
 use self::{
     book::{ConsumptionJournal, L3Consumption, ReopenPrices, TouchObservation},
-    config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+    config::{BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
@@ -155,6 +155,9 @@ pub struct OrderMatchingEngine {
     queue_snapshot_in_progress: bool,
     queue_ids_by_price: IndexMap<PriceRaw, IndexSet<ClientOrderId>>,
     queue_excess: IndexMap<ClientOrderId, QuantityRaw>,
+    /// When a book update first crossed each resting maker order still crossed, under
+    /// `BookCrossFillPolicy::Delayed`.
+    book_cross_since: IndexMap<ClientOrderId, UnixNanos>,
     queue_id_scratch: Vec<ClientOrderId>,
     queue_pending_scratch: Vec<(ClientOrderId, PriceRaw)>,
     queue_stale_scratch: Vec<ClientOrderId>,
@@ -260,6 +263,7 @@ impl OrderMatchingEngine {
             queue_snapshot_in_progress: false,
             queue_ids_by_price: IndexMap::new(),
             queue_excess: IndexMap::new(),
+            book_cross_since: IndexMap::new(),
             queue_id_scratch: Vec::new(),
             queue_pending_scratch: Vec::new(),
             queue_stale_scratch: Vec::new(),
@@ -379,6 +383,7 @@ impl OrderMatchingEngine {
         self.queue_snapshot_in_progress = false;
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
+        self.book_cross_since.clear();
         self.queue_id_scratch.clear();
         self.queue_pending_scratch.clear();
         self.queue_stale_scratch.clear();
@@ -4022,6 +4027,7 @@ impl OrderMatchingEngine {
         // Restore core bid/ask to book values after iteration
         // (during trade execution, transient override was used for matching)
         self.sync_book_prices();
+        self.retain_book_crosses();
 
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
@@ -4031,6 +4037,36 @@ impl OrderMatchingEngine {
         self.purge_applied_fills();
         self.purge_applied_rejections();
         self.purge_applied_oto_terminals();
+    }
+
+    /// Forgets the crossing of every order no longer resting or no longer crossed by the book:
+    /// a later crossing starts its delay again.
+    fn retain_book_crosses(&mut self) {
+        if self.book_cross_since.is_empty() {
+            return;
+        }
+        let core = &self.core;
+        self.book_cross_since.retain(|client_order_id, _| {
+            core.get_order(*client_order_id).is_some_and(|order| {
+                order
+                    .limit_price
+                    .is_some_and(|price| core.is_limit_matched(order.order_side, price))
+            })
+        });
+    }
+
+    /// Whether a resting maker order a book update (not a trade) crossed fills now under the
+    /// configured `BookCrossFillPolicy`, recording when a delayed crossing began.
+    fn book_cross_fill_due(&mut self, client_order_id: ClientOrderId) -> bool {
+        match self.config.book_cross_fill_policy {
+            BookCrossFillPolicy::Immediate => true,
+            BookCrossFillPolicy::Never => false,
+            BookCrossFillPolicy::Delayed => {
+                let now = self.clock.borrow().timestamp_ns();
+                let since = *self.book_cross_since.entry(client_order_id).or_insert(now);
+                now.as_u64().saturating_sub(since.as_u64()) >= self.config.book_cross_fill_delay_ns
+            }
+        }
     }
 
     fn process_match_actions(
@@ -4840,6 +4876,17 @@ impl OrderMatchingEngine {
                 order.filled_qty(),
                 order.leaves_qty(),
             );
+            return;
+        }
+
+        // A book update (not a trade) crossed a resting maker order: the configured policy decides
+        // whether the crossing quote trades against it now
+        if self.last_trade_size.is_none()
+            && order
+                .liquidity_side()
+                .is_some_and(|liquidity_side| liquidity_side == LiquiditySide::Maker)
+            && !self.book_cross_fill_due(order.client_order_id())
+        {
             return;
         }
 
