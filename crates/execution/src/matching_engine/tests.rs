@@ -19,7 +19,11 @@ use std::{
     rc::Rc,
 };
 
-use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::ModifyOrder};
+use nautilus_common::{
+    cache::Cache,
+    clock::{Clock, VirtualClock},
+    messages::execution::ModifyOrder,
+};
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 #[cfg(feature = "high-precision")]
 use nautilus_model::orderbook::BookLevel;
@@ -10147,7 +10151,7 @@ fn book_cross_engine(
         BookType::L2_MBP,
         OmsType::Netting,
         AccountType::Margin,
-        Rc::clone(&clock) as Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
         Rc::clone(&cache),
         config,
     );
