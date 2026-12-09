@@ -5006,6 +5006,7 @@ mod tests {
         crypto_perpetual_ethusdt: CryptoPerpetual,
         #[case] use_message_queue: bool,
         #[values(false, true)] first_reduce_only: bool,
+        #[values(false, true)] preserve_limit_quantity: bool,
     ) {
         let instrument = crypto_perpetual_ethusdt;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
@@ -5016,6 +5017,7 @@ mod tests {
             .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("1_000_000 USDT")])
             .use_message_queue(use_message_queue)
+            .preserve_reduce_only_limit_quantity(preserve_limit_quantity)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .build()
             .unwrap();
@@ -5101,6 +5103,59 @@ mod tests {
                 assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
             }
         }
+        if preserve_limit_quantity {
+            for (id, side) in [
+                ("O-GROW-SHORT", OrderSide::Sell),
+                ("O-SHRINK-SHORT", OrderSide::Buy),
+            ] {
+                let adjust = OrderTestBuilder::new(OrderType::Market)
+                    .trader_id(engine.trader_id())
+                    .instrument_id(instrument.id())
+                    .client_order_id(ClientOrderId::from(id))
+                    .side(side)
+                    .quantity(Quantity::from("0.200"))
+                    .build();
+                engine
+                    .kernel
+                    .cache
+                    .borrow_mut()
+                    .add_order(adjust.clone(), None, Some(ClientId::from("BINANCE")), false)
+                    .unwrap();
+                send_execution_command(TradingCommand::SubmitOrder(SubmitOrder::new(
+                    adjust.trader_id(),
+                    Some(ClientId::from("BINANCE")),
+                    adjust.strategy_id(),
+                    adjust.instrument_id(),
+                    adjust.client_order_id(),
+                    adjust.init_event().clone(),
+                    adjust.exec_algorithm_id(),
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                )));
+                engine.drain_command_queues().unwrap();
+                exchange.borrow_mut().process(UnixNanos::default());
+                engine.drain_command_queues().unwrap();
+                let cache = engine.kernel.cache.borrow();
+                let position = cache
+                    .position_for_order(&opening.client_order_id())
+                    .unwrap();
+                let expected = if side == OrderSide::Sell {
+                    "0.700"
+                } else {
+                    "0.500"
+                };
+                assert_eq!(position.quantity, Quantity::from(expected));
+                for order in &closing {
+                    let cached = cache.order(&order.client_order_id()).unwrap();
+                    assert_eq!(cached.status(), OrderStatus::Accepted);
+                    assert_eq!(cached.quantity(), order.quantity());
+                    assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
+                }
+            }
+        }
         let modifies = closing
             .iter()
             .map(|order| {
@@ -5152,6 +5207,12 @@ mod tests {
                 Quantity::from("0.000"),
             ),
         );
+        if preserve_limit_quantity {
+            let second = cache.order(&closing[1].client_order_id()).unwrap();
+            assert_eq!(second.quantity(), Quantity::from("0.300"));
+            assert_eq!(second.status(), OrderStatus::Canceled);
+            assert_eq!(second.filled_qty(), Quantity::from("0.100"));
+        }
     }
 
     #[rstest]
