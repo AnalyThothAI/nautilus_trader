@@ -6182,6 +6182,7 @@ impl OrderMatchingEngine {
         from_synthetic: bool,
     ) -> anyhow::Result<()> {
         let mut reduce_only_remaining = self.reduce_only_remaining(order, position)?;
+        let preserve_limit_quantity = self.preserves_reduce_only_limit_quantity(order);
         let required_qty = reduce_only_remaining.map_or(order.leaves_qty(), |remaining| {
             order.leaves_qty().min(remaining)
         });
@@ -6313,7 +6314,7 @@ impl OrderMatchingEngine {
             let reduce_only_exhausts_position =
                 reduce_only_remaining.is_some_and(|remaining| capped_fill_qty >= remaining);
 
-            if reduce_only_exhausts_position {
+            if reduce_only_exhausts_position && !preserve_limit_quantity {
                 let mut reduce_only_target = reduce_only_filled
                     .unwrap_or(initial_total_filled)
                     .checked_add(capped_fill_qty)
@@ -6352,6 +6353,19 @@ impl OrderMatchingEngine {
             }
 
             if reduce_only_exhausts_position {
+                if preserve_limit_quantity && total_filled < order.quantity() {
+                    let current =
+                        self.order_snapshot(order.client_order_id())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Missing reduce-only order {} after fill",
+                                    order.client_order_id()
+                                )
+                            })?;
+                    if !current.is_closed() {
+                        self.cancel_order(&current, None);
+                    }
+                }
                 self.purge_cached_filled_qty_if_closed(order.client_order_id());
                 return Ok(());
             }
@@ -7080,6 +7094,18 @@ impl OrderMatchingEngine {
         order_ids
     }
 
+    // Standalone explicit limit orders keep their submitted or explicitly amended size.
+    // Linked contingent orders retain the existing resizing policy.
+    fn preserves_reduce_only_limit_quantity(&self, order: &OrderAny) -> bool {
+        self.config.preserve_reduce_only_limit_quantity
+            && order.is_reduce_only()
+            && order.order_type() == OrderType::Limit
+            && !order.is_quote_quantity()
+            && order.parent_order_id().is_none()
+            && order.contingency_type().is_none()
+            && order.linked_order_ids().is_none_or(|ids| ids.is_empty())
+    }
+
     fn sync_reduce_only_orders(
         &mut self,
         filled_order: &OrderAny,
@@ -7120,6 +7146,10 @@ impl OrderMatchingEngine {
             let remaining = self.position_quantity_remaining(&order, position.as_ref())?;
             if remaining.is_zero() {
                 self.cancel_reduce_only_order(&order, filled_order.client_order_id())?;
+                continue;
+            }
+
+            if self.preserves_reduce_only_limit_quantity(&order) {
                 continue;
             }
 

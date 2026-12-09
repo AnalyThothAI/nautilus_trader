@@ -314,6 +314,9 @@ pub struct SimulatedVenueConfig {
     /// If reduce-only order restrictions are enforced.
     #[builder(default = true)]
     pub use_reduce_only: bool,
+    /// Preserve explicit base quantity on independent reduce-only limit orders.
+    #[builder(default)]
+    pub preserve_reduce_only_limit_quantity: bool,
     /// If trading commands are queued instead of processed immediately.
     #[builder(default = true)]
     pub use_message_queue: bool,
@@ -488,6 +491,9 @@ pub struct BacktestVenueConfig {
     /// If false, reduce-only orders are rejected.
     #[builder(default = true)]
     use_reduce_only: bool,
+    /// Preserve explicit base quantity on independent reduce-only limit orders.
+    #[builder(default)]
+    preserve_reduce_only_limit_quantity: bool,
     /// If bars should be processed by the matching engine(s) (and move the market).
     #[builder(default = true)]
     bar_execution: bool,
@@ -725,6 +731,11 @@ impl BacktestVenueConfig {
         self.use_reduce_only
     }
 
+    /// Returns whether standalone reduce-only limit sizes are preserved.
+    pub fn preserve_reduce_only_limit_quantity(&self) -> bool {
+        self.preserve_reduce_only_limit_quantity
+    }
+
     #[must_use]
     pub fn bar_execution(&self) -> bool {
         self.bar_execution
@@ -917,6 +928,7 @@ fn build_simulated_venue(
         .use_position_ids(config.use_position_ids())
         .use_random_ids(config.use_random_ids())
         .use_reduce_only(config.use_reduce_only())
+        .preserve_reduce_only_limit_quantity(config.preserve_reduce_only_limit_quantity())
         .use_message_queue(use_message_queue)
         .use_market_order_acks(config.use_market_order_acks())
         .bar_execution(config.bar_execution())
