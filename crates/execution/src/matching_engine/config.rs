@@ -45,6 +45,9 @@ pub struct OrderMatchingEngineConfig {
     pub use_random_ids: bool,
     #[builder(default = true)]
     pub use_reduce_only: bool,
+    /// Preserve explicit base quantity on independent reduce-only limit orders.
+    #[builder(default)]
+    pub preserve_reduce_only_limit_quantity: bool,
     #[builder(default)]
     pub use_market_order_acks: bool,
     #[builder(default)]

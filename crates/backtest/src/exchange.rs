@@ -204,6 +204,7 @@ pub struct SimulatedExchange {
     use_position_ids: bool,
     use_random_ids: bool,
     use_reduce_only: bool,
+    preserve_reduce_only_limit_quantity: bool,
     use_message_queue: bool,
     use_market_order_acks: bool,
     allow_cash_borrowing: bool,
@@ -300,6 +301,7 @@ impl SimulatedExchange {
             use_position_ids: config.use_position_ids,
             use_random_ids: config.use_random_ids,
             use_reduce_only: config.use_reduce_only,
+            preserve_reduce_only_limit_quantity: config.preserve_reduce_only_limit_quantity,
             use_message_queue: config.use_message_queue,
             use_market_order_acks: config.use_market_order_acks,
             allow_cash_borrowing: config.allow_cash_borrowing,
@@ -542,6 +544,7 @@ impl SimulatedExchange {
             .use_position_ids(self.use_position_ids)
             .use_random_ids(self.use_random_ids)
             .use_reduce_only(self.use_reduce_only)
+            .preserve_reduce_only_limit_quantity(self.preserve_reduce_only_limit_quantity)
             .use_market_order_acks(self.use_market_order_acks)
             .queue_position(self.queue_position)
             .order_priority_reset_policy(self.order_priority_reset_policy)
