@@ -964,6 +964,12 @@ acceptance. Grouped creates, subsequent order status, and fills recover through 
 
 The adapter also rejects an unanswered create after reconnect when a transaction update or receipt
 confirms that a different order transaction executed with the same account, API key, and signed nonce.
+
+When transaction receipts are unavailable, a venue-confirmed order signed by another transaction at
+the same nonce also proves the original create was not applied. An unanswered create may be rejected
+once its signed expiry (five minutes from signing) and a 30-second clock-skew margin have elapsed,
+and `nextNonce` still leaves its nonce unconsumed. If the nonce was consumed without an identifiable
+transaction, the adapter retains the order for reconciliation rather than guessing its outcome.
 If every leg of a group is still unresolved, the adapter rejects the legs together.
 
 While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered

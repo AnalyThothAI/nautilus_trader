@@ -62,8 +62,7 @@ use nautilus_model::{
     data::{
         BarSpecification, BookOrder, CustomData, Data, DataBatch, DataType, FundingRateUpdate,
         IndexPriceUpdate, MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreekValues,
-        OptionGreeks,
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        OptionGreeks, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
         stubs::{
             quote_ethusdt_binance, stub_bar, stub_delta, stub_depth10, stub_instrument_close,
             stub_instrument_status, stub_trade_ethusdt_buy,

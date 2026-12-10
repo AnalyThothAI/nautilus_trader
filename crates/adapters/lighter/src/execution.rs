@@ -106,8 +106,8 @@ use self::timing::{CreateSendMark, CreateSendReturn, CreateSendTrace};
 use crate::{
     common::{
         consts::{
-            DISCONNECT_TIMEOUT, LIGHTER_ERROR_CODE_INVALID_NONCE, LIGHTER_MAX_BATCH_TX,
-            SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
+            DISCONNECT_TIMEOUT, LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE,
+            LIGHTER_MAX_BATCH_TX, SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::{Credential, scrub_auth},
@@ -187,6 +187,13 @@ const DEFAULT_TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
 /// Delay between venue lookups for an acknowledged order.
 const ACKED_ORDER_LOOKUP_DELAY: Duration = Duration::from_secs(2);
 const ACKED_ORDER_PROBE_ATTEMPTS: usize = 3;
+/// Interval at which a create lost with its connection checks whether another transaction
+/// was applied at its nonce. The check reads local order state only.
+const UNAPPLIED_CREATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Margin past a signed transaction's `ExpiredAt` before reading `nextNonce` to prove that it
+/// was never applied. Covers clock skew between this host and the venue.
+const UNAPPLIED_CREATE_EXPIRY_MARGIN_MS: u64 = 30_000;
 const TERMINAL_FILL_DELAY: Duration = Duration::from_secs(2);
 const TERMINAL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
@@ -2105,7 +2112,7 @@ impl LighterExecutionClient {
             );
         }
 
-        if let Err(error) =
+        if let Err(e) =
             validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)
         {
             // Lighter accepts a reduce-only market order for the entire remaining position
@@ -2123,8 +2130,9 @@ impl LighterExecutionClient {
                             && p.quantity == order.quantity()
                             && order.would_reduce_only(p.side, p.quantity)
                     });
+
             if !full_exit {
-                return Err(error);
+                return Err(e);
             }
         }
 
@@ -6033,9 +6041,148 @@ async fn probe_acked_create(
         log::warn!(
             "Lighter create outcome unresolved after {ACKED_ORDER_PROBE_ATTEMPTS} transaction lookups for {client_order_id}; retaining identity for reconciliation",
         );
+
+        if unanswered && !transaction_executed {
+            settle_unapplied_create(probe, context).await;
+        }
     }
 
     Ok(())
+}
+
+/// Settles a create whose `sendTx` went unanswered when its connection dropped, once Lighter's
+/// nonce rules prove its transaction can never be applied.
+///
+/// Transactions on one API key apply in nonce order, one per nonce, and a transaction past its
+/// `ExpiredAt` is refused before application. The create is rejected when another create applied
+/// at its nonce, or when its expiry passed and `nextNonce` still leaves its nonce unconsumed.
+/// Otherwise the identity stays retained for reconciliation.
+async fn settle_unapplied_create(probe: &AckedOrderProbe, context: &AckedOrderProbeContext) {
+    let deadline = unapplied_create_deadline(probe, context.clock.get_time_ns());
+
+    loop {
+        match check_unapplied_create(probe, context, deadline).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!(
+                    "Lighter unapplied create check failed for {}: {e}",
+                    probe.order.client_order_id(),
+                );
+                return;
+            }
+        }
+
+        tokio::select! {
+            () = context.cancellation_token.cancelled() => return,
+            () = tokio::time::sleep(UNAPPLIED_CREATE_CHECK_INTERVAL) => {}
+        }
+    }
+}
+
+/// Checks once whether an unanswered create is proven unapplied, rejecting it if so.
+///
+/// Returns `true` when nothing is left to watch: the create was resolved or rejected, or its
+/// expiry passed without a proof. Before `deadline` only the local nonce check runs.
+async fn check_unapplied_create(
+    probe: &AckedOrderProbe,
+    context: &AckedOrderProbeContext,
+    deadline: UnixNanos,
+) -> anyhow::Result<bool> {
+    let client_order_id = probe.order.client_order_id();
+
+    if !context.dispatch.create_submission_is_pending(
+        &client_order_id,
+        probe.client_order_index,
+        probe.nonce,
+    ) {
+        return Ok(true);
+    }
+
+    if let Some(applied) = context
+        .dispatch
+        .create_applied_at_nonce(probe.nonce, &probe.tx_hash)
+    {
+        let reason = format!(
+            "{LIGHTER_CREATE_NOT_APPLIED}: transaction {} superseded at nonce {} by applied order {applied}",
+            probe.tx_hash, probe.nonce,
+        );
+        reject_unapplied_create(probe, context, &reason);
+        return Ok(true);
+    }
+
+    if context.clock.get_time_ns() < deadline {
+        return Ok(false);
+    }
+
+    let next_nonce = context
+        .http_client
+        .get_next_nonce(context.credential.account_index(), probe.api_key_index)
+        .await
+        .context("failed to read Lighter nextNonce for an unanswered create")?
+        .nonce;
+
+    if next_nonce <= probe.nonce {
+        let reason = format!(
+            "{LIGHTER_CREATE_NOT_APPLIED}: transaction {} expired with nonce {} unconsumed (nextNonce {next_nonce})",
+            probe.tx_hash, probe.nonce,
+        );
+        reject_unapplied_create(probe, context, &reason);
+        return Ok(true);
+    }
+
+    // The nonce was consumed by this transaction or by one the adapter did not sign here, so
+    // only the transaction itself can settle the create.
+    match probe_acked_create_tx(probe, context, ACKED_ORDER_PROBE_ATTEMPTS + 1).await? {
+        ControlFlow::Break(Some(venue_order_id)) => {
+            bind_create_receipt(probe, context, venue_order_id, !probe.order.is_post_only());
+        }
+        ControlFlow::Break(None) => {}
+        ControlFlow::Continue(_) => log::warn!(
+            "Lighter create {client_order_id} unresolved after its expiry: nonce {} consumed (nextNonce {next_nonce}) without transaction {}; retaining identity for reconciliation",
+            probe.nonce,
+            probe.tx_hash,
+        ),
+    }
+    Ok(true)
+}
+
+/// The instant after which `nextNonce` can prove an unanswered create unapplied.
+///
+/// Every transaction is signed with `ExpiredAt` = signing time + [`DEFAULT_TX_EXPIRY_MS`], and
+/// signing precedes `submitted_at`. Without a submission time, `now` bounds the signing time.
+fn unapplied_create_deadline(probe: &AckedOrderProbe, now: UnixNanos) -> UnixNanos {
+    let signed_before = if probe.submitted_at.as_u64() == 0 {
+        now
+    } else {
+        probe.submitted_at
+    };
+    let window_ms = DEFAULT_TX_EXPIRY_MS as u64 + UNAPPLIED_CREATE_EXPIRY_MARGIN_MS;
+    UnixNanos::from(
+        signed_before
+            .as_u64()
+            .saturating_add(window_ms.saturating_mul(1_000_000)),
+    )
+}
+
+fn reject_unapplied_create(
+    probe: &AckedOrderProbe,
+    context: &AckedOrderProbeContext,
+    reason: &str,
+) {
+    if reject_create_order(
+        &context.dispatch,
+        &context.emitter,
+        &probe.order,
+        probe.client_order_index,
+        probe.nonce,
+        reason,
+        context.clock.get_time_ns(),
+        false,
+        None,
+    ) {
+        log::warn!("{reason}; rejected {}", probe.order.client_order_id());
+    }
 }
 
 async fn probe_acked_create_report(
@@ -6115,6 +6262,7 @@ async fn probe_acked_create_tx(
         nonce,
         api_key_index,
         tx_hash,
+        ..
     } = probe;
 
     let client_order_id = order.client_order_id();
@@ -6424,6 +6572,8 @@ struct AckedOrderProbe {
     nonce: i64,
     api_key_index: u8,
     tx_hash: String,
+    // When the transaction was queued for sending, after signing; zero when unknown
+    submitted_at: UnixNanos,
 }
 
 impl AckedOrderProbe {
@@ -6453,6 +6603,7 @@ impl AckedOrderProbe {
                 nonce: signed.nonce,
                 api_key_index: signed.api_key_index,
                 tx_hash: signed.tx_hash,
+                submitted_at: signed.submitted_at,
             });
         }
 
@@ -6485,6 +6636,7 @@ impl AckedOrderProbe {
             nonce: pending.nonce,
             api_key_index: pending.api_key_index,
             tx_hash: pending.tx_hash.clone(),
+            submitted_at: pending.submitted_at,
         })
     }
 }
@@ -8411,6 +8563,7 @@ impl LighterExecutionClient {
                     nonce: signed.nonce,
                     api_key_index: signed.api_key_index,
                     tx_hash: signed.tx_hash,
+                    submitted_at: signed.submitted_at,
                 })
             })
             .collect();
@@ -9630,10 +9783,18 @@ async fn query_unanswered_create(
     let venue_order_id = if let Some(id) = identity.venue_order_id() {
         id
     } else {
-        let ControlFlow::Break(Some(id)) = probe_acked_create_tx(probe, context, 1).await? else {
-            return Ok(());
-        };
-        id
+        match probe_acked_create_tx(probe, context, 1).await? {
+            ControlFlow::Break(Some(id)) => id,
+            ControlFlow::Break(None) => return Ok(()),
+            ControlFlow::Continue(executed) => {
+                // Without its transaction, only the nonce rules can settle the create
+                if !executed {
+                    let deadline = unapplied_create_deadline(probe, context.clock.get_time_ns());
+                    check_unapplied_create(probe, context, deadline).await?;
+                }
+                return Ok(());
+            }
+        }
     };
 
     let lookup = OrderReportLookup::new(
@@ -17291,9 +17452,11 @@ mod tests {
         assert!(client.prepare_oco_cancel_plans(&override_venue).is_none());
 
         if !acknowledged {
-            client
-                .dispatch
-                .mark_order_submission(&orders[2].client_order_id(), signed.pending.nonce + 1);
+            client.dispatch.mark_order_submission(
+                &orders[2].client_order_id(),
+                signed.pending.nonce + 1,
+                "tx-test",
+            );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
         }
     }
@@ -20915,7 +21078,7 @@ mod tests {
             ),
         );
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
     }
 
     fn register_unowned_identity(rig: &DispatcherRig) {
@@ -21298,7 +21461,7 @@ mod tests {
                 .build();
             rig.dispatch.register_create_identity(&child).unwrap();
             rig.dispatch
-                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         } else {
             register_identity_for(&rig, OrderType::StopLimit);
         }
@@ -21695,7 +21858,7 @@ mod tests {
         assert!(!rig.dispatch.venue_id_map.contains_key(&rig.cloid));
 
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         dispatch_lighter_order(
             &order,
             &rig.dispatch,
@@ -21782,7 +21945,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &frame,
@@ -22390,7 +22553,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         let mut raw = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &raw,
@@ -27215,7 +27378,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Pending);
         frame.initial_base_amount = Decimal::ZERO;
         frame.remaining_base_amount = Decimal::ZERO;
@@ -27357,7 +27520,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&parent).unwrap();
         rig.dispatch
-            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE, "tx-test");
         let mut parent_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         parent_frame.order_index = 562_947_905_631_053;
         parent_frame.order_id = parent_frame.order_index.to_string();
@@ -27407,7 +27570,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&child).unwrap();
         rig.dispatch
-            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE, "tx-test");
         let mut child_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         child_frame.initial_base_amount = Decimal::from_str("0.0400").unwrap();
         child_frame.remaining_base_amount = child_frame.initial_base_amount;
@@ -27457,7 +27620,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&extra).unwrap();
         rig.dispatch
-            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1);
+            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
         let mut extra_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         extra_frame.order_index += 5;
         extra_frame.order_id = extra_frame.order_index.to_string();
@@ -28453,7 +28616,7 @@ mod tests {
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
         rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -31094,7 +31257,7 @@ mod tests {
         let index = client.dispatch.register_create_identity(&cached).unwrap();
         client
             .dispatch
-            .mark_order_submission(&id, TEST_SUBMISSION_NONCE);
+            .mark_order_submission(&id, TEST_SUBMISSION_NONCE, "tx-test");
         cache_accepted_order(&cache, cached, venue, Some(client_id()));
         client.dispatch.mark_accepted_emitted(id);
         let mut order = reconciliation_raw_order(index, venue, LighterOrderStatus::Canceled);
@@ -31205,6 +31368,7 @@ mod tests {
                 nonce: TEST_SUBMISSION_NONCE,
                 api_key_index: TEST_API_KEY_INDEX,
                 tx_hash: "create-probe".to_string(),
+                submitted_at: UnixNanos::default(),
             };
 
             assert!(!probe_acked_create_report(&probe, &acked_probe_context(&client), 1).await);
@@ -32262,7 +32426,7 @@ mod tests {
             .build();
         let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap();
         rig.dispatch
-            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1);
+            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
         cache
             .borrow_mut()
             .add_order(sell_order, None, Some(client_id()), false)
@@ -33030,7 +33194,9 @@ mod tests {
         let later = later_order(rig.instrument_id, later_id);
         let later_index = if acceptance_pending {
             let index = client.dispatch.register_create_identity(&later).unwrap();
-            client.dispatch.mark_order_submission(&later_id, 21);
+            client
+                .dispatch
+                .mark_order_submission(&later_id, 21, "tx-test");
             assert_eq!(
                 client
                     .dispatch
@@ -33831,7 +33997,9 @@ mod tests {
         let order = client.core.cache().order_owned(&rig.cloid).unwrap();
         let target = order.venue_order_id().unwrap();
         let index = client.dispatch.register_create_identity(&order).unwrap();
-        client.dispatch.mark_order_submission(&rig.cloid, 11);
+        client
+            .dispatch
+            .mark_order_submission(&rig.cloid, 11, "tx-test");
         enqueue_modify(&client, rig.instrument_id, rig.cloid, target, 13);
         let pending = client.dispatch.pop_pending_sendtx_head().unwrap();
         frame.client_order_index = index;
@@ -33985,7 +34153,9 @@ mod tests {
         }
 
         if first_live {
-            client.dispatch.mark_order_submission(&rig.cloid, 11);
+            client
+                .dispatch
+                .mark_order_submission(&rig.cloid, 11, "tx-test");
             dispatch_lighter_trade(
                 &trade,
                 &client.dispatch,

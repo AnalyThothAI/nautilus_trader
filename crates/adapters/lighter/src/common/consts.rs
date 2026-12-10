@@ -158,3 +158,5 @@ pub const SUBSCRIBE_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Outbound command queue depth before backpressure kicks in.
 pub const QUEUE_MAX: usize = 1000;
+
+pub const LIGHTER_CREATE_NOT_APPLIED: &str = "Lighter create not applied";
