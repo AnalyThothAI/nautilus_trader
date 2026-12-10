@@ -732,6 +732,7 @@ impl BacktestVenueConfig {
     }
 
     /// Returns whether standalone reduce-only limit sizes are preserved.
+    #[must_use]
     pub fn preserve_reduce_only_limit_quantity(&self) -> bool {
         self.preserve_reduce_only_limit_quantity
     }

@@ -5137,6 +5137,7 @@ fn test_unconsumed_trade_ids_leave_their_liquidity_once(
     } else {
         (2, 2)
     };
+
     for &(trade_id, size) in prints {
         engine.process_trade_tick(&TradeTick::new(
             id,

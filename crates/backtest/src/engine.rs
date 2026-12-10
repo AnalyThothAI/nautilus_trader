@@ -5103,6 +5103,7 @@ mod tests {
                 assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
             }
         }
+
         if preserve_limit_quantity {
             for (id, side) in [
                 ("O-GROW-SHORT", OrderSide::Sell),
@@ -5148,6 +5149,7 @@ mod tests {
                     "0.500"
                 };
                 assert_eq!(position.quantity, Quantity::from(expected));
+
                 for order in &closing {
                     let cached = cache.order(&order.client_order_id()).unwrap();
                     assert_eq!(cached.status(), OrderStatus::Accepted);
@@ -5207,6 +5209,7 @@ mod tests {
                 Quantity::from("0.000"),
             ),
         );
+
         if preserve_limit_quantity {
             let second = cache.order(&closing[1].client_order_id()).unwrap();
             assert_eq!(second.quantity(), Quantity::from("0.300"));

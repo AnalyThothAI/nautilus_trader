@@ -661,6 +661,7 @@ impl LighterExecutionClient {
                 {
                     return;
                 }
+
                 if core
                     .cache()
                     .order_ref(&event.client_order_id)
@@ -4092,6 +4093,7 @@ impl FanoutDispatchContext {
             utc_ns: CreateSendTrace::utc_ns(),
             ok: ws_result.is_ok(),
         });
+
         if let Err(e) = ws_result {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
             let reason = command_failure_reason(&failure);
@@ -4118,6 +4120,7 @@ impl FanoutDispatchContext {
         }
 
         send_reservation.release();
+
         if let (Some(trace), Some(observation)) = (trace, observation) {
             trace.emit(
                 client_order_id,
@@ -6061,7 +6064,13 @@ async fn settle_unapplied_create(probe: &AckedOrderProbe, context: &AckedOrderPr
     let deadline = unapplied_create_deadline(probe, context.clock.get_time_ns());
 
     loop {
-        match check_unapplied_create(probe, context, deadline).await {
+        let result = tokio::select! {
+            biased;
+            () = context.cancellation_token.cancelled() => return,
+            result = check_unapplied_create(probe, context, deadline) => result,
+        };
+
+        match result {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => {
@@ -6181,6 +6190,9 @@ fn reject_unapplied_create(
         false,
         None,
     ) {
+        // Unlike a receipt, this proof does not drain the nonce bucket. Prune resolved
+        // identities without removing a different, still unanswered transaction.
+        context.dispatch.retain_unanswered_creates(Vec::new());
         log::warn!("{reason}; rejected {}", probe.order.client_order_id());
     }
 }
@@ -8568,11 +8580,13 @@ impl LighterExecutionClient {
             })
             .collect();
         drop(cache);
+
         if probes.is_empty() {
             return;
         }
         self.spawn_task("retained IOC recovery", async move {
             let _guard = guard;
+
             for probe in probes {
                 let cmd = QueryOrder::new(
                     probe.order.trader_id(), None, probe.order.strategy_id(),
@@ -9767,9 +9781,11 @@ async fn query_unanswered_create(
             && identity.client_order_index == probe.client_order_index
             && identity.instrument_id == cmd.instrument_id
     });
+
     if identity.signed_ioc().is_some() && !signed_matches {
         return Ok(());
     }
+
     if !signed_matches
         && !context.dispatch.create_submission_is_pending(
             &cmd.client_order_id,
@@ -9868,6 +9884,7 @@ async fn query_unanswered_create(
             .lock()
             .get(&cmd.client_order_id)
             .is_some_and(|terminal| terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS);
+
         if exhausted {
             tokio::time::timeout(
                 TERMINAL_RECOVERY_TIMEOUT,
@@ -24227,6 +24244,92 @@ mod tests {
             connection_epoch: client.ws_client.connection_epoch_atomic(),
             cancellation_token: client.cancellation_token.clone(),
             pending_tasks: client.pending_tasks.spawner().unwrap(),
+        }
+    }
+
+    #[rstest]
+    #[case::settled(false)]
+    #[case::shutdown(true)]
+    #[tokio::test]
+    async fn unanswered_create_watch_respects_shutdown_and_retires_only_proven_orders(
+        #[case] shutdown: bool,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let nonce = TEST_SUBMISSION_NONCE;
+        let original = test_limit_order(&mut factory, instrument, "O-LOST");
+        let index = enqueue_create(&client, &original, nonce);
+        let drained = client.dispatch.drain_pending_sendtx(0);
+        let mut probe = AckedOrderProbe::from_pending(&drained[0]).unwrap();
+        probe.connection_epoch = None;
+        client.dispatch.retain_unanswered_creates(drained);
+        let context = acked_probe_context(&client);
+        let replacement_hash = "b".repeat(TX_HASH_BYTES * 2);
+        let mut receipt = LighterWsTx {
+            hash: replacement_hash.clone(),
+            status: LighterTxStatus::Executed,
+            event_info: String::new(),
+            tx_type: Some(LighterTxType::CreateOrder as u8),
+            account_index: Some(TEST_ACCOUNT_INDEX_I64),
+            api_key_index: Some(TEST_API_KEY_INDEX + 1),
+            nonce: Some(nonce),
+        };
+        apply_create_supersession(&receipt, &context);
+        assert!(drain_events(&mut rx).is_empty());
+        assert!(client.dispatch.has_other_unanswered_create(
+            TEST_API_KEY_INDEX,
+            nonce,
+            &replacement_hash,
+        ));
+
+        let replacement = test_limit_order(&mut factory, instrument, "O-REPLACEMENT");
+        let replacement_id = replacement.client_order_id();
+        let replacement_index = client
+            .dispatch
+            .register_create_identity(&replacement)
+            .unwrap();
+        client
+            .dispatch
+            .mark_order_submission(&replacement_id, nonce, &replacement_hash);
+        assert!(client.dispatch.observe_create_submission(
+            &replacement_id,
+            replacement_index,
+            nonce,
+            VenueOrderId::new("281476929510558"),
+        ));
+
+        if shutdown {
+            context.cancellation_token.cancel();
+        }
+
+        settle_unapplied_create(&probe, &context).await;
+        assert_eq!(
+            client
+                .dispatch
+                .create_submission_is_pending(&original.client_order_id(), index, nonce),
+            shutdown,
+        );
+        assert_eq!(
+            client.dispatch.has_other_unanswered_create(
+                TEST_API_KEY_INDEX,
+                nonce,
+                &replacement_hash
+            ),
+            shutdown,
+        );
+
+        if shutdown {
+            assert!(drain_events(&mut rx).is_empty());
+        } else {
+            receipt.api_key_index = Some(TEST_API_KEY_INDEX);
+            apply_create_supersession(&receipt, &context);
+            let events = drain_events(&mut rx);
+            assert!(matches!(
+                events.as_slice(),
+                [ExecutionEvent::Order(OrderEventAny::Rejected(event))]
+                    if event.client_order_id == original.client_order_id()
+            ));
         }
     }
 

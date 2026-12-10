@@ -5521,6 +5521,7 @@ impl OrderMatchingEngine {
                                     order.client_order_id()
                                 )
                             })?;
+
                     if !current.is_closed() {
                         self.cancel_order(&current, None);
                     }
