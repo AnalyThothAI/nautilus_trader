@@ -17836,6 +17836,13 @@ mod tests {
             }
         );
 
+        // Mirror cancel_order: only the initiating leg owns a registered command.
+        // A failure after that command has been resolved must not emit a second denial.
+        assert!(client.dispatch.register_cancel_command(
+            command.client_order_id,
+            command.command_id,
+            false,
+        ));
         for plan in plans {
             context.reject_batch_plan(&BatchOrderPlan::Cancel(plan, false), "signing failed");
         }
