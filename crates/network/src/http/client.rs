@@ -149,12 +149,14 @@ impl HttpClient {
         /// dependency logs can still include the hostname.
         #[builder(default)]
         redact_url: bool,
-        /// Maximum size in bytes of a buffered response body after `Content-Encoding` decoding.
-        /// Defaults to the response body limit (100 MiB). Raise it for endpoints whose compressed
-        /// payloads legitimately decode beyond that limit; the wire body stays bounded by the
-        /// response body limit either way.
+        /// Maximum size in bytes of a buffered response body before content decoding.
+        /// Defaults to 100 MiB.
         #[builder(default = DEFAULT_MAX_RESPONSE_BYTES)]
-        max_decompressed_bytes: usize,
+        max_response_bytes: usize,
+        /// Maximum size in bytes of a buffered response body after `Content-Encoding` decoding.
+        /// Defaults to `max_response_bytes`. Raise it for endpoints whose compressed payloads
+        /// decode beyond that limit.
+        max_decompressed_bytes: Option<usize>,
         /// Directory containing a matching client certificate and private key.
         /// Uses bundled roots plus certificates from this directory instead of system trust.
         certs_dir: Option<String>,
@@ -187,7 +189,8 @@ impl HttpClient {
             redirect_policy,
             use_system_proxy,
             redact_url,
-            max_decompressed_bytes,
+            max_response_bytes,
+            max_decompressed_bytes.unwrap_or(max_response_bytes),
             certs_dir.as_deref(),
         )
     }
@@ -205,6 +208,7 @@ impl HttpClient {
         redirect_policy: HttpRedirectPolicy,
         use_system_proxy: bool,
         redact_url: bool,
+        max_response_bytes: usize,
         max_decompressed_bytes: usize,
         certs_dir: Option<&str>,
     ) -> Result<Self, HttpClientError> {
@@ -218,7 +222,7 @@ impl HttpClient {
             let header_name = HeaderName::from_str(&key)
                 .map_err(|e| HttpClientError::Error(format!("Invalid header name '{key}': {e}")))?;
 
-            let mut header_value = HeaderValue::from_str(&value).map_err(|e| {
+            let mut header_value = HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
                 HttpClientError::Error(format!("Invalid header value for '{key}': {e}"))
             })?;
 
@@ -271,7 +275,7 @@ impl HttpClient {
             #[cfg(all(feature = "simulation", madsim))]
             simulation,
             response_headers: Arc::from(response_headers),
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes,
             max_decompressed_bytes,
         };
 
@@ -386,6 +390,47 @@ impl HttpClient {
             .send_stream_internal(Method::GET, url, Some(params), Some(headers), None, None)
             .await?;
         on_headers(stream.status(), stream.headers());
+        self.client
+            .consume_response(stream.response, stream.deadline, false)
+            .await
+            .map_err(|e| response_error(e, stream.origin.as_deref()))
+    }
+
+    /// Sends a POST and skips reading the body when the final status matches `skip_body_status`.
+    /// Returns the configured response headers and an empty body on a match. Other responses
+    /// use the normal body size limits and content decoding.
+    /// Uses the client timeout and omits rate-limit keys.
+    /// # Errors
+    /// Returns an error if the request fails or times out, or if a buffered body fails to decode.
+    pub async fn post_skipping_body_on_status(
+        &self,
+        url: &str,
+        headers: HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        skip_body_status: StatusCode,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.await_rate_limits(None).await;
+        let headers = self.client.buffered_request_headers(Some(headers));
+        let stream = self
+            .client
+            .send_stream_internal(
+                Method::POST,
+                url,
+                None::<&()>,
+                Some(headers),
+                body.map(RequestBody::Plain),
+                None,
+            )
+            .await?;
+
+        if stream.status() == skip_body_status {
+            return Ok(HttpResponse {
+                status: HttpStatus::new(stream.status()),
+                headers: self.client.collect_response_headers(stream.headers()),
+                body: Bytes::new(),
+            });
+        }
+
         self.client
             .consume_response(stream.response, stream.deadline, false)
             .await
@@ -744,7 +789,7 @@ impl InnerHttpClient {
             for (key, value) in headers {
                 let key = HeaderName::from_bytes(key.as_bytes())
                     .map_err(|e| HttpClientError::from(format!("Invalid header name: {e}")))?;
-                let value = HeaderValue::from_str(&value)
+                let value = HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|e| HttpClientError::from(format!("Invalid header value: {e}")))?;
 
                 if header_map.insert(key.clone(), value).is_some() {
@@ -828,17 +873,7 @@ impl InnerHttpClient {
         B::Error: std::error::Error + 'static,
     {
         let (parts, mut body) = response.into_parts();
-        let mut headers =
-            HashMap::with_capacity(self.response_headers.len().min(parts.headers.len()));
-        for (key, name) in self.response_headers.iter() {
-            if let Some(value) = parts
-                .headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-            {
-                headers.insert(key.clone(), value.to_owned());
-            }
-        }
+        let mut headers = self.collect_response_headers(&parts.headers);
 
         let max = self.max_response_bytes;
 
@@ -896,6 +931,16 @@ impl InnerHttpClient {
             headers,
             body,
         })
+    }
+
+    fn collect_response_headers(&self, source: &HeaderMap) -> HashMap<String, String> {
+        let mut headers = HashMap::with_capacity(self.response_headers.len().min(source.len()));
+        for (key, name) in self.response_headers.iter() {
+            if let Some(value) = source.get(name).and_then(|value| value.to_str().ok()) {
+                headers.insert(key.clone(), value.to_owned());
+            }
+        }
+        headers
     }
 }
 
@@ -1313,8 +1358,10 @@ mod tests {
     async fn capture_request(request: Request) -> impl IntoResponse {
         let (parts, body) = request.into_parts();
         let body = to_bytes(body, usize::MAX).await.unwrap();
-        let default_header = parts.headers.get("x-default").unwrap().to_str().unwrap();
-        let request_header = parts.headers.get("x-request").unwrap().to_str().unwrap();
+        let default_header =
+            std::str::from_utf8(parts.headers.get("x-default").unwrap().as_bytes()).unwrap();
+        let request_header =
+            std::str::from_utf8(parts.headers.get("x-request").unwrap().as_bytes()).unwrap();
         let query = parts.uri.query().unwrap_or_default();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let capture = format!(
@@ -1494,13 +1541,17 @@ mod tests {
     }
 
     #[rstest]
+    #[case::ascii("default-a", "request-b")]
+    #[case::utf8("default-\u{e9}", "request-\u{a3}")]
     #[tokio::test]
     async fn test_request_preserves_wire_semantics_and_extracts_response_headers(
+        #[case] default_header: &str,
+        #[case] request_header: &str,
         #[values(false, true)] redact_url: bool,
     ) {
         let addr = start_test_server().await.unwrap();
         let mut default_headers = HashMap::new();
-        default_headers.insert("x-default".to_string(), "default-a".to_string());
+        default_headers.insert("x-default".to_string(), default_header.to_string());
         let client = HttpClient::builder()
             .redact_url(redact_url)
             .headers(default_headers)
@@ -1513,7 +1564,7 @@ mod tests {
             vec!["A B".to_string(), "C/D".to_string()],
         );
         let mut request_headers = HashMap::new();
-        request_headers.insert("x-request".to_string(), "request-b".to_string());
+        request_headers.insert("x-request".to_string(), request_header.to_string());
 
         let response = client
             .request(
@@ -1535,7 +1586,10 @@ mod tests {
         );
         assert_eq!(
             response.body.as_ref(),
-            b"PUT\n/capture\nexisting=seed&tag=A+B&tag=C%2FD\ndefault-a\nrequest-b\npayload-c"
+            format!(
+                "PUT\n/capture\nexisting=seed&tag=A+B&tag=C%2FD\n{default_header}\n{request_header}\npayload-c"
+            )
+            .as_bytes()
         );
     }
 

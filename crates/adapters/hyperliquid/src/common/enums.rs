@@ -221,15 +221,15 @@ pub enum HyperliquidOrderType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -243,7 +243,7 @@ pub enum HyperliquidTpSl {
 /// Represents conditional/trigger order types.
 ///
 /// Hyperliquid supports various conditional order types that trigger
-/// based on market conditions. These map to Nautilus OrderType variants.
+/// based on market conditions. These map to Nautilus `OrderType` variants.
 #[derive(
     Clone,
     Copy,
@@ -260,15 +260,15 @@ pub enum HyperliquidTpSl {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -319,7 +319,7 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
 /// Trailing stops adjust dynamically based on market movement:
 /// - Price: Fixed price offset (e.g., $100)
 /// - Percentage: Percentage offset (e.g., 5%)
-/// - BasisPoints: Basis points offset (e.g., 250 bps = 2.5%)
+/// - `BasisPoints`: Basis points offset (e.g., 250 bps = 2.5%)
 #[derive(
     Clone,
     Copy,
@@ -336,15 +336,15 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -454,7 +454,7 @@ pub enum HyperliquidRejectCode {
     Tick,
     /// Order must have minimum value of $10.
     MinTradeNtl,
-    /// Order must have minimum value of 10 {quote_token}.
+    /// Order must have minimum value of 10 {`quote_token`}.
     MinTradeSpotNtl,
     /// Insufficient margin to place order.
     PerpMargin,
@@ -756,10 +756,10 @@ impl HyperliquidOrderStatus {
 /// Represents the direction of a fill (open/close position).
 ///
 /// For perpetuals:
-/// - OpenLong: Opening a long position
-/// - OpenShort: Opening a short position
-/// - CloseLong: Closing an existing long position
-/// - CloseShort: Closing an existing short position
+/// - `OpenLong`: Opening a long position
+/// - `OpenShort`: Opening a short position
+/// - `CloseLong`: Closing an existing long position
+/// - `CloseShort`: Closing an existing short position
 ///
 /// For spot:
 /// - Sell: Selling an asset
@@ -1036,15 +1036,15 @@ pub enum HyperliquidLeverageType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "UPPERCASE")]
 #[strum(serialize_all = "UPPERCASE")]
@@ -1113,6 +1113,10 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -1120,10 +1124,6 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 pub enum HyperliquidEnvironment {
     /// Mainnet trading environment.

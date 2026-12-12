@@ -226,6 +226,11 @@ impl DataSubscriptions {
             .any(|set| set.contains(&instrument_id))
     }
 
+    pub(super) fn has_resolution_intent(&self, instrument_id: InstrumentId) -> bool {
+        self.active_instrument_status_subs.contains(&instrument_id)
+            || self.active_instrument_close_subs.contains(&instrument_id)
+    }
+
     pub(crate) fn status_subscriptions(&self) -> &Arc<DashSet<InstrumentId>> {
         &self.active_instrument_status_subs
     }
@@ -329,10 +334,8 @@ impl DataSubscriptions {
 
         // Only the enabled venue feed can carry resolution events, and a paused
         // watch retains manual recovery ownership rather than a wire subscription.
-        let wants_resolution = self.subscribe_new_markets
-            && (self.active_instrument_status_subs.contains(&instrument_id)
-                || self.active_instrument_close_subs.contains(&instrument_id))
-            && {
+        let wants_resolution =
+            self.subscribe_new_markets && self.has_resolution_intent(instrument_id) && {
                 let watchlist = self.watchlist.read();
 
                 let has_active_data_owner = |entry: &ResolveWatchEntry| {
@@ -452,8 +455,7 @@ impl DataSubscriptions {
             });
 
         subscriptions.remove(&instrument_id);
-        let has_data_subscription = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let has_data_subscription = self.has_resolution_intent(instrument_id);
         if !has_data_subscription {
             self.deferred_resolutions.remove(&instrument_id);
         }
@@ -477,7 +479,6 @@ impl DataSubscriptions {
         };
 
         let closed = self.closed_condition_ids.lock();
-
         if closed.contains(&condition_id) {
             log::debug!(
                 "Ignoring live subscription for terminally closed Polymarket condition {condition_id}"
@@ -551,6 +552,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+
         (
             PolymarketMarketPoolHandle::test_single_shard(tx, assigned),
             rx,
@@ -598,6 +600,7 @@ mod tests {
                 clob_retry: None,
             },
         );
+
         watchlist
     }
 
@@ -625,6 +628,7 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
     }
 
@@ -768,6 +772,7 @@ mod tests {
                     clob_retry: None,
                 },
             );
+
             targets.push((instrument_id, token_id));
         }
 
@@ -781,6 +786,7 @@ mod tests {
                 .map(|(_, token_id)| Ustr::from(token_id.as_str()))
                 .collect(),
         );
+
         let started = std::time::Instant::now();
 
         for (instrument_id, token_id) in &targets {

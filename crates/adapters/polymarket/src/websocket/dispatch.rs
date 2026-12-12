@@ -40,7 +40,7 @@
 //! their own emission order. Execution-client confirmation sets drained fill `ts_init` at emission;
 //! dispatch preserves buffered `ts_init`.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -140,6 +140,7 @@ impl WsDispatchState {
                 replacement: None,
             },
         );
+
         true
     }
 
@@ -195,6 +196,7 @@ impl WsDispatchState {
             prior_filled,
             price,
         });
+
         true
     }
 
@@ -247,6 +249,7 @@ impl WsDispatchState {
             None,
             false,
         );
+
         emitter.send_order_event(OrderEventAny::Updated(updated));
 
         let fills = fill_tracker.register_and_take_pending_fills(
@@ -437,6 +440,7 @@ impl WsDispatchState {
                 Some(*client_order_id)
             })
             .collect();
+
         Some(client_order_ids)
     }
 
@@ -469,9 +473,17 @@ impl WsDispatchState {
         self.inflight_cancel_markets.remove(&instrument_id);
     }
 
-    pub(crate) fn record_terminal_cancel_report(&mut self, report: OrderStatusReport) {
+    pub(crate) fn record_terminal_cancel_report(&mut self, report: &OrderStatusReport) -> bool {
+        if !matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Expired
+        ) {
+            return false;
+        }
+
         self.terminal_cancel_reports
-            .insert(report.venue_order_id, report);
+            .insert(report.venue_order_id, report.clone());
+        true
     }
 
     pub(crate) fn record_reconciled_fill(
@@ -503,6 +515,7 @@ impl WsDispatchState {
 
         self.pending_terminal_orders.clear();
         self.terminal_cancel_reports.clear();
+
         for report in retained_cancel_reports {
             self.terminal_cancel_reports
                 .insert(report.venue_order_id, report);
@@ -580,7 +593,7 @@ struct PendingTerminalOrder {
 
 /// Immutable context borrowed from the async block's owned values.
 pub(crate) struct WsDispatchContext<'a> {
-    pub token_instruments: &'a AtomicMap<Ustr, InstrumentAny>,
+    pub token_instruments: &'a AtomicMap<Ustr, Arc<InstrumentAny>>,
     pub fill_tracker: &'a OrderFillTrackerMap,
     pub settlement: &'a SettlementRegistry,
     pub pending_submits: &'a PendingSubmitTracker,
@@ -667,6 +680,7 @@ fn dispatch_order_update(
     let venue_order_id = VenueOrderId::from(order.id.as_str());
 
     let ts_init = ctx.clock.get_time_ns();
+
     let mut report = match build_ws_order_status_report(
         order,
         status,
@@ -682,8 +696,10 @@ fn dispatch_order_update(
             return;
         }
     };
+
     let mut promoted_fills = Vec::new();
     let mut promoted_reports = Vec::new();
+
     let promoted_client_order_id = if state.pending_modify_promotion(venue_order_id).is_some() {
         if report.order_status == OrderStatus::Rejected {
             reject_modify_replacement(venue_order_id, &report, ts_event, ctx, state);
@@ -729,19 +745,8 @@ fn dispatch_order_update(
     // Track cancel reports so we can re-emit them after late-arriving fills.
     // Saved regardless of acceptance state so that cancels arriving during
     // the HTTP round-trip are available once the order is later accepted.
-    if matches!(
-        report.order_status,
-        OrderStatus::Canceled | OrderStatus::Expired
-    ) {
-        state
-            .terminal_cancel_reports
-            .insert(venue_order_id, report.clone());
-    }
-
-    let suppress_cancel = matches!(
-        report.order_status,
-        OrderStatus::Canceled | OrderStatus::Expired
-    ) && state.suppress_modify_cancel(venue_order_id);
+    let suppress_cancel = state.record_terminal_cancel_report(&report)
+        && state.suppress_modify_cancel(venue_order_id);
 
     // Tracked own orders route through order events; externally-managed orders
     // (no captured context) buffer until accepted or fall back to reports.
@@ -758,15 +763,7 @@ fn dispatch_order_update(
     }
 
     for buffered in promoted_reports {
-        if matches!(
-            buffered.order_status,
-            OrderStatus::Canceled | OrderStatus::Expired
-        ) {
-            state
-                .terminal_cancel_reports
-                .insert(venue_order_id, buffered.clone());
-        }
-
+        state.record_terminal_cancel_report(&buffered);
         if let Some(context) = context {
             emit_tracked_order_status(&buffered, &context, buffered.ts_last, ctx);
         }
@@ -782,10 +779,7 @@ fn dispatch_order_update(
             Some(context) => emit_tracked_order_status(&report, &context, ts_event, ctx),
             None => ctx.emitter.send_order_status_report(report),
         }
-    } else if let Some(report) = ctx
-        .fill_tracker
-        .accept_or_buffer_report(venue_order_id, report)
-    {
+    } else if let Some(report) = ctx.fill_tracker.accept_or_buffer_report(report) {
         // Registered between the early accepted-check and here: emit rather than buffer
         match ctx.order_contexts.get(&venue_order_id) {
             Some(context) => emit_tracked_order_status(&report, &context, ts_event, ctx),
@@ -803,6 +797,7 @@ fn dispatch_order_update(
                 ts_event,
             },
         );
+
         emit_quantity_normalization_if_ready(venue_order_id, ctx, state);
     }
 }
@@ -816,7 +811,6 @@ fn take_status_update_fills(
 ) -> (bool, Vec<BufferedFill>) {
     let venue_order_id = report.venue_order_id;
     let is_accepted = ctx.fill_tracker.contains(&venue_order_id);
-
     if report.client_order_id.is_some()
         && !is_accepted
         && report.order_status != OrderStatus::Rejected
@@ -1035,6 +1029,7 @@ fn emit_taker_terminal_status(
         {
             emit_terminal_quantity_update(&context, venue_order_id, quantity, ts_event, ctx);
         }
+
         return;
     }
 
@@ -1080,7 +1075,6 @@ fn dispatch_trade_update(
 
     let actions = ctx.settlement.admit_stream_trade(&admitted);
     execute_settlement_actions(actions, trade_fill_info(trade).as_ref(), ctx, state);
-
     if !ctx.settlement.is_trade_confirmed(&admitted.venue_trade_id) {
         return None;
     }
@@ -1095,6 +1089,7 @@ fn dispatch_trade_update(
             parse_timestamp_ms(&trade.timestamp).unwrap_or_else(|_| ctx.clock.get_time_ns());
         confirm_trade_bookkeeping(&admitted, ts_event, ctx, state);
     }
+
     Some(AccountRefreshRequest)
 }
 
@@ -1201,7 +1196,6 @@ pub(crate) fn apply_uncertain_order_evidence(
     };
 
     let (_, buffered_fills) = take_status_update_fills(&report, ctx);
-
     for fill in buffered_fills {
         emit_buffered_order_filled(&context, &fill, ctx);
     }
@@ -1217,7 +1211,6 @@ pub(crate) fn apply_uncertain_order_evidence(
     // Venue `Matched` is not a cancel, and the parsed `Canceled` status is the IOC remainder rule
     let inferred_cancel = order.status == PolymarketOrderStatus::Matched
         && report.order_status == OrderStatus::Canceled;
-
     if faulted && inferred_cancel {
         ensure_accepted(&context, venue_order_id, report.ts_last, ctx);
     } else {
@@ -1292,7 +1285,6 @@ fn apply_admitted_rest_trade(
 ) {
     let actions = ctx.settlement.admit_rest_result(admitted);
     execute_settlement_actions(actions, rest_trade_info(trade).as_ref(), ctx, state);
-
     if ctx
         .settlement
         .authorizes_terminal_bookkeeping(&admitted.venue_trade_id)
@@ -1310,7 +1302,9 @@ fn submitted_order_context(
 ) -> Option<(OrderContext, InstrumentAny)> {
     let (Some(context), Some(instrument)) = (
         ctx.order_contexts.get(&venue_order_id),
-        ctx.token_instruments.get_cloned(&order.asset_id),
+        ctx.token_instruments
+            .get_cloned(&order.asset_id)
+            .map(Arc::unwrap_or_clone),
     ) else {
         return None;
     };
@@ -1496,7 +1490,6 @@ fn confirm_trade_bookkeeping(
 ) {
     for leg in &admitted.legs {
         emit_quantity_normalization_if_ready(leg.venue_order_id, ctx, state);
-
         if leg.liquidity_side == LiquiditySide::Taker {
             emit_taker_terminal_status(leg.venue_order_id, ctx, ts_event);
         }
@@ -1509,7 +1502,6 @@ fn emit_promoted_ws_fills(
     ctx: &WsDispatchContext<'_>,
 ) {
     let context = ctx.order_contexts.get(&venue_order_id);
-
     for fill in buffered_fills {
         match context {
             Some(context) => emit_buffered_order_filled(&context, &fill, ctx),
@@ -1527,13 +1519,7 @@ fn emit_promoted_ws_reports(
     let context = ctx.order_contexts.get(&venue_order_id);
 
     for report in buffered_reports {
-        if matches!(
-            report.order_status,
-            OrderStatus::Canceled | OrderStatus::Expired
-        ) {
-            state.record_terminal_cancel_report(report.clone());
-        }
-
+        state.record_terminal_cancel_report(&report);
         match context {
             Some(context) => emit_tracked_order_status(&report, &context, report.ts_last, ctx),
             None => ctx.emitter.send_order_status_report(report),
@@ -1624,12 +1610,14 @@ fn build_ws_order_status_report(
         "order price must be in (0, 1)"
     );
     let quantity_dec = parse_decimal_exact(&order.original_size)?;
+
     // Unfilled FOK cancellations carry an empty size_matched in captured venue messages
     let filled_dec = if order.size_matched.is_empty() {
         Decimal::ZERO
     } else {
         parse_decimal_exact(&order.size_matched)?
     };
+
     anyhow::ensure!(
         quantity_dec > Decimal::ZERO && filled_dec >= Decimal::ZERO,
         "invalid order quantity"
@@ -1657,6 +1645,7 @@ fn build_ws_order_status_report(
         ts_init,
         None,
     );
+
     report.price = Some(price);
     report.expire_time = order
         .expiration
@@ -1795,6 +1784,7 @@ fn ensure_accepted(
         ctx.clock.get_time_ns(),
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -1810,7 +1800,6 @@ fn emit_order_filled(
     ctx: &WsDispatchContext<'_>,
 ) {
     ensure_accepted(context, fill.venue_order_id, fill.ts_event, ctx);
-
     if let Some(new_qty) = ctx.fill_tracker.buy_overfill_bump(&fill.venue_order_id) {
         emit_buy_overfill_update(context, fill.venue_order_id, new_qty, fill.ts_event, ctx);
     }
@@ -1888,6 +1877,7 @@ pub(crate) fn emit_void_for_applied_fill(
         false,
         false,
     );
+
     voided.causation_id = Some(fill.event_id);
     tracker.reverse_fill(&fill.venue_order_id, fill.last_qty);
     emitter.send_order_event(OrderEventAny::FillVoided(voided));
@@ -1917,8 +1907,10 @@ fn flatten_trade_value(value: &serde_json::Value) -> Option<IndexMap<Ustr, Ustr>
             serde_json::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
+
         info.insert(Ustr::from(key.as_str()), Ustr::from(val_str.as_str()));
     }
+
     Some(info)
 }
 
@@ -1951,6 +1943,7 @@ fn emit_buy_overfill_update(
         None,
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1980,6 +1973,7 @@ fn emit_terminal_quantity_update(
         None,
         false,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Updated(updated));
 }
@@ -2003,6 +1997,7 @@ fn emit_order_canceled(
         Some(ctx.account_id),
         None,
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Canceled(canceled));
 }
@@ -2025,6 +2020,7 @@ fn emit_order_expired(
         Some(venue_order_id),
         Some(ctx.account_id),
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Expired(expired));
 }
@@ -2050,6 +2046,7 @@ fn emit_order_rejected(
         false,
         is_post_only_crossing(&reason),
     );
+
     ctx.emitter
         .send_order_event(OrderEventAny::Rejected(rejected));
 }
@@ -2201,7 +2198,7 @@ mod tests {
         trade.status = PolymarketTradeStatus::Matched;
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -2255,7 +2252,7 @@ mod tests {
         incoming.status = PolymarketTradeStatus::Confirmed;
         let mut updated_instrument = instrument;
         change(&mut incoming, &mut updated_instrument);
-        token_instruments.insert(trade.asset_id, updated_instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(updated_instrument));
         let admitted =
             admit_trade_evidence(TradeEvidence::Stream(&incoming), &ctx.admission_context())
                 .unwrap();
@@ -2305,7 +2302,7 @@ mod tests {
         let mut instrument = instrument_for_trade(&trade);
         set_taker_fee_rate(&mut instrument, dec!(0.0721));
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -2360,14 +2357,14 @@ mod tests {
         let refresh = |rate| {
             let mut updated = instrument.clone();
             set_taker_fee_rate(&mut updated, rate);
-            token_instruments.insert(trade.asset_id, updated);
+            token_instruments.insert(trade.asset_id, Arc::new(updated));
         };
 
         if refresh_before_stream {
             if refresh_exponent {
                 let mut updated = instrument.clone();
                 set_taker_fee_schedule(&mut updated, dec!(0.0721), Decimal::TWO);
-                token_instruments.insert(trade.asset_id, updated);
+                token_instruments.insert(trade.asset_id, Arc::new(updated));
             } else {
                 refresh(dec!(0.01));
             }
@@ -2469,7 +2466,7 @@ mod tests {
         let mut instrument = instrument_for_trade(&trade);
         set_taker_fee_rate(&mut instrument, dec!(0.0721));
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let maker_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -2522,7 +2519,7 @@ mod tests {
 
         settlement.observe_fill_applied(&fill);
         set_taker_fee_rate(&mut instrument, dec!(0.01));
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
         let mut confirmed = trade.clone();
         confirmed.status = PolymarketTradeStatus::Confirmed;
         dispatch_user_message(&UserWsMessage::Trade(confirmed), &ctx, &mut state);
@@ -2556,7 +2553,7 @@ mod tests {
         let venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             venue_order_id,
@@ -2597,7 +2594,6 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-
         if known {
             dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
 
@@ -2727,6 +2723,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let context = OrderContext {
             identity: OrderIdentity {
                 client_order_id: ClientOrderId::from("O-WS-REJECT"),
@@ -2941,7 +2938,7 @@ mod tests {
         .unwrap();
         let venue_order_id = report.venue_order_id;
         let mut state = WsDispatchState::default();
-        state.record_terminal_cancel_report(report);
+        state.record_terminal_cancel_report(&report);
 
         let token_instruments = AtomicMap::new();
         let fill_tracker = OrderFillTrackerMap::new();
@@ -3094,7 +3091,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
 
         // No registration: the submit response has not landed, so the order update registers it
         let fill_tracker = OrderFillTrackerMap::new();
@@ -3129,6 +3126,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -3148,7 +3146,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order.id.as_str());
@@ -3185,11 +3183,13 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
 
         let event = receiver.try_recv().expect("expected order report");
+
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
             panic!("expected an order report, was {event:?}");
         };
@@ -3212,7 +3212,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
         let instrument_id = instrument.id();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
         let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
 
         let ctx = WsDispatchContext {
@@ -3253,7 +3253,7 @@ mod tests {
     }
 
     fn admission_context_for(
-        token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+        token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     ) -> AdmissionContext<'_> {
         AdmissionContext {
             signer_type: PolymarketSignerType::Owner,
@@ -3271,7 +3271,7 @@ mod tests {
         trade.match_time = String::new();
         trade.timestamp = "not-a-timestamp".to_string();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
 
         let result = admit_trade_evidence(
             TradeEvidence::Stream(&trade),
@@ -3300,7 +3300,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
         let instrument_id = instrument.id();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
 
         let admitted = admit_trade_evidence(
             TradeEvidence::Stream(&trade),
@@ -3328,7 +3328,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
         let price_precision = instrument.price_precision();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
         let mut rest: PolymarketTradeReport =
             serde_json::from_str(include_str!("../../test_data/http_trade_report.json"))
                 .expect("REST trade fixture");
@@ -3371,8 +3371,9 @@ mod tests {
         rest.maker_orders[0].matched_amount = matched_amount;
         rest.size = matched_amount + rest.maker_orders[1].matched_amount;
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
         let maker_address = trade.maker_orders[0].maker_address.clone();
+
         let ctx = AdmissionContext {
             signer_type: PolymarketSignerType::Owner,
             user_address: &maker_address,
@@ -3395,6 +3396,7 @@ mod tests {
             let Err(AdmissionError::Invalid(e)) = stream else {
                 panic!("expected invalid stream evidence, was {stream:?}");
             };
+
             assert!(
                 format!("{e:#}").contains("not exactly representable"),
                 "unexpected error: {e:#}"
@@ -3412,9 +3414,8 @@ mod tests {
     ) {
         let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
         let maker_address = trade.maker_orders[0].maker_address.clone();
-
         let user_address = if maker {
             trade.trader_side = PolymarketLiquiditySide::Maker;
             trade.id = "trade-\u{e9}".to_string();
@@ -3485,7 +3486,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument);
+        token_instruments.insert(order.asset_id, Arc::new(instrument));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
@@ -3508,6 +3509,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let result = dispatch_user_message(&UserWsMessage::Order(order.clone()), &ctx, &mut state);
@@ -3523,7 +3525,7 @@ mod tests {
         let order: PolymarketUserOrder = load("ws_user_order_placement.json");
         let instrument = test_instrument();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument);
+        token_instruments.insert(order.asset_id, Arc::new(instrument));
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -3544,6 +3546,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let venue_order_id = VenueOrderId::from(order.id.as_str());
 
         let mut missing_status = order.clone();
@@ -3571,7 +3574,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument);
+        token_instruments.insert(order.asset_id, Arc::new(instrument));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
@@ -3607,6 +3610,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -3643,7 +3647,10 @@ mod tests {
 
         let venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.maker_orders[0].asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(
+            trade.maker_orders[0].asset_id,
+            Arc::new(instrument_for_trade(&trade)),
+        );
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -3665,6 +3672,7 @@ mod tests {
             user_address: &configured_address,
             user_api_key: foreign_api_key,
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
@@ -3689,7 +3697,10 @@ mod tests {
 
         let venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.maker_orders[0].asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(
+            trade.maker_orders[0].asset_id,
+            Arc::new(instrument_for_trade(&trade)),
+        );
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -3711,6 +3722,7 @@ mod tests {
             user_address: &configured_address,
             user_api_key: "ffffffff-ffff-ffff-ffff-ffffffffffff",
         };
+
         let mut state = WsDispatchState::default();
         let trade_id = trade.id.clone();
 
@@ -3742,7 +3754,10 @@ mod tests {
 
         let venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.maker_orders[0].asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(
+            trade.maker_orders[0].asset_id,
+            Arc::new(instrument_for_trade(&trade)),
+        );
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -3868,7 +3883,7 @@ mod tests {
         let venue_order_id = VenueOrderId::from(trade.maker_orders[0].order_id.as_str());
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             venue_order_id,
@@ -3962,7 +3977,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
@@ -4012,7 +4027,7 @@ mod tests {
         );
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, invalid_instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(invalid_instrument));
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         fill_tracker.register(
@@ -4069,7 +4084,7 @@ mod tests {
         assert!(receiver.try_recv().is_err());
 
         // Matching evidence after quarantine remains REST-gated: no emission.
-        token_instruments.insert(trade.asset_id, valid_instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(valid_instrument.clone()));
         assert!(
             admit_trade_evidence(TradeEvidence::Stream(&trade), &ctx.admission_context()).is_ok()
         );
@@ -4152,7 +4167,7 @@ mod tests {
         trade.match_time = String::new();
         trade.timestamp = "not-a-timestamp".to_string();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument_for_trade(&trade));
+        token_instruments.insert(trade.asset_id, Arc::new(instrument_for_trade(&trade)));
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -4221,7 +4236,7 @@ mod tests {
 
         let first_result =
             dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
         let replay_result = dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
 
         assert!(first_result.is_none());
@@ -4239,7 +4254,7 @@ mod tests {
         trade.status = status;
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         let order_contexts = OrderContextRegistry::default();
@@ -4283,7 +4298,6 @@ mod tests {
     ) {
         let mut trade: PolymarketUserTrade = load("ws_user_trade.json");
         trade.status = PolymarketTradeStatus::Matched;
-
         if maker {
             trade.trader_side = PolymarketLiquiditySide::Maker;
             trade.side = PolymarketOrderSide::Sell;
@@ -4293,6 +4307,7 @@ mod tests {
 
         let (order_id, user_address, api_key) = if maker {
             let leg = &trade.maker_orders[0];
+
             (
                 leg.order_id.as_str(),
                 leg.maker_address.as_str(),
@@ -4308,7 +4323,7 @@ mod tests {
 
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order_id);
         fill_tracker.register(
@@ -4367,7 +4382,6 @@ mod tests {
         rest_confirmed.taker_order_id = trade.taker_order_id.clone();
         rest_confirmed.trader_side = trade.trader_side;
         rest_confirmed.side = trade.side;
-
         if maker {
             rest_confirmed.maker_orders[0].side = Some(PolymarketOrderSide::Buy);
         }
@@ -4463,7 +4477,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(order.id.as_str());
         let client_order_id = ClientOrderId::from("O-UNCERTAIN");
         let fill_tracker = OrderFillTrackerMap::new();
@@ -4518,7 +4532,6 @@ mod tests {
             apply_uncertain_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
         let mut events = Vec::new();
-
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
@@ -4591,7 +4604,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -4630,6 +4643,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         apply_rest_trade_evidence(&trade, &ctx, &mut state);
@@ -4666,7 +4680,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let submitted_qty = Quantity::from("25.005000");
         let fill_tracker = OrderFillTrackerMap::new();
@@ -4706,6 +4720,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         apply_rest_trade_evidence(&trade, &ctx, &mut state);
@@ -4714,6 +4729,7 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(event)) => event,
             other => panic!("expected REST-confirmed fill, was {other:?}"),
         };
+
         let updated = match receiver.try_recv().unwrap() {
             ExecutionEvent::Order(OrderEventAny::Updated(event)) => event,
             other => panic!("expected FOK quantity normalization, was {other:?}"),
@@ -4735,7 +4751,7 @@ mod tests {
 
     struct TerminalFaultHarness {
         trade: PolymarketUserTrade,
-        token_instruments: AtomicMap<Ustr, InstrumentAny>,
+        token_instruments: AtomicMap<Ustr, Arc<InstrumentAny>>,
         venue_order_id: VenueOrderId,
         fill_tracker: OrderFillTrackerMap,
         pending_submits: PendingSubmitTracker,
@@ -4753,7 +4769,7 @@ mod tests {
             let mut instrument = instrument_for_trade(&trade);
             set_taker_fee_rate(&mut instrument, dec!(0.0721));
             let token_instruments = AtomicMap::new();
-            token_instruments.insert(trade.asset_id, instrument.clone());
+            token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
             let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
             let fill_tracker = OrderFillTrackerMap::new();
             fill_tracker.register(
@@ -4785,6 +4801,7 @@ mod tests {
             let settlement = SettlementRegistry::new(AccountId::from("POLY-001"));
             settlement.begin_session();
             settlement.note_order_submitted(venue_order_id);
+
             let ctx = WsDispatchContext {
                 signer_type: PolymarketSignerType::Owner,
                 token_instruments: &token_instruments,
@@ -4798,12 +4815,15 @@ mod tests {
                 user_address: trade.maker_address.as_str(),
                 user_api_key: trade.owner.as_str(),
             };
+
             let mut state = WsDispatchState::default();
             dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+
             let fill = match receiver.try_recv().expect("matched fill") {
                 ExecutionEvent::Order(OrderEventAny::Filled(fill)) => fill,
                 other => panic!("expected matched fill, was {other:?}"),
             };
+
             settlement.observe_fill_applied(&fill);
             assert!(
                 receiver.try_recv().is_err(),
@@ -4900,6 +4920,7 @@ mod tests {
         let mut harness = TerminalFaultHarness::new(time_in_force, submitted_qty, client_order_id);
         let rest = harness.contradicting_rest();
         let mut state = WsDispatchState::default();
+
         {
             let ctx = harness.ctx();
             apply_rest_trade_evidence(&rest, &ctx, &mut state);
@@ -4931,6 +4952,7 @@ mod tests {
         order.original_size = original_size;
         order.size_matched = dec!(25);
         let mut state = WsDispatchState::default();
+
         let applied = {
             let ctx = harness.ctx();
             apply_uncertain_order_evidence(
@@ -4954,10 +4976,12 @@ mod tests {
             TerminalFaultHarness::new(TimeInForce::Fok, "25.005000", "O-VENUE-CANCEL");
         let rest = harness.contradicting_rest();
         let mut state = WsDispatchState::default();
+
         {
             let ctx = harness.ctx();
             apply_rest_trade_evidence(&rest, &ctx, &mut state);
         }
+
         let fault_events: Vec<_> =
             std::iter::from_fn(|| harness.receiver.try_recv().ok()).collect();
         assert_no_fault_bookkeeping(&fault_events);
@@ -4969,6 +4993,7 @@ mod tests {
         order.order_type = PolymarketOrderType::FAK;
         order.original_size = dec!(100);
         order.size_matched = dec!(25);
+
         let applied = {
             let ctx = harness.ctx();
             apply_uncertain_order_evidence(
@@ -4979,6 +5004,7 @@ mod tests {
                 &mut state,
             )
         };
+
         let canceled = match harness.receiver.try_recv().expect("venue cancel") {
             ExecutionEvent::Order(OrderEventAny::Canceled(event)) => event,
             other => panic!("expected venue cancel, was {other:?}"),
@@ -5008,7 +5034,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(order.id.as_str());
         let client_order_id = ClientOrderId::from("O-FOK");
         let fill_tracker = OrderFillTrackerMap::new();
@@ -5045,6 +5071,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(
@@ -5056,7 +5083,6 @@ mod tests {
         );
 
         let mut events = Vec::new();
-
         while let Ok(ExecutionEvent::Order(event)) = receiver.try_recv() {
             events.push(event);
         }
@@ -5109,7 +5135,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(order.id.as_str());
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
@@ -5140,6 +5166,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(
@@ -5166,7 +5193,6 @@ mod tests {
             serde_json::from_str(include_str!("../../test_data/http_open_order.json"))
                 .expect("REST open order fixture");
         let venue_order_id = VenueOrderId::from(order.id.as_str());
-
         if let Some(row_id) = row_id {
             order.id = row_id.to_string();
         }
@@ -5175,7 +5201,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
         pending_submits.insert(venue_order_id, ClientOrderId::from("O-UNCERTAIN"));
@@ -5204,6 +5230,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let applied = apply_uncertain_order_evidence(venue_order_id, &order, &[], &ctx, &mut state);
@@ -5230,7 +5257,7 @@ mod tests {
         let ws_trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&ws_trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let venue_order_id = VenueOrderId::from(order.id.as_str());
         let client_order_id = ClientOrderId::from("O-STREAM-GAP");
         let fill_tracker = OrderFillTrackerMap::new();
@@ -5302,7 +5329,6 @@ mod tests {
             apply_stream_gap_order_evidence(venue_order_id, &order, &trades, &ctx, &mut state);
 
         let mut events = Vec::new();
-
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
@@ -5335,7 +5361,7 @@ mod tests {
         trade.status = crate::common::enums::PolymarketTradeStatus::Matched;
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         fill_tracker.register(
@@ -5375,10 +5401,12 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // MATCHED applies once for a current-session order.
         let matched = dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
+
         let filled = match receiver.try_recv().unwrap() {
             ExecutionEvent::Order(OrderEventAny::Filled(event)) => event,
             other => panic!("expected matched fill, was {other:?}"),
@@ -5467,7 +5495,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument);
+        token_instruments.insert(trade.asset_id, Arc::new(instrument));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let pending_submits = PendingSubmitTracker::default();
@@ -5495,6 +5523,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = dispatch_user_message(&UserWsMessage::Trade(trade), &ctx, &mut state);
@@ -5516,7 +5545,7 @@ mod tests {
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -5558,6 +5587,7 @@ mod tests {
                 instrument.price_precision(),
             );
         }
+
         assert!(order_contexts.get(&venue_order_id).is_some());
         assert!(fill_tracker.contains(&venue_order_id));
 
@@ -5582,11 +5612,13 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Trade(trade.clone()), &ctx, &mut state);
 
         let event = receiver.try_recv().expect("expected tracked late fill");
+
         let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = event else {
             panic!("expected tracked OrderFilled after later registrations, was {event:?}");
         };
@@ -5617,7 +5649,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order.id.as_str());
@@ -5657,6 +5689,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5679,7 +5712,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order.id.as_str());
@@ -5720,6 +5753,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5742,7 +5776,7 @@ mod tests {
         let instrument = test_instrument();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order.id.as_str());
@@ -5791,6 +5825,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         let _ = settlement.admit_rest_result(&AdmittedTrade {
@@ -5814,6 +5849,7 @@ mod tests {
             }
             other => panic!("expected updated event, was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5829,7 +5865,7 @@ mod tests {
         trade.maker_orders[0].price = trade.price.parse().unwrap();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(order.asset_id, instrument.clone());
+        token_instruments.insert(order.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(order.id.as_str());
         fill_tracker.register(
@@ -5869,6 +5905,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         dispatch_user_message(&UserWsMessage::Order(order), &ctx, &mut state);
@@ -5892,6 +5929,7 @@ mod tests {
             }
             other => panic!("expected fill then quantity update, was {other:?}"),
         }
+
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5902,7 +5940,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument.clone());
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(cancel_order.id.as_str());
@@ -5942,6 +5980,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // Step 1: Dispatch cancel (simulates message A from the bug)
@@ -5986,7 +6025,7 @@ mod tests {
         let trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument.clone());
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(cancel_order.id.as_str());
         fill_tracker.register(
@@ -6063,7 +6102,7 @@ mod tests {
         let trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument.clone());
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         let old_venue_order_id = VenueOrderId::from(cancel_order.id.as_str());
         fill_tracker.register(
@@ -6131,7 +6170,7 @@ mod tests {
         let trade: PolymarketUserTrade = load("ws_user_trade.json");
         let instrument = instrument_for_trade(&trade);
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument.clone());
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let old_venue_order_id = VenueOrderId::from(cancel_order.id.as_str());
@@ -6216,7 +6255,7 @@ mod tests {
         replacement.id = replacement_venue_order_id.to_string();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(replacement.asset_id, instrument.clone());
+        token_instruments.insert(replacement.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             old_venue_order_id,
@@ -6373,7 +6412,7 @@ mod tests {
         ));
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(replacement.asset_id, instrument.clone());
+        token_instruments.insert(replacement.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             old_venue_order_id,
@@ -6461,7 +6500,7 @@ mod tests {
         let old_venue_order_id = VenueOrderId::from("0xold-fill-leg");
         let replacement_venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             old_venue_order_id,
@@ -6525,7 +6564,7 @@ mod tests {
         .unwrap();
         assert!(
             fill_tracker
-                .accept_or_buffer_report(replacement_venue_order_id, cancellation_report)
+                .accept_or_buffer_report(cancellation_report)
                 .is_none()
         );
 
@@ -6568,7 +6607,7 @@ mod tests {
         let old_venue_order_id = VenueOrderId::from("0xold-overfill-leg");
         let replacement_venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
             old_venue_order_id,
@@ -6981,7 +7020,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
         let venue_order_id = VenueOrderId::from(trade.taker_order_id.as_str());
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(trade.asset_id, instrument.clone());
+        token_instruments.insert(trade.asset_id, Arc::new(instrument.clone()));
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.restore_order(
             venue_order_id,
@@ -7041,7 +7080,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument.clone());
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from(cancel_order.id.as_str());
@@ -7086,6 +7125,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // Cancel then fill that completes the order
@@ -7109,7 +7149,7 @@ mod tests {
         let instrument_id = instrument.id();
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(cancel_order.asset_id, instrument);
+        token_instruments.insert(cancel_order.asset_id, Arc::new(instrument));
 
         // Fill tracker has NO registration (simulates HTTP still in-flight)
         let fill_tracker = OrderFillTrackerMap::new();
@@ -7136,6 +7176,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "test-key",
         };
+
         let mut state = WsDispatchState::default();
 
         // Dispatch cancel while order is not yet accepted
@@ -7183,7 +7224,7 @@ mod tests {
         let instrument = instrument_for_trade(&trade);
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(terminal_order.asset_id, instrument.clone());
+        token_instruments.insert(terminal_order.asset_id, Arc::new(instrument.clone()));
 
         // No registration: the submit response has not landed
         let fill_tracker = OrderFillTrackerMap::new();
@@ -7224,6 +7265,7 @@ mod tests {
             user_address: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // The trade arrives first and buffers its fill
@@ -7262,6 +7304,7 @@ mod tests {
         }
 
         assert_eq!(emitted.len(), 3, "emitted sequence was {emitted:?}");
+
         match &emitted[0] {
             OrderEventAny::Accepted(accepted) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -7292,6 +7335,7 @@ mod tests {
             }
             other => panic!("expected a terminal order event last, was {other:?}"),
         };
+
         assert_eq!(terminal, expected_terminal);
 
         // The engine's state machine is what proves the order actually closes
@@ -7315,13 +7359,13 @@ mod tests {
     /// Replays the exact 5-message WS sequence from issue #3797.
     ///
     /// Messages in arrival order:
-    ///   (A) Order Canceled, size_matched=0
+    ///   (A) Order Canceled, `size_matched=0`
     ///   (B) Trade fill 1.219511 (maker side)
-    ///   (C) Order Canceled, size_matched=1.219511
-    ///   (D) Order Canceled, size_matched=2.560972 (capped to tracked)
+    ///   (C) Order Canceled, `size_matched=1.219511`
+    ///   (D) Order Canceled, `size_matched=2.560972` (capped to tracked)
     ///   (E) Trade fill 1.341461 (maker side)
     ///
-    /// Without the fix, the order ends in PartiallyFilled after (E).
+    /// Without the fix, the order ends in `PartiallyFilled` after (E).
     /// With the fix, a re-emitted cancel after (E) restores Canceled.
     #[rstest]
     fn test_issue_3797_interleaved_cancel_fill_sequence() {
@@ -7342,7 +7386,7 @@ mod tests {
         let venue_order_id = VenueOrderId::from(order_id.as_str());
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument.clone());
+        token_instruments.insert(asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -7379,6 +7423,7 @@ mod tests {
             user_address: "0xabc",
             user_api_key: "xxx",
         };
+
         let mut state = WsDispatchState::default();
 
         let make_order =
@@ -7459,6 +7504,7 @@ mod tests {
             }
             other => panic!("(B) expected filled event, was {other:?}"),
         }
+
         // Re-emitted cancel after fill (B)
         let evt = receiver.try_recv().expect("(B) re-emitted cancel");
         match &evt {
@@ -7532,7 +7578,7 @@ mod tests {
         let instrument = bind_instrument(test_instrument(), "0xmarket", PolymarketOutcome::yes());
         let asset_id = instrument.id().symbol.inner();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument.clone());
+        token_instruments.insert(asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from("0xtaker-overfill");
@@ -7577,6 +7623,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let trade = PolymarketUserTrade {
@@ -7698,7 +7745,7 @@ mod tests {
         let instrument = bind_instrument(test_instrument(), "0xmarket", PolymarketOutcome::yes());
         let asset_id = instrument.id().symbol.inner();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument.clone());
+        token_instruments.insert(asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from("0xtaker-one-shot-dust");
@@ -7738,6 +7785,7 @@ mod tests {
                 is_quote_quantity: false,
             },
         );
+
         order_contexts.mark_accepted(venue_order_id);
         let mut emitter = test_emitter();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -7760,6 +7808,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         let trade = PolymarketUserTrade {
@@ -7820,6 +7869,7 @@ mod tests {
                 }
                 other => panic!("expected updated event, was {other:?}"),
             }
+
             assert!(
                 fill_tracker
                     .get_cumulative_filled(&venue_order_id)
@@ -7834,6 +7884,7 @@ mod tests {
                 }
                 other => panic!("expected canceled event, was {other:?}"),
             }
+
             assert!(
                 fill_tracker
                     .get_cumulative_filled(&venue_order_id)
@@ -7867,7 +7918,7 @@ mod tests {
         let asset_id = instrument.id().symbol.inner();
         let size_precision = instrument.size_precision();
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument.clone());
+        token_instruments.insert(asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         let venue_order_id = VenueOrderId::from("0xtaker-gross-overfill");
@@ -7911,6 +7962,7 @@ mod tests {
             user_address: "0xtest",
             user_api_key: "00000000-0000-0000-0000-000000000001",
         };
+
         let mut state = WsDispatchState::default();
 
         // 33.846152 shares against a nominal 30: a marketable fill below the limit price.
@@ -7988,7 +8040,7 @@ mod tests {
         let venue_order_id = VenueOrderId::from(order_id.as_str());
 
         let token_instruments = AtomicMap::new();
-        token_instruments.insert(asset_id, instrument.clone());
+        token_instruments.insert(asset_id, Arc::new(instrument.clone()));
 
         let fill_tracker = OrderFillTrackerMap::new();
         fill_tracker.register(
@@ -8030,6 +8082,7 @@ mod tests {
             user_address: "0xabc",
             user_api_key: "xxx",
         };
+
         let mut state = WsDispatchState::default();
 
         let order = PolymarketUserOrder {

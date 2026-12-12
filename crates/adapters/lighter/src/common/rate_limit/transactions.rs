@@ -115,10 +115,11 @@ impl LighterTxRateLimiter {
     }
 
     pub(crate) fn record_request(&self, types: &[u8], renewal_ns: Option<u64>, uncertain_ws: bool) {
+        use LighterTxType::{CancelAllOrders, CreateGroupedOrders, CreateOrder, ModifyOrder};
+
         let Some(activity) = &self.activity else {
             return;
         };
-        use LighterTxType::{CancelAllOrders, CreateGroupedOrders, CreateOrder, ModifyOrder};
         let billable = [
             CreateOrder as u8,
             ModifyOrder as u8,
@@ -183,6 +184,7 @@ impl Window {
         while usage.sent.front().is_some_and(|&at| at + MINUTE <= now) {
             usage.sent.pop_front();
         }
+
         if usage.sent.len() + usage.held >= self.limit {
             return Err(usage.sent.front().map(|&at| at + MINUTE));
         }
@@ -225,6 +227,7 @@ impl Drop for TxPermit {
 pub(crate) async fn reserve_tx_quota(limiter: &LighterTxRateLimiter, cancel: bool) -> TxPermit {
     let window = limiter.window(cancel).expect("split admission is enabled");
     let mut waiting = None;
+
     loop {
         // Register before checking usage so a simultaneous refund cannot be missed.
         let changed = window.changed.notified();
@@ -232,6 +235,7 @@ pub(crate) async fn reserve_tx_quota(limiter: &LighterTxRateLimiter, cancel: boo
             break;
         };
         waiting.get_or_insert_with(Instant::now);
+
         match deadline {
             None => changed.await,
             Some(deadline) => tokio::select! {
@@ -240,6 +244,7 @@ pub(crate) async fn reserve_tx_quota(limiter: &LighterTxRateLimiter, cancel: boo
             },
         }
     }
+
     if let Some(start) = waiting {
         log::debug!(
             "Lighter request quota wait: cancel_only={cancel} elapsed_us={}",
@@ -278,9 +283,7 @@ pub fn build_tx_rate_limiter_with_cancel(
             ..LighterTxRateLimiter::shared(resolve_quota(sendtx_per_min))
         });
     };
-    let ordinary = sendtx_per_min
-        .and_then(NonZeroU32::new)
-        .unwrap_or(NonZeroU32::new(60).expect("non-zero"));
+    let ordinary = resolve_quota(sendtx_per_min).burst_size();
     Arc::new(LighterTxRateLimiter {
         admission: Admission::Split {
             ordinary: Window::new(ordinary),

@@ -511,7 +511,7 @@ pub struct BacktestVenueConfig {
     /// If `OrderAccepted` events should be generated for market orders.
     #[builder(default)]
     use_market_order_acks: bool,
-    /// If order book liquidity consumption should be tracked per level.
+    /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     liquidity_consumption: bool,
     /// If negative cash balances are allowed (borrowing).
@@ -732,6 +732,7 @@ impl BacktestVenueConfig {
     }
 
     /// Returns whether standalone reduce-only limit sizes are preserved.
+    #[must_use]
     pub fn preserve_reduce_only_limit_quantity(&self) -> bool {
         self.preserve_reduce_only_limit_quantity
     }

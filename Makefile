@@ -148,7 +148,6 @@ PY_STUB_INPUT_LIST_COMMAND = { \
 	printf '%s\n' .cargo/config.toml Cargo.lock Cargo.toml Makefile rust-toolchain.toml \
 		python/generate_docstrings.py python/generate_stubs.py python/pyproject.toml python/uv.lock; \
 	find crates -type f \( -name '*.rs' -o -name Cargo.toml \); \
-	find patches/pyo3-stub-gen -type f; \
 	find python/nautilus_trader -type f \( -name '*.py' -o -name '*.pyi' \); \
 }
 # Collect stub prerequisites only when Make can reach the stamp
@@ -209,13 +208,14 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 # clippy reports it under this selection.
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
-	-p nautilus-network -p nautilus-execution -p nautilus-live
+	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic
 SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	package(nautilus-network) + \
 	package(nautilus-execution) + \
+	package(nautilus-aperiodic) + \
 	(package(nautilus-live) & test(test_startup_reconciliation_times_out_waiting_for_mass_status)) + \
 	(package(nautilus-live) & $(SIM_MODULE_FILTER)) + \
 	(package(nautilus-live) & test(~task::tests)) + \
@@ -283,12 +283,12 @@ CORE_CRATES := nautilus-analysis nautilus-backtest nautilus-common nautilus-core
     nautilus-system nautilus-testkit nautilus-trading
 
 # Crates tested in the workspace-compiled adapter lane
-ADAPTER_CRATES := nautilus-architect-ax nautilus-betfair nautilus-binance \
+ADAPTER_CRATES := nautilus-aperiodic nautilus-architect-ax nautilus-betfair nautilus-binance \
     nautilus-blockchain nautilus-bybit nautilus-cli \
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
     nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
     nautilus-kraken nautilus-lighter nautilus-okx nautilus-polymarket nautilus-pyo3 \
-    nautilus-sandbox nautilus-tardis
+    nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis pyo3-stub-gen pyo3-stub-gen-derive
 
 # Workspace members without Rust test functions:
 # nautilus-trader is the container library, and nautilus-tutorials has a binary
@@ -752,6 +752,7 @@ docs-rust: check-cargo-cooldown  #-- Build Rust documentation with cargo doc
 check-docsrs: export DOCS_RS=1
 check-docsrs: export RUSTDOCFLAGS=--cfg docsrs -D warnings
 check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation builds for docs.rs compatibility
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
 		--features example-databento,examples,ffi,high-precision,host \
@@ -766,11 +767,8 @@ MARKDOWNLINT_VERSION := $(shell awk '\
 	found && /^[[:space:]]*rev:[[:space:]]*/ { sub(/^v/, "", $$2); print $$2; exit } \
 ' .pre-commit-config.yaml)
 MARKDOWNLINT ?= npx --yes markdownlint-cli2@$(MARKDOWNLINT_VERSION)
-# File sets mirror the pre-commit scopes: the global patches exclusion for both,
-# plus the markdownlint hook's own exclusions for the linter.
-MARKDOWN_FILES = $(shell git ls-files '*.md' | grep -v '^patches/pyo3-stub-gen/')
-MARKDOWNLINT_FILES = $(shell git ls-files '*.md' | \
-	grep -vE '^(patches/pyo3-stub-gen/|CLA\.md$$|RELEASES\.md$$)')
+MARKDOWN_FILES = $(shell git ls-files '*.md')
+MARKDOWNLINT_FILES = $(filter-out CLA.md RELEASES.md,$(MARKDOWN_FILES))
 
 .PHONY: check-markdown
 check-markdown:  #-- Lint Markdown with markdownlint-cli2 and check table delimiter padding
@@ -796,7 +794,10 @@ LYCHEE_FLAGS = \
 .PHONY: check-docs-links
 check-docs-links:  #-- Check for broken links in documentation (periodic audit)
 	$(info $(M) Checking documentation links)
-	@git ls-files -- '*.rs' ':(exclude)patches/**' \
+	@git ls-files -- '*.rs' ':(exclude)patches/**' ':(exclude)crates/pyo3-stubgen/src/derive/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate/**' ':(exclude)crates/pyo3-stubgen/src/metadata/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate.rs' ':(exclude)crates/pyo3-stubgen/src/pyproject.rs' \
+		':(exclude)crates/pyo3-stubgen/src/rule_name.rs' ':(exclude)crates/pyo3-stubgen/tests/**' \
 		| python3 -B scripts/extract-doc-links.py $(DOC_LINKS)
 	@status=0; \
 	lychee $(LYCHEE_FLAGS) \
@@ -990,7 +991,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
 	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
 	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
-	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-toolchain.bash)
 	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
 	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
 	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
@@ -1297,7 +1298,7 @@ MIRI_PLUGIN_MANIFEST_FILTER ?= -E 'test(/^manifest::/)'
 
 .PHONY: check-miri-toolchain
 check-miri-toolchain:
-	$(Q)bash scripts/ci/check-miri-toolchain.bash
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash miri
 
 .PHONY: check-miri-installed
 check-miri-installed: check-miri-toolchain

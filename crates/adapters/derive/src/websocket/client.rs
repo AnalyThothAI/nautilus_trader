@@ -48,7 +48,7 @@ use nautilus_live::{
 use nautilus_network::{
     ConnectionUrl, SocketState, SocketStateSink,
     backoff::ExponentialBackoff,
-    http::create_standard_nautilus_headers,
+    http::{Url, create_standard_nautilus_headers},
     mode::{ConnectionMode, ReconnectRequestOutcome},
     ratelimiter::clock::MonotonicClock,
     websocket::{
@@ -258,6 +258,7 @@ pub struct DeriveWebSocketClient {
     send_task: Arc<SharedTaskSlot<()>>,
     recovery_task: Arc<SharedTaskSlot<()>>,
     shutdown_errors: Vec<String>,
+    connect_timeout: Duration,
     request_timeout: Duration,
     conn_id: Arc<ArcSwap<String>>,
     rate_limiter: Arc<WsRateLimiter>,
@@ -356,6 +357,7 @@ impl DeriveWebSocketClient {
         let connection_mode = Arc::new(ArcSwap::new(Arc::new(AtomicU8::new(
             ConnectionMode::Closed as u8,
         ))));
+
         let connection_epoch = Arc::new(ArcSwap::new(Arc::new(AtomicU64::new(0))));
 
         // Placeholder channel; replaced by connect() before commands are issued.
@@ -390,6 +392,7 @@ impl DeriveWebSocketClient {
             send_task: Arc::new(SharedTaskSlot::new()),
             recovery_task: Arc::new(SharedTaskSlot::new()),
             shutdown_errors: Vec::new(),
+            connect_timeout: RECONNECT_TIMEOUT,
             request_timeout: WS_REQUEST_TIMEOUT,
             conn_id: Arc::new(ArcSwap::from_pointee(UUID4::new().to_string())),
             rate_limiter,
@@ -437,6 +440,10 @@ impl DeriveWebSocketClient {
     /// Must be called before `connect()`. Defaults to `WS_REQUEST_TIMEOUT`.
     pub fn set_request_timeout(&mut self, timeout: Duration) {
         self.request_timeout = timeout;
+    }
+
+    pub(crate) fn set_connect_timeout(&mut self, timeout: Duration) {
+        self.connect_timeout = timeout;
     }
 
     /// Returns `true` when credentials are configured and the venue has
@@ -489,13 +496,15 @@ impl DeriveWebSocketClient {
 
         let (epoch_handler, raw_rx) = channel_epoch_message_handler();
         let headers = create_standard_nautilus_headers();
+        let url = Url::parse(self.url.expose())
+            .map_err(|_| DeriveWsError::transport("invalid Derive WebSocket URL"))?;
 
         let cfg = WebSocketConfig {
-            url: self.url.expose().to_owned(),
+            url: url.into(),
             headers,
             heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
             heartbeat_payload: None,
-            connect_timeout_ms: Some(RECONNECT_TIMEOUT.as_millis() as u64),
+            connect_timeout_ms: Some(self.connect_timeout.as_millis() as u64),
             reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
             reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
             reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
@@ -1356,8 +1365,10 @@ impl DeriveWebSocketSubscriptionHandle {
         cancel: Option<CancellationToken>,
         epoch: Option<u64>,
     ) -> Result<()> {
+        let topic = DeriveWsChannel::from(channel.clone());
+
         let params = WsSubscribeParams {
-            channels: vec![DeriveWsChannel::from(channel.clone())],
+            channels: vec![topic.clone()],
         };
 
         self.remember_subscription(&channel);
@@ -1417,19 +1428,12 @@ impl DeriveWebSocketSubscriptionHandle {
             let result: WsUnsubscribeResult = decode_default_result(&value)?;
 
             // The data client's channel registry retains ownership during replacement
-            let topic = DeriveWsChannel::from(channel.clone());
-
-            if result
-                .status
-                .get(&topic)
-                .is_some_and(|status| status.as_str() == "ok")
-                && !result.remaining_subscriptions.contains(&topic)
-            {
-                Ok(())
-            } else {
+            if unsubscribe_failure(&result, &topic).is_some() {
                 Err(DeriveWsError::Subscription {
                     details: format!("{channel}: unsubscribe not confirmed"),
                 })
+            } else {
+                Ok(())
             }
         }
     }
@@ -2324,7 +2328,6 @@ async fn login_via_handler(
 ) -> Result<u64> {
     let _receiver = auth_tracker.begin();
     let expected_epoch = connection_epoch.load(Ordering::Acquire);
-
     match send_login_request(rate_limiter, cmd_tx, creds, timeout, expected_epoch).await {
         Ok(())
             if complete_session_authentication(
@@ -2595,13 +2598,10 @@ fn unsubscribe_outcome(
 
     for channel in requested {
         let topic = channel.to_string();
-        match result.status.get(channel) {
-            Some(status) if status == "ok" && !result.remaining_subscriptions.contains(channel) => {
-                subscriptions.confirm_unsubscribe(&topic);
-            }
-            Some(status) if status == "ok" => failures.push(format!("{topic}: still subscribed")),
-            Some(status) => failures.push(format!("{topic}: {status}")),
-            None => failures.push(format!("{topic}: missing channel status")),
+        if let Some(reason) = unsubscribe_failure(result, channel) {
+            failures.push(format!("{topic}: {reason}"));
+        } else {
+            subscriptions.confirm_unsubscribe(&topic);
         }
     }
 
@@ -2611,6 +2611,18 @@ fn unsubscribe_outcome(
         Err(DeriveWsError::Subscription {
             details: failures.join(", "),
         })
+    }
+}
+
+fn unsubscribe_failure(
+    result: &WsUnsubscribeResult,
+    channel: &DeriveWsChannel,
+) -> Option<&'static str> {
+    match result.status.get(channel).map(Ustr::as_str) {
+        Some("ok") if result.remaining_subscriptions.contains(channel) => Some("still subscribed"),
+        Some("ok") => None,
+        Some(status) => Some(status),
+        None => Some("missing channel status"),
     }
 }
 
@@ -2842,6 +2854,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let mode = Arc::clone(&ws_client.connection_mode);
         let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
 
@@ -2903,6 +2916,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let debug = format!("{client:?}");
         assert!(debug.contains(&format!("url: {origin:?}")));
         assert!(!debug.contains("SYN-"));
@@ -2930,6 +2944,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         handle.connection_epoch.load().store(1, Ordering::Release);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
@@ -2982,8 +2997,10 @@ mod tests {
     }
 
     #[rstest]
+    #[case::confirmed(true)]
+    #[case::still_subscribed(false)]
     #[tokio::test]
-    async fn test_replay_ack_cannot_open_queued_book_replacement() {
+    async fn test_replay_ack_cannot_open_queued_book_replacement(#[case] confirmed: bool) {
         let tracker = BookSyncTracker::default();
         let channel = "orderbook.ETH-USDC.1.10";
         let now = Instant::now();
@@ -3010,6 +3027,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         handle.connection_epoch.load().store(2, Ordering::Release);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
@@ -3029,9 +3047,16 @@ mod tests {
         let ack: Value =
             serde_json::from_str(include_str!("../../test_data/spot/ws_subscribe_ack.json"))
                 .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(async { request.await.unwrap() }, async {
-                for method in [methods::PUBLIC_UNSUBSCRIBE, methods::PUBLIC_SUBSCRIBE] {
+
+        let methods = if confirmed {
+            &[methods::PUBLIC_UNSUBSCRIBE, methods::PUBLIC_SUBSCRIBE][..]
+        } else {
+            &[methods::PUBLIC_UNSUBSCRIBE][..]
+        };
+
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request, async {
+                for &method in methods {
                     let HandlerCommand::Request {
                         method: actual_method,
                         params,
@@ -3056,20 +3081,34 @@ mod tests {
                     let result = if method == methods::PUBLIC_SUBSCRIBE {
                         current.gate.open();
                         ack["result"].clone()
-                    } else {
+                    } else if confirmed {
                         serde_json::json!({"status": {channel: "ok"}, "remaining_subscriptions": []})
+                    } else {
+                        serde_json::json!({"status": {channel: "ok"}, "remaining_subscriptions": [channel]})
                     };
                     response_tx
                         .send(Ok(serde_json::value::to_raw_value(&result).unwrap()))
                         .unwrap();
                 }
-            });
+            })
         })
         .await
         .unwrap();
 
-        assert!(tracker.record_snapshot(channel, 101, None, now));
-        assert!(recovery.is_accepted());
+        if confirmed {
+            outcome.unwrap();
+            assert!(tracker.record_snapshot(channel, 101, None, now));
+        } else {
+            let Err(DeriveWsError::Subscription { details }) = outcome else {
+                panic!("expected failed unsubscribe, was {outcome:?}");
+            };
+
+            assert_eq!(details, format!("{channel}: unsubscribe not confirmed"));
+            assert!(cmd_rx.try_recv().is_err());
+            assert!(handle.has_subscription(channel));
+        }
+
+        assert_eq!(recovery.is_accepted(), confirmed);
     }
 
     #[tokio::test]
@@ -3390,6 +3429,38 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn test_unsubscribe_outcome_clears_successes_after_failure() {
+        let failed = "ticker_slim.ETH-PERP.1000";
+        let confirmed = "ticker_slim.BTC-PERP.1000";
+        let subscriptions = SubscriptionState::new('.');
+        for topic in [failed, confirmed] {
+            subscriptions.mark_subscribe(topic);
+            subscriptions.confirm_subscribe(topic);
+            subscriptions.mark_unsubscribe(topic);
+        }
+
+        let channels = [
+            DeriveWsChannel::from(failed),
+            DeriveWsChannel::from(confirmed),
+        ];
+
+        let response = serde_json::from_value(serde_json::json!({
+            "status": {failed: "denied", confirmed: "ok"},
+            "remaining_subscriptions": [failed],
+        }))
+        .unwrap();
+
+        let error = unsubscribe_outcome(&channels, &response, &subscriptions).unwrap_err();
+
+        let DeriveWsError::Subscription { details } = error else {
+            panic!("expected subscription failure, was {error:?}");
+        };
+
+        assert_eq!(details, format!("{failed}: denied"));
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), vec![failed]);
+    }
+
     #[tokio::test]
     #[ignore = "requires Derive public testnet network access"]
     async fn test_live_testnet_unsubscribe_acknowledgement() {
@@ -3399,6 +3470,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         ws.connect().await.unwrap();
         let cmd_tx = ws.cmd_tx.read().await.clone();
         let params = serde_json::json!({"channels": ["ticker_slim.ETH-PERP.1000"]});
@@ -3418,6 +3490,17 @@ mod tests {
             Duration::from_secs(15),
         )
         .await;
+        ws.subscribe_ticker("ETH-PERP", "1000").await.unwrap();
+        assert!(
+            ws.subscription_handle()
+                .has_subscription("ticker_slim.ETH-PERP.1000")
+        );
+        ws.unsubscribe_ticker("ETH-PERP", "1000").await.unwrap();
+        assert!(
+            !ws.subscription_handle()
+                .has_subscription("ticker_slim.ETH-PERP.1000")
+        );
+        assert!(ws.subscriptions.pending_unsubscribe_topics().is_empty());
         ws.disconnect().await.unwrap();
         let subscribe: Value = serde_json::from_str(subscribe.unwrap().get()).unwrap();
         let unsubscribe: Value = serde_json::from_str(unsubscribe.unwrap().get()).unwrap();
@@ -3566,6 +3649,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         assert_eq!(client.url(), "wss://api.derive.xyz/v3/ws");
         assert!(!client.is_authenticated());
         assert!(!client.is_active());
@@ -3759,6 +3843,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         assert_eq!(client.url(), "wss://testnet.api.derive.xyz/v3/ws");
     }
 
@@ -3914,6 +3999,7 @@ mod tests {
             TransportBackend::default(),
             None,
         );
+
         let mut handle = client.execution_handle();
         handle.auth_tracker.succeed();
 
@@ -3921,6 +4007,7 @@ mod tests {
             RateLimits::new(None, None),
             MonotonicClock,
         ));
+
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         *handle.cmd_tx.write().await = cmd_tx;
         for _ in 0..crate::common::rate_limit::DERIVE_WEBSOCKET_NON_MATCHING_TPS

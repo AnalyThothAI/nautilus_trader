@@ -583,7 +583,7 @@ The HTTP URL policy controls the URL context added by `HttpClient`. Diagnostic m
 lower layers are unchanged. For example, TLS certificate verification can include the hostname
 in its errors and dependency logs, even when `redact_url(true)` is set.
 
-:::warning Disable redirects for authenticated requests
+:::warning[Disable redirects for authenticated requests]
 
 Clients that send credentials or signed payloads must set `HttpRedirectPolicy::Reject`. Use an
 equivalent no-redirect policy with other HTTP transports so redirects cannot forward credentials
@@ -925,6 +925,18 @@ definitions in the producing client's parser caches before emitting
 `DataEvent::Data(Data::Instrument(_))`. For a parser in another task, use a shared cache snapshot or
 confirm that it applied the update.
 
+**Periodic refresh.** Skip unchanged definitions only if every cache can still reject stale
+updates and subscribers can recover missed changes. Keep refresh timestamps needed to reject stale replies.
+`InstrumentAny::same_definition` ignores `ts_event` and `ts_init`. Equality compares IDs only.
+
+**Large instrument caches.**
+
+- Merge each batch with one `AtomicMap::rcu` call per cache to avoid a map copy per insert.
+  Reset collected results if a concurrent write triggers a retry. Publish after `rcu` returns.
+- Use `store` for a full replacement when one writer owns the cache.
+- For large, read-heavy caches that need individual updates, use `Arc<InstrumentAny>` if
+  definitions are costly to clone. Map copies share the definitions. Borrow with `load().get()`.
+
 **Apply in execution.** Execution clients with local instrument state own their subscriptions to
 accepted definitions on the message bus. Use `get_instruments_pattern(venue)` for a single venue.
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
@@ -948,6 +960,8 @@ Cover these cases in regression tests.
 
 - **Live changes.** Test a new listing and a precision change without restarting. Verify that
   parsers use each definition and execution receives it.
+- **Filtered refresh.** Verify that caches reject stale replies and restarted execution clients
+  recover missed changes.
 - **Late REST result.** Queue a newer stream update before the REST result and verify that every cache
   keeps the newer definition.
 - **Reset during a fetch.** Verify that the result leaves the caches and event stream untouched.
@@ -1064,9 +1078,10 @@ snapshot parsing. The shared types describe the result of validation and monitor
   reconnects. Advancing empty snapshots count as updates. Replacement uses an unsubscribe/subscribe pair on
   the existing socket. See [Derive order book recovery](../integrations/derive.md#order-book-recovery) for
   timer defaults and the notification correlation limit.
-- **Deribit**: sequences non-grouped channels by `change_id`/`prev_change_id` per instrument and
-  tracks grouped channels as snapshot-only books by exact channel. Replacement uses an
-  unsubscribe/subscribe pair on the existing socket. See
+- **Deribit**: tracks recovery by exact channel. Non-grouped channels sequence by
+  `change_id`/`prev_change_id` and allow one interval per instrument per connection. Grouped
+  channels stream standalone snapshots. Replacement uses an unsubscribe/subscribe pair on the
+  existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
 - **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches
@@ -1252,6 +1267,13 @@ If a periodic check request fails, the engine marks that client failed for the c
 absence for the orders and positions that the client covers. Returning an error is therefore safer than
 returning an empty set.
 
+The default `generate_position_status_reports` returns `Ok(Vec::new())`, and
+`provides_bulk_position_coverage` defaults to `true`. Return `false` for instruments whose positions
+the adapter does not report or whose bulk endpoint can omit open positions. When every responsible
+client reports successfully and declares coverage for the instrument, the runtime check can treat an
+omitted position as flat for that account.
+See [Missing position reports](../concepts/execution/reconciliation_runtime.md#missing-position-reports).
+
 #### Single-order probes
 
 `generate_order_status_report` resolves a single order. After the missing-order retry budget, the engine
@@ -1264,10 +1286,12 @@ Distinguish absence from failure in that probe:
 
 - `Ok(Some(report))` provides status and filled quantity to reconcile, in either mode. Companion fill reports
   supply the executions. The engine also applies reports the adapter infers from absence.
-- `Ok(None)` states that the venue answered and has no such order. Only full-history checks use that answer
-  to resolve an accepted, submitted, or partially filled order to a terminal state. Pending cancel and update
-  states stay unresolved. Open-only checks keep the order open.
-- An error states that the lookup did not answer, so the engine defers resolution to a later check.
+- Return `Ok(None)` only when the lookup succeeds and finds no matching order. Open-only checks keep
+  the order open. In full-history mode, a negative lookup from every responsible client can close an
+  eligible order locally. The venue outcome remains unknown. Retained submissions and pending cancels
+  or updates stay unresolved. See [Order status outcomes](../concepts/execution/reconciliation_runtime.md#order-status-outcomes).
+- Return an error when the lookup fails or its response cannot establish whether a matching order was
+  found. Incomplete coverage defers missing-order resolution to a later check.
 
 A failed lookup returned as `Ok(None)` can reject or cancel an order that is live at the venue in full-history
 mode. The trait default returns `Ok(None)` after logging that the handler is not implemented. Implement this
@@ -1987,18 +2011,18 @@ The status column uses these definitions:
   is not retried.
 - **Unsafe**: An order command or another state change can be applied twice.
 
-| Adapter      | Retry gate                                      | Order commands                                                                                                        | Status         | Notes                                                                                                                          |
-| ------------ | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Architect AX | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                            | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
-| Binance      | Method allowlist: `GET`.                        | Sent once.                                                                                                            | Over-restricts |                                                                                                                                |
-| Betfair      | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                               | Conforms       |                                                                                                                                |
-| Bybit        | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                            | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
-| Coinbase     | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                            | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
-| Derive       | Reads retry. Writes are sent once.              | Sent once.                                                                                                            | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
-| Hyperliquid  | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                            | Conforms       |                                                                                                                                |
-| Kraken spot  | Reads retry. Writes are sent once.              | Sent once.                                                                                                            | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
-| Lighter      | Order and referral writes are sent once.        | Sent once.                                                                                                            | Conforms       |                                                                                                                                |
-| OKX          | Path exemptions. Other `POST` requests retry.   | Submits, algo amend/cancel, and spread cancels send once. Regular execution submit, modify, and cancel use WebSocket. | Unsafe         | Regular HTTP amend and cancel paths still retry.                                                                               |
+| Adapter      | Retry gate                                      | Order commands                                                                                                   | Status         | Notes                                                                                                                          |
+| ------------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Architect AX | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                       | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
+| Binance      | Method allowlist: `GET`.                        | Sent once.                                                                                                       | Over-restricts |                                                                                                                                |
+| Betfair      | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                          | Conforms       |                                                                                                                                |
+| Bybit        | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                       | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
+| Coinbase     | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                       | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
+| Derive       | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
+| Hyperliquid  | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| Kraken spot  | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
+| Lighter      | Order and referral writes are sent once.        | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| OKX          | Path exemptions. Other `POST` requests retry.   | Submits, amendments, algo cancels, and spread cancels send once. Regular execution order commands use WebSocket. | Unsafe         | Regular HTTP cancels still retry via `cancel-batch-orders`.                                                                    |
 
 ### Rate limiting
 

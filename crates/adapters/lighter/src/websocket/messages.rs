@@ -52,43 +52,6 @@ pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 /// Request ID prefix of a single `jsonapi/sendtx`, followed by the signed transaction hash.
 pub(crate) const TX_ID_PREFIX: &str = "tx:";
 
-/// Optional venue diagnostics for a single transaction request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TxResources {
-    pub remaining_send_tx: Option<i64>,
-    pub remaining_cancel_tx: Option<i64>,
-    pub volume_quota_remaining: Option<i64>,
-}
-
-impl TxResources {
-    pub(crate) fn from_frame(frame: &serde_json::Value) -> Self {
-        let read = |name: &str| {
-            frame
-                .get(name)
-                .and_then(tx_resource_value)
-                .or_else(|| frame.get("error")?.get(name).and_then(tx_resource_value))
-        };
-        Self {
-            remaining_send_tx: read("remaining_send_tx"),
-            remaining_cancel_tx: read("remaining_cancel_tx"),
-            volume_quota_remaining: read("volume_quota_remaining"),
-        }
-    }
-
-    // A response has no account watermark, so it never replenishes a local allocation
-    pub(crate) fn log_matched(&self, connection_epoch: u64, request_id: &str) {
-        if *self != Self::default() {
-            log::debug!(
-                "Lighter transaction resources epoch={connection_epoch} id={request_id} \
-                 remaining_send_tx={:?} remaining_cancel_tx={:?} volume_quota_remaining={:?}",
-                self.remaining_send_tx,
-                self.remaining_cancel_tx,
-                self.volume_quota_remaining,
-            );
-        }
-    }
-}
-
 /// Inbound message produced by the Lighter feed handler and consumed by the
 /// data and execution clients.
 ///
@@ -121,25 +84,25 @@ pub enum NautilusWsMessage {
     AccountState(Box<AccountState>),
     SendTxAck {
         connection_epoch: u64,
-        resources: TxResources,
         tx_hash: Option<String>,
         code: i64,
+        metadata: SendTxResponseMetadata,
     },
     SendTxRejected {
         connection_epoch: u64,
-        resources: TxResources,
         source: SendTxRejectionSource,
         code: Option<i64>,
         message: String,
         tx_hash: Option<String>,
+        metadata: SendTxResponseMetadata,
     },
     SendTxBatchResult {
         connection_epoch: u64,
-        resources: TxResources,
         id: String,
         code: i64,
         message: String,
         tx_hashes: Vec<String>,
+        metadata: SendTxResponseMetadata,
     },
     AccountTx {
         connection_epoch: u64,
@@ -159,23 +122,66 @@ pub enum NautilusWsMessage {
 
 impl NautilusWsMessage {
     #[must_use]
-    pub(crate) fn with_connection_epoch(mut self, epoch: u64) -> Self {
+    pub(crate) fn with_connection_epoch(mut self, connection_epoch: u64) -> Self {
         match &mut self {
             Self::AccountTx {
-                connection_epoch, ..
+                connection_epoch: epoch,
+                ..
             }
             | Self::SendTxAck {
-                connection_epoch, ..
+                connection_epoch: epoch,
+                ..
             }
             | Self::SendTxRejected {
-                connection_epoch, ..
+                connection_epoch: epoch,
+                ..
             }
             | Self::SendTxBatchResult {
-                connection_epoch, ..
-            } => *connection_epoch = epoch,
+                connection_epoch: epoch,
+                ..
+            } => *epoch = connection_epoch,
             _ => {}
         }
+
         self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendTxResponseMetadata {
+    pub predicted_execution_time_ms: Option<i64>,
+    pub volume_quota_remaining: Option<i64>,
+    pub remaining_send_tx: Option<i64>,
+    pub remaining_cancel_tx: Option<i64>,
+}
+
+impl SendTxResponseMetadata {
+    pub(super) fn from_json(frame: &serde_json::Value) -> Self {
+        let read = |name: &str| {
+            frame
+                .get(name)
+                .and_then(tx_resource_value)
+                .or_else(|| frame.get("error")?.get(name).and_then(tx_resource_value))
+        };
+        Self {
+            predicted_execution_time_ms: frame["predicted_execution_time_ms"].as_i64(),
+            remaining_send_tx: read("remaining_send_tx"),
+            remaining_cancel_tx: read("remaining_cancel_tx"),
+            volume_quota_remaining: read("volume_quota_remaining"),
+        }
+    }
+
+    // A response has no account watermark, so it never replenishes a local allocation
+    pub(crate) fn log_matched(&self, connection_epoch: u64, request_id: &str) {
+        if *self != Self::default() {
+            log::debug!(
+                "Lighter transaction resources epoch={connection_epoch} id={request_id} \
+                 remaining_send_tx={:?} remaining_cancel_tx={:?} volume_quota_remaining={:?}",
+                self.remaining_send_tx,
+                self.remaining_cancel_tx,
+                self.volume_quota_remaining,
+            );
+        }
     }
 }
 
@@ -503,6 +509,41 @@ pub struct LighterWsTx {
     pub hash: String,
     pub status: LighterTxStatus,
     pub event_info: String,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tx_type: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_index: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_index: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nonce: Option<i64>,
+}
+
+fn deserialize_tx_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<i64>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .and_then(|value| T::try_from(value).ok()))
 }
 
 /// A venue WebSocket data or account frame.
@@ -939,6 +980,7 @@ where
             while let Some(trade) = seq.next_element::<LighterTrade>()? {
                 trades.push(trade);
             }
+
             Ok(trades)
         }
 
@@ -949,6 +991,7 @@ where
             {
                 trades.append(&mut market_trades);
             }
+
             Ok(trades)
         }
     }
@@ -971,7 +1014,7 @@ mod tests {
 
     #[rstest]
     fn null_fields_do_not_hide_nested_resource_observations() {
-        let observed = TxResources::from_frame(&serde_json::json!({
+        let observed = SendTxResponseMetadata::from_json(&serde_json::json!({
             "remaining_send_tx": 0,
             "remaining_cancel_tx": null,
             "error": {"remaining_send_tx": 7, "remaining_cancel_tx": "8"}
@@ -1133,6 +1176,7 @@ mod tests {
             account_index: 1234,
         }
         .subscription_channel();
+
         let request = LighterWsRequest::subscribe_auth(channel, "token");
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1200,7 +1244,6 @@ mod tests {
     #[rstest]
     fn test_order_book_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::OrderBook {
                 channel,
@@ -1223,7 +1266,6 @@ mod tests {
     #[rstest]
     fn test_trade_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, nonce, .. } => {
                 assert_eq!(nonce, 8_630_448_841);
@@ -1245,7 +1287,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade {
                 liquidation_trades,
@@ -1266,7 +1307,6 @@ mod tests {
         payload["trades"] = serde_json::json!({ "0": trades });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, .. } => {
                 assert_eq!(trades.len(), 1);
@@ -1279,7 +1319,6 @@ mod tests {
     #[rstest]
     fn test_ticker_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Ticker {
                 channel,
@@ -1306,7 +1345,6 @@ mod tests {
     #[rstest]
     fn test_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1335,7 +1373,6 @@ mod tests {
     #[rstest]
     fn test_empty_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1359,7 +1396,6 @@ mod tests {
     #[rstest]
     fn test_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1382,7 +1418,6 @@ mod tests {
     #[rstest]
     fn test_empty_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1409,7 +1444,6 @@ mod tests {
     #[rstest]
     fn test_trade_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TradeSnapshot {
                 channel,
@@ -1429,7 +1463,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_single_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_SINGLE).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 channel,
@@ -1474,7 +1507,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 market_stats: LighterMarketStatsPayload::All(stats),
@@ -1602,7 +1634,6 @@ mod tests {
     #[rstest]
     fn test_spot_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_SPOT_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::SpotMarketStats {
                 spot_market_stats: LighterSpotMarketStatsPayload::All(stats),
@@ -1626,7 +1657,6 @@ mod tests {
         // sits at asset_id=3, balance=10 on spot, margin_balance=40 on
         // perp, margin_mode="disabled", no spot-order reservation.
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_ASSETS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets {
                 assets,
@@ -1671,7 +1701,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets { assets, .. } => {
                 assert_eq!(
@@ -1686,7 +1715,6 @@ mod tests {
     #[rstest]
     fn test_account_orders_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ORDERS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountOrders {
                 account,
@@ -1784,7 +1812,6 @@ mod tests {
     #[rstest]
     fn test_account_all_trades_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_TRADES_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllTrades { channel, trades } => {
                 assert_eq!(channel, Ustr::from("account_all_trades:1234"));
@@ -1800,7 +1827,6 @@ mod tests {
     #[rstest]
     fn test_account_all_positions_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositions {
                 channel, positions, ..
@@ -1821,7 +1847,6 @@ mod tests {
             serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
         value["type"] = serde_json::json!("subscribed/account_all_positions");
         let frame: LighterWsFrame = serde_json::from_value(value).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositionsSnapshot {
                 channel, positions, ..
@@ -1906,7 +1931,6 @@ mod tests {
     #[rstest]
     fn test_height_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_HEIGHT_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Height {
                 channel,
@@ -1964,7 +1988,6 @@ mod tests {
     #[rstest]
     fn test_candle_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::CandleSnapshot {
                 channel,
@@ -2006,7 +2029,6 @@ mod tests {
     #[rstest]
     fn test_candle_update_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Candle {
                 channel,

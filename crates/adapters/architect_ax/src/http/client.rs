@@ -26,12 +26,14 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use http::Method;
 use jiff::{Timestamp, civil::Date};
 use nautilus_core::{
-    AtomicMap, AtomicTime, UUID4, nanos::UnixNanos, string::secret::SecretString,
+    AtomicMap, AtomicTime, UUID4,
+    nanos::UnixNanos,
+    string::secret::{REDACTED, SecretString},
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
@@ -47,7 +49,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     backoff::ExponentialBackoff,
-    http::{HttpClient, HttpRedirectPolicy, create_standard_nautilus_headers},
+    http::{HttpClient, HttpClientError, HttpRedirectPolicy, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
 };
@@ -90,7 +92,7 @@ use crate::common::{
         AX_ORDERS_URL,
     },
     credential::Credential,
-    enums::AxCandleWidth,
+    enums::{AxCandleWidth, AxOrderStatus},
     parse::{ax_timestamp_stn_to_unix_nanos, cid_to_client_order_id, client_order_id_to_cid},
 };
 
@@ -404,19 +406,10 @@ impl AxRawHttpClient {
         let is_idempotent = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         let should_retry = |error: &AxHttpError| -> bool { is_idempotent && error.is_retryable() };
 
-        let create_error = |error: RetryError| -> AxHttpError {
-            match error {
-                RetryError::Canceled => {
-                    AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
-                }
-                error => AxHttpError::NetworkError(error.to_string()),
-            }
-        };
-
         let cancel_token = self.cancellation_token.read().clone();
 
         self.retry_manager
-            .invocation(endpoint.as_str(), operation, should_retry, create_error)
+            .invocation(endpoint.as_str(), operation, should_retry, retry_error)
             .cancellation_token(&cancel_token)
             .execute()
             .await
@@ -554,17 +547,62 @@ impl AxRawHttpClient {
     ) -> Result<AxAuthenticateResponse, AxHttpError> {
         let request = AuthenticateApiKeyRequest::new(api_key, api_secret, expiration_seconds);
 
-        let body = serde_json::to_vec(&request)
-            .map_err(|e| AxHttpError::JsonError(format!("Failed to serialize request: {e}")))?;
+        let body = serde_json::to_string(&request)
+            .map(SecretString::from)
+            .map_err(|_| {
+                AxHttpError::JsonError("Failed to serialize authentication request".into())
+            })?;
 
-        self.send_request::<AxAuthenticateResponse, ()>(
-            Method::POST,
-            "/authenticate",
-            None,
-            Some(body),
-            false,
-        )
-        .await
+        let endpoint = "/authenticate";
+        let url = format!("{}{endpoint}", self.base_url);
+        let mut headers = Self::default_headers();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let rate_limit_keys = Self::rate_limit_keys(endpoint);
+
+        let operation = || async {
+            let response = self
+                .client
+                .request_with_secret_body(
+                    Method::POST,
+                    url.clone(),
+                    None,
+                    Some(headers.clone()),
+                    body.clone(),
+                    None,
+                    Some(rate_limit_keys.clone()),
+                )
+                .await
+                .map_err(|e| {
+                    let message = match e {
+                        HttpClientError::TimeoutError(_) => "Authentication request timed out",
+                        _ => "Authentication HTTP request failed",
+                    };
+
+                    AxHttpError::NetworkError(message.to_string())
+                })?;
+
+            let status = response.status.as_u16();
+            if !response.status.is_success() {
+                return Err(AxHttpError::UnexpectedStatus {
+                    status,
+                    body: REDACTED.to_string(),
+                });
+            }
+
+            serde_json::from_slice(&response.body).map_err(|_| {
+                AxHttpError::JsonError(format!(
+                    "Failed to deserialize authentication response (HTTP {status})"
+                ))
+            })
+        };
+
+        let cancel_token = self.cancellation_token.read().clone();
+
+        self.retry_manager
+            .invocation(endpoint, operation, |_| false, retry_error)
+            .cancellation_token(&cancel_token)
+            .execute()
+            .await
     }
 
     /// Authenticates using stored credentials or environment variables.
@@ -1154,6 +1192,15 @@ impl AxRawHttpClient {
     }
 }
 
+fn retry_error(e: RetryError) -> AxHttpError {
+    match e {
+        RetryError::Canceled => {
+            AxHttpError::Canceled("Adapter disconnecting or shutting down".to_string())
+        }
+        e => AxHttpError::NetworkError(e.to_string()),
+    }
+}
+
 fn retry_config(
     timeout_secs: u64,
     max_retries: u32,
@@ -1388,6 +1435,33 @@ impl AxHttpClient {
             }
         });
         self.cache_initialized.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cache_fresh_instruments(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> Vec<InstrumentAny> {
+        let mut accepted = Vec::with_capacity(instruments.len());
+        self.instruments_cache.rcu(|cache| {
+            accepted.clear();
+
+            for instrument in instruments {
+                let symbol = instrument.raw_symbol().inner();
+                if cache
+                    .get(&symbol)
+                    .is_none_or(|current| current.ts_init() <= instrument.ts_init())
+                {
+                    cache.insert(symbol, instrument.clone());
+                    accepted.push(instrument.clone());
+                }
+            }
+        });
+
+        if !accepted.is_empty() {
+            self.cache_initialized.store(true, Ordering::Release);
+        }
+
+        accepted
     }
 
     /// Caches a single instrument.
@@ -2149,7 +2223,7 @@ impl AxHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
         cid_resolver: Option<F>,
-    ) -> anyhow::Result<Option<OrderStatusReport>>
+    ) -> anyhow::Result<Option<(OrderStatusReport, AxOrderStatus)>>
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
@@ -2203,7 +2277,7 @@ impl AxHttpClient {
             update_order_report_timestamps(std::slice::from_mut(&mut report), &fills);
         }
 
-        Ok(Some(report))
+        Ok(Some((report, order.o)))
     }
 
     /// Requests open orders from Ax and parses them to Nautilus [`OrderStatusReport`].
@@ -2371,7 +2445,23 @@ impl AxHttpClient {
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
-        let mut reports = self
+        let (reports, _) = self
+            .request_order_history_with_fill_timestamps(account_id, start, end, cid_resolver)
+            .await?;
+        Ok(reports)
+    }
+
+    pub(crate) async fn request_order_history_with_fill_timestamps<F>(
+        &self,
+        account_id: AccountId,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        cid_resolver: Option<F>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
+    where
+        F: Fn(u64) -> Option<ClientOrderId>,
+    {
+        let (mut reports, replaced) = self
             .request_order_history(account_id, start, end, cid_resolver)
             .await?;
 
@@ -2383,7 +2473,7 @@ impl AxHttpClient {
             update_order_report_timestamps(&mut reports, &fills);
         }
 
-        Ok(reports)
+        Ok((reports, replaced))
     }
 
     pub(crate) async fn request_order_history<F>(
@@ -2392,7 +2482,7 @@ impl AxHttpClient {
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
         cid_resolver: Option<F>,
-    ) -> anyhow::Result<Vec<OrderStatusReport>>
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, AHashSet<VenueOrderId>)>
     where
         F: Fn(u64) -> Option<ClientOrderId>,
     {
@@ -2412,11 +2502,12 @@ impl AxHttpClient {
 
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::with_capacity(orders.len());
+        let mut replaced = AHashSet::new();
 
         for order in &orders {
             let instrument = self.resolve_report_instrument(order.s).await?;
 
-            let report = parse_order_detail_status_report(
+            let mut report = parse_order_detail_status_report(
                 order,
                 account_id,
                 &instrument,
@@ -2424,10 +2515,17 @@ impl AxHttpClient {
                 cid_resolver.as_ref(),
             )
             .with_context(|| format!("failed to parse AX order {}", order.oid))?;
+
+            // AX keeps the CID on replacement, so only the venue ID identifies the old leg
+            if order.o == AxOrderStatus::Replaced {
+                report.client_order_id = None;
+                replaced.insert(report.venue_order_id);
+            }
+
             reports.push(report);
         }
 
-        Ok(reports)
+        Ok((reports, replaced))
     }
 
     async fn request_order_details(

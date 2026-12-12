@@ -59,7 +59,7 @@ duplicate ID is rejected at registration (a `RuntimeError` in Python).
 Treat configuration as construction data for the actor. Read user-supplied settings through
 `self.config`, and keep runtime state on the actor itself.
 
-:::info Rust implementation
+:::info[Rust implementation]
 Rust actors store runtime identity and state in `DataActorCore`. Read the runtime ID through
 `actor_id()` rather than expecting a generated ID to be written back into `DataActorConfig`.
 A Rust actor without a configured `actor_id` registers as `DataActor` whatever its type, so give
@@ -749,6 +749,9 @@ Scalar derived sources keep their own catalog inference.
   `single_bar_type()`. Construct partial errors with `SubscriptionError::instruments` or `SubscriptionError::bars`.
 
 ### Callback handlers
+
+During a backtest or live run, the system queues handler calls and delivers them in publication
+order at boundary points. See [Callback Queueing](callback_queueing.md).
 
 Common data operations map to these handlers:
 

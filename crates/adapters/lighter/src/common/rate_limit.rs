@@ -208,6 +208,7 @@ mod tests {
         for _ in 0..LIGHTER_WS_MESSAGE_BURST {
             assert!(limiter.check_key(&key).is_ok());
         }
+
         assert!(limiter.check_key(&key).is_err());
     }
 }

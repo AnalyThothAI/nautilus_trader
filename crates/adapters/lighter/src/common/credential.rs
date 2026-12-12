@@ -24,7 +24,7 @@ use std::{fmt::Debug, str};
 
 use anyhow::Context;
 use nautilus_core::{env::get_or_env_var_opt, hex, string::secret::REDACTED};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     common::enums::{LighterDeployment, LighterEnvironment},
@@ -128,11 +128,13 @@ impl Credential {
         let api_key_index = ensure_api_key_index(api_key_index)?;
         let account_index = i64::try_from(account_index)
             .context("Lighter account index exceeds signed 64-bit range")?;
+
         let credential = Self {
             api_key_index,
             account_index,
             api_secret: api_secret.into().into_bytes().into_boxed_slice(),
         };
+
         credential.private_key()?;
         Ok(credential)
     }
@@ -221,12 +223,9 @@ impl Credential {
     /// Returns an error if the secret is not 40-byte hex, with or without a
     /// `0x` prefix.
     pub fn private_key(&self) -> anyhow::Result<PrivateKey> {
-        let mut bytes = [0_u8; SCALAR_BYTES];
         let secret =
             str::from_utf8(&self.api_secret).context("Lighter API secret must be UTF-8")?;
-        let decoded = decode_private_key_hex(secret)?;
-        bytes.copy_from_slice(&decoded);
-        Ok(PrivateKey::from_le_bytes_reduce(bytes))
+        decode_private_key_hex(secret)
     }
 }
 
@@ -250,12 +249,14 @@ pub(crate) fn scrub_auth(text: &str) -> String {
             if abs_start < end {
                 out.push_str(REDACTED);
             }
+
             idx = end;
         } else {
             out.push_str(&text[idx..]);
             break;
         }
     }
+
     out
 }
 
@@ -317,18 +318,31 @@ fn ensure_api_key_index(value: u8) -> anyhow::Result<u8> {
     Ok(value)
 }
 
-fn decode_private_key_hex(value: &str) -> anyhow::Result<Vec<u8>> {
+fn decode_private_key_hex(value: &str) -> anyhow::Result<PrivateKey> {
     let value = value.trim();
     let hex = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
-    let bytes = hex::decode(hex).context("Lighter API secret must be valid hex")?;
+    let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(hex::DecodeError::OddLength).context("Lighter API secret must be valid hex");
+    }
+
+    let mut bytes = Zeroizing::new([0_u8; SCALAR_BYTES]);
+
+    for (index, pair) in pairs.iter().enumerate() {
+        let [byte] = hex::decode_array(pair).context("Lighter API secret must be valid hex")?;
+        if let Some(slot) = bytes.get_mut(index) {
+            *slot = byte;
+        }
+    }
+
     anyhow::ensure!(
-        bytes.len() == SCALAR_BYTES,
+        pairs.len() == SCALAR_BYTES,
         "Lighter API secret must be a 40-byte hex private key"
     );
-    Ok(bytes)
+    Ok(PrivateKey::from_le_bytes_reduce(*bytes))
 }
 
 #[cfg(test)]
@@ -457,15 +471,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_private_key_accepts_prefixed_hex() {
-        let lower_prefixed = format!("0x{PRIVATE_KEY_HEX}");
-        let upper_prefixed = format!("0X{PRIVATE_KEY_HEX}");
+    #[case::lower("0x")]
+    #[case::upper("0X")]
+    fn test_private_key_accepts_prefixed_hex(#[case] prefix: &str) {
+        let input = format!("{prefix}{PRIVATE_KEY_HEX}");
+        let credential = Credential::new(4, input, 12_345).unwrap();
+        let expected = hex::decode_array(PRIVATE_KEY_HEX).unwrap();
 
-        let lower = Credential::new(4, lower_prefixed, 12_345).unwrap();
-        let upper = Credential::new(4, upper_prefixed, 12_345).unwrap();
-
-        assert!(lower.private_key().is_ok());
-        assert!(upper.private_key().is_ok());
+        assert_eq!(credential.private_key().unwrap().to_le_bytes(), expected);
     }
 
     #[rstest]
