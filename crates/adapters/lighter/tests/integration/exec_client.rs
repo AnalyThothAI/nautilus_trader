@@ -105,10 +105,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::{
-    ratelimiter::quota::Quota,
-    websocket::TransportBackend,
-};
+use nautilus_network::{ratelimiter::quota::Quota, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -14963,9 +14960,15 @@ async fn test_scheduled_cancel_refresh_retries_and_reconnects() {
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
     config.scheduled_cancel_timeout_secs = Some(420);
+    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
+    config.tx_activity = Some(activity.clone());
+    config.sendtx_quota_per_min = Some(10);
+    config.cancel_quota_per_min = Some(2);
     let (mut client, _, _) = build_client_with(config);
     client.connect().await.unwrap();
     client.connect().await.unwrap();
+    let first_due = activity.first_renewal_due_ns().unwrap();
+    assert_eq!(activity.take().renewal_times_ns.len(), 1);
     state.tx_responses_by_nonce.lock().await.insert(
         TEST_NEXT_NONCE + 1,
         json!({"status":2,"event_info":r#"{"ae":"temporary failure"}"#}),
@@ -15005,6 +15008,10 @@ async fn test_scheduled_cancel_refresh_retries_and_reconnects() {
     );
     assert_eq!(send_tx_info(&state.send_txs().await[4])["Nonce"], 777);
     client.disconnect().await.unwrap();
+    assert_eq!(activity.first_renewal_due_ns(), Some(first_due));
+    let counts = activity.take();
+    assert_eq!(counts.ordinary, 4);
+    assert_eq!(counts.renewal_times_ns.len(), 3);
     let retained = state.send_txs().await;
     assert!(client.scheduled_cancel_handle.is_none());
     assert_eq!(state.send_txs().await, retained);

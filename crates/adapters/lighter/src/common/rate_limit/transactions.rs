@@ -40,13 +40,27 @@ pub struct TxCounts {
 
 /// Optional single-consumer observer across the account's HTTP and WS writers.
 #[derive(Debug, Default)]
-pub struct LighterTxActivity(Mutex<TxCounts>);
+pub struct LighterTxActivity {
+    counts: Mutex<TxCounts>,
+    first_renewal_due_ns: Mutex<Option<u64>>,
+}
 
 impl LighterTxActivity {
     /// Atomically drains writes since the preceding account observation.
     #[must_use]
     pub fn take(&self) -> TxCounts {
-        std::mem::take(&mut *self.0.lock())
+        std::mem::take(&mut *self.counts.lock())
+    }
+
+    /// Returns the first periodic refresh after a successful arm, in Unix nanoseconds.
+    /// Extra reconnect writes do not shift this schedule or drain it with the counts.
+    #[must_use]
+    pub fn first_renewal_due_ns(&self) -> Option<u64> {
+        *self.first_renewal_due_ns.lock()
+    }
+
+    pub(crate) fn set_first_renewal_due_ns(&self, due: u64) {
+        *self.first_renewal_due_ns.lock() = Some(due);
     }
 }
 
@@ -96,7 +110,7 @@ impl LighterTxRateLimiter {
 
     pub(crate) fn record_request(&self, types: &[u8]) {
         if let Some(activity) = &self.activity {
-            let mut counts = activity.0.lock();
+            let mut counts = activity.counts.lock();
             if cancel_only(types) {
                 counts.cancels += 1;
                 counts.cancel_orders += types.len() as u64;
@@ -108,7 +122,7 @@ impl LighterTxRateLimiter {
 
     pub(crate) fn record_renewal(&self, at_ns: u64) {
         if let Some(activity) = &self.activity {
-            let mut counts = activity.0.lock();
+            let mut counts = activity.counts.lock();
             counts.ordinary += 1;
             counts.renewal_times_ns.push(at_ns);
         }
