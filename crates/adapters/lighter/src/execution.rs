@@ -1629,7 +1629,10 @@ impl LighterExecutionClient {
                                             );
                                             nonce_refresh_retry
                                                 .clone()
-                                                .spawn(connection_epoch);
+                                                .spawn(
+                                                    connection_epoch,
+                                                    Some(Arc::clone(&scheduled_cancel_notify)),
+                                                );
                                         }
                                     }
                                 }
@@ -1657,7 +1660,7 @@ impl LighterExecutionClient {
                                         if resync && ws_client.connection_epoch() == connection_epoch {
                                             nonce_ready_connection_epoch.store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
 
-                                            nonce_refresh_retry.clone().spawn(connection_epoch);
+                                            nonce_refresh_retry.clone().spawn(connection_epoch, None);
                                         }
                                         acked
                                     }
@@ -1773,7 +1776,7 @@ impl LighterExecutionClient {
                                             );
                                             nonce_refresh_retry
                                                 .clone()
-                                                .spawn(connection_epoch);
+                                                .spawn(connection_epoch, None);
                                         }
                                     }
                                 }
@@ -3127,7 +3130,7 @@ struct NonceRefreshRetry {
 }
 
 impl NonceRefreshRetry {
-    fn spawn(self, connection_epoch: u64) {
+    fn spawn(self, connection_epoch: u64, rearm: Option<Arc<tokio::sync::Notify>>) {
         let pending_tasks = self.pending_tasks.clone();
 
         let future = async move {
@@ -3142,9 +3145,7 @@ impl NonceRefreshRetry {
                     () = tokio::time::sleep(retry_delay) => {}
                 }
 
-                if self.ws_client.connection_epoch() != connection_epoch
-                    || self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
-                {
+                if self.ws_client.connection_epoch() != connection_epoch {
                     return;
                 }
 
@@ -3153,10 +3154,12 @@ impl NonceRefreshRetry {
                     guard = self.submission_gate.write() => guard,
                 };
 
-                if self.ws_client.connection_epoch() != connection_epoch
-                    || self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
-                {
+                if self.ws_client.connection_epoch() != connection_epoch {
                     return;
+                }
+                // Another refresh may have recovered this same connection while we waited.
+                if self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch {
+                    break;
                 }
 
                 let result = tokio::select! {
@@ -3185,7 +3188,7 @@ impl NonceRefreshRetry {
                             credential.account_index(),
                             response.nonce,
                         );
-                        return;
+                        break;
                     }
                     Err(e) => {
                         log::warn!(
@@ -3198,6 +3201,10 @@ impl NonceRefreshRetry {
                 retry_delay = retry_delay
                     .saturating_mul(2)
                     .min(NONCE_REFRESH_RETRY_MAX_DELAY);
+            }
+            // Release the submission gate before waking the protection writer.
+            if let Some(notify) = rearm {
+                notify.notify_one();
             }
         };
 
@@ -26282,8 +26289,15 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::reconnect(true, false)]
+    #[case::concurrent_recovery(true, true)]
+    #[case::invalid_nonce(false, false)]
     #[tokio::test]
-    async fn nonce_refresh_retry_reopens_submission_with_replacement_baseline() {
+    async fn nonce_refresh_retry_reopens_submission_with_replacement_baseline(
+        #[case] reconnect: bool,
+        #[case] recovered: bool,
+    ) {
         let (base_url_http, requests) = spawn_counting_next_nonce_server(100).await;
         let mut config = test_config();
         config.base_url_http = Some(base_url_http);
@@ -26308,7 +26322,10 @@ mod tests {
             cancellation_token: client.cancellation_token.clone(),
             pending_tasks: client.pending_tasks.spawner().expect("task spawner"),
         }
-        .spawn(connection_epoch);
+        .spawn(
+            connection_epoch,
+            reconnect.then(|| Arc::clone(&client.scheduled_cancel_notify)),
+        );
 
         assert_eq!(client.pending_tasks.len(), 1);
 
@@ -26319,16 +26336,29 @@ mod tests {
             err.to_string(),
             format!("Lighter nonce refresh is pending for connection epoch {connection_epoch}"),
         );
+        if recovered {
+            client
+                .dispatch
+                .nonce_manager
+                .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, 100);
+            client
+                .nonce_ready_connection_epoch
+                .store(connection_epoch, Ordering::Release);
+        }
         wait_until_async(
             || async {
                 client.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
+                    && client.pending_tasks.all_finished()
             },
             Duration::from_secs(3),
         )
         .await;
 
+        let notify = &client.scheduled_cancel_notify;
+        assert_eq!(notify.notified().now_or_never().is_some(), reconnect);
+        assert!(notify.notified().now_or_never().is_none());
         let reserved = client.build_tx_context(&credential).unwrap();
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), usize::from(!recovered));
         assert_eq!(reserved.context.nonce, 100);
         assert_eq!(
             client

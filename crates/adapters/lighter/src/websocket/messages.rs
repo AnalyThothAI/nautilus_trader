@@ -65,8 +65,8 @@ impl TxResources {
         let read = |name: &str| {
             frame
                 .get(name)
-                .or_else(|| frame.get("error")?.get(name))
                 .and_then(tx_resource_value)
+                .or_else(|| frame.get("error")?.get(name).and_then(tx_resource_value))
         };
         Self {
             remaining_send_tx: read("remaining_send_tx"),
@@ -968,6 +968,18 @@ mod tests {
         LighterOrderKind, LighterOrderStatus, LighterOrderTimeInForce, LighterTradeType,
         LighterTriggerStatus,
     };
+
+    #[rstest]
+    fn null_fields_do_not_hide_nested_resource_observations() {
+        let observed = TxResources::from_frame(&serde_json::json!({
+            "remaining_send_tx": 0,
+            "remaining_cancel_tx": null,
+            "error": {"remaining_send_tx": 7, "remaining_cancel_tx": "8"}
+        }));
+        assert_eq!(observed.remaining_send_tx, Some(0));
+        assert_eq!(observed.remaining_cancel_tx, Some(8));
+        assert_eq!(observed.volume_quota_remaining, None);
+    }
 
     const WS_ORDER_BOOK_UPDATE: &str = include_str!("../../test_data/ws_order_book_update.json");
     const WS_ORDER_BOOK_SUBSCRIBED: &str =
