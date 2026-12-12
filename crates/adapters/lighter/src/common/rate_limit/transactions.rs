@@ -115,10 +115,11 @@ impl LighterTxRateLimiter {
     }
 
     pub(crate) fn record_request(&self, types: &[u8], renewal_ns: Option<u64>, uncertain_ws: bool) {
+        use LighterTxType::{CancelAllOrders, CreateGroupedOrders, CreateOrder, ModifyOrder};
+
         let Some(activity) = &self.activity else {
             return;
         };
-        use LighterTxType::{CancelAllOrders, CreateGroupedOrders, CreateOrder, ModifyOrder};
         let billable = [
             CreateOrder as u8,
             ModifyOrder as u8,
@@ -282,9 +283,7 @@ pub fn build_tx_rate_limiter_with_cancel(
             ..LighterTxRateLimiter::shared(resolve_quota(sendtx_per_min))
         });
     };
-    let ordinary = sendtx_per_min
-        .and_then(NonZeroU32::new)
-        .unwrap_or(NonZeroU32::new(60).expect("non-zero"));
+    let ordinary = resolve_quota(sendtx_per_min).burst_size();
     Arc::new(LighterTxRateLimiter {
         admission: Admission::Split {
             ordinary: Window::new(ordinary),

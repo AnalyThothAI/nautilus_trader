@@ -2009,7 +2009,7 @@ impl LighterExecutionClient {
 
     fn dispatch_create_order_plan(
         &self,
-        plan: CreateOrderPlan,
+        plan: &CreateOrderPlan,
         credential: &Credential,
         mut trace: Option<CreateSendTrace>,
     ) -> anyhow::Result<()> {
@@ -2026,7 +2026,7 @@ impl LighterExecutionClient {
             return Ok(());
         };
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignStart);
-        let prepared = context.sign_create_order(&plan)?;
+        let prepared = context.sign_create_order(plan)?;
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignDone);
         CreateSendTrace::mark(&mut trace, CreateSendMark::Spawn);
         self.spawn_task("submit_order", async move {
@@ -2316,7 +2316,7 @@ impl LighterExecutionClient {
                     Ok(prepared) => {
                         context
                             .send_cancel_order(prepared, emit_cancel_rejected, Some(permit))
-                            .await
+                            .await;
                     }
                     Err(e) => context.reject_batch_plan(
                         &BatchOrderPlan::Cancel(plan, emit_cancel_rejected),
@@ -7836,7 +7836,7 @@ impl ExecutionClient for LighterExecutionClient {
             }
         };
 
-        if let Err(e) = self.dispatch_create_order_plan(plan, credential, trace) {
+        if let Err(e) = self.dispatch_create_order_plan(&plan, credential, trace) {
             let reason = OrderDeniedReason::SubmitFailed {
                 detail: format!("Lighter submit_order failed: {e:#}"),
             };
@@ -13645,6 +13645,7 @@ mod tests {
             rate_limit::{LighterTxActivity, TxCounts, build_tx_rate_limiter},
         },
         http::models::{LighterNextNonce, LighterOrders, LighterTx},
+        websocket::messages::SendTxResponseMetadata,
     };
 
     const TEST_PRIVATE_KEY: &str =
@@ -14075,7 +14076,7 @@ mod tests {
         let credential = client.credential.as_ref().unwrap();
         assert!(
             client
-                .dispatch_create_order_plan(plan, credential, None)
+                .dispatch_create_order_plan(&plan, credential, None)
                 .is_err()
         );
         drop(guard);
@@ -14155,7 +14156,7 @@ mod tests {
             );
             let plan = client.prepare_create_order_plan(&order, None).unwrap();
             client
-                .dispatch_create_order_plan(plan, credential, None)
+                .dispatch_create_order_plan(&plan, credential, None)
                 .unwrap();
             let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
                 panic!("expected refusal before signing");
@@ -19620,7 +19621,7 @@ mod tests {
             code,
             "batch failure",
             &hashes,
-            &Default::default(),
+            &SendTxResponseMetadata::default(),
         );
         assert_eq!(resync, resync_expected);
         assert_eq!(acked.len(), acked_count);
@@ -19635,7 +19636,7 @@ mod tests {
             code,
             "batch failure",
             &hashes,
-            &Default::default(),
+            &SendTxResponseMetadata::default(),
         );
         assert!(repeated.is_empty());
         assert_eq!(client.dispatch.pending_sendtx_len(), remaining);
