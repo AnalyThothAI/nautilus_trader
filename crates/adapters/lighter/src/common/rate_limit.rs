@@ -17,11 +17,10 @@
 //!
 //! Lighter meters requests against both the caller IP and the account L1 address.
 //!
-//! REST reads draw on a per-client read quota. Transactions (`sendTx` /
-//! `sendTxBatch`) are metered in one venue bucket per L1 address regardless of
-//! transport. Single orders and cancellation batches use WebSocket; HTTP
-//! submissions share the same [`LighterTxRateLimiter`] to pace both transports
-//! together.
+//! REST reads use a per-client read quota. HTTP and WebSocket share one
+//! transaction limiter. By default all writes compete. Where the venue allows
+//! it, callers can explicitly allocate an independent pure-cancel share per L1.
+//! Other clients and API keys on the same L1 must use disjoint allocations.
 //!
 //! # WebSocket client messages
 //!
@@ -62,12 +61,7 @@ pub static LIGHTER_REST_QUOTA: LazyLock<Quota> =
 /// Rate-limit bucket key shared by all REST read endpoints.
 pub const LIGHTER_REST_BUCKET: &str = "lighter:rest";
 
-/// Rate-limit bucket key for the venue transaction bucket.
-///
-/// Lighter meters `sendTx` and `sendTxBatch` (HTTP) and the WebSocket `sendTx`
-/// path in one per-account bucket. Both transports share a
-/// [`LighterTxRateLimiter`] keyed on this so their combined rate stays under the
-/// single venue limit.
+/// Rate-limit key for the legacy shared transaction allowance.
 pub const LIGHTER_TX_BUCKET: &str = "lighter:tx";
 
 /// Rate-limit bucket key for non-transaction WebSocket client messages.
@@ -94,9 +88,13 @@ pub static LIGHTER_WS_MESSAGE_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
 pub static LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY: LazyLock<[Ustr; 1]> =
     LazyLock::new(|| [Ustr::from(LIGHTER_WS_MESSAGE_BUCKET)]);
 
-/// Per-account transaction rate limiter, shared across the HTTP and WebSocket
-/// `sendTx` paths so their combined rate honors the single venue bucket.
-pub type LighterTxRateLimiter = RateLimiter<Ustr, MonotonicClock>;
+mod transactions;
+
+pub use transactions::{
+    LighterTxActivity, LighterTxRateLimiter, TxCounts, await_cancel_quota, await_tx_quota,
+    build_tx_rate_limiter, build_tx_rate_limiter_with_cancel,
+};
+pub(crate) use transactions::{TxPermit, cancel_only, reserve_tx_quota, try_reserve_tx_quota};
 
 /// Shared WebSocket message limiter, keyed by venue WS URL. Both data and
 /// execution clients (and the backend balance poller) draw from one bucket
@@ -139,27 +137,6 @@ pub fn resolve_quota(per_min: Option<u32>) -> Quota {
         .map_or(*LIGHTER_REST_QUOTA, Quota::per_minute)
 }
 
-/// Builds the shared transaction limiter from a `sendtx_quota_per_min` override,
-/// keyed on [`LIGHTER_TX_BUCKET`]. Unset or zero falls back to the standard
-/// 60 req/min.
-#[must_use]
-pub fn build_tx_rate_limiter(sendtx_per_min: Option<u32>) -> Arc<LighterTxRateLimiter> {
-    Arc::new(RateLimiter::new_with_quota(
-        None,
-        vec![(Ustr::from(LIGHTER_TX_BUCKET), resolve_quota(sendtx_per_min))],
-    ))
-}
-
-/// Awaits transaction-bucket capacity before a `sendTx` on either transport.
-///
-/// Paces in the caller's task before the frame is enqueued, so neither the HTTP
-/// client nor the WebSocket feed-handler task sleeps mid-loop.
-pub async fn await_tx_quota(limiter: &LighterTxRateLimiter) {
-    limiter
-        .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)]))
-        .await;
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -178,15 +155,12 @@ mod tests {
         assert_eq!(resolve_quota(Some(24_000)), expected);
     }
 
-    #[rstest]
-    fn test_build_tx_rate_limiter_handles_unset_zero_and_override() {
-        // Builds without panicking for unset/zero (NonZeroU32 guard) and keys on
-        // the tx bucket: a fresh limiter admits the first transaction.
-        let key = Ustr::from(LIGHTER_TX_BUCKET);
-
+    #[tokio::test]
+    async fn test_build_tx_rate_limiter_handles_unset_zero_and_override() {
         for sendtx in [None, Some(0), Some(4_000)] {
             let limiter = build_tx_rate_limiter(sendtx);
-            assert!(limiter.check_key(&key).is_ok());
+            assert!(!limiter.separate_cancels());
+            await_tx_quota(&limiter).await;
         }
     }
 
