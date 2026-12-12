@@ -122,7 +122,10 @@ use crate::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
             quantity_from_decimal,
         },
-        rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
+        rate_limit::{
+            LighterTxRateLimiter, TxPermit, await_tx_quota, build_tx_rate_limiter_with_cancel,
+            cancel_only, reserve_tx_quota, resolve_quota, try_reserve_tx_quota,
+        },
         symbol::{
             MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
             product_type_from_instrument_id,
@@ -347,9 +350,12 @@ impl LighterExecutionClient {
 
         let socket_factory = SocketControlFactory::new(core.client_id, Some(core.venue));
 
-        // One transaction limiter shared across the HTTP and WebSocket sendTx
-        // paths so their combined rate honors the single per-account venue bucket.
-        let tx_rate_limiter = build_tx_rate_limiter(config.sendtx_quota_per_min);
+        // HTTP and WS share the same allocation, including the optional pure cancel share.
+        let tx_rate_limiter = build_tx_rate_limiter_with_cancel(
+            config.sendtx_quota_per_min,
+            config.cancel_quota_per_min,
+            config.tx_activity.clone(),
+        );
 
         let raw_http = LighterRawHttpClient::new_with_quotas(
             config.environment,
@@ -517,7 +523,7 @@ impl LighterExecutionClient {
             .send_cancel_all(
                 time_in_force,
                 scheduled_time_ms,
-                false,
+                None,
                 self.cancellation_token.clone(),
             )
             .await
@@ -534,7 +540,7 @@ impl LighterExecutionClient {
             .context("scheduled cancellation requires credentials")?;
         let context = self.fanout_dispatch_context(credential)?;
         context
-            .refresh_scheduled_cancel(timeout_secs)
+            .refresh_scheduled_cancel(timeout_secs, "arm")
             .await
             .context("failed to arm Lighter scheduled cancellation")?;
         let cancellation = self.cancellation_token.clone();
@@ -542,17 +548,23 @@ impl LighterExecutionClient {
         let refresh_interval =
             Duration::from_secs(((timeout_secs - SCHEDULED_CANCEL_MIN_DELAY_SECS) / 3).min(60));
 
+        let first_refresh = tokio::time::Instant::now() + refresh_interval;
+        if let Some(activity) = &self.config.tx_activity {
+            let now = self.clock.get_time_ns().as_u64();
+            activity.set_first_renewal_due_ns(now + refresh_interval.as_secs() * 1_000_000_000);
+        }
+
         self.scheduled_cancel_handle.spawn(async move {
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + refresh_interval, refresh_interval);
+            let mut interval = tokio::time::interval_at(first_refresh, refresh_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
-                tokio::select! {
+                let trigger = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => break,
-                    () = notify.notified() => {},
-                    _ = interval.tick() => {},
-                }
+                    () = notify.notified() => "reconnect",
+                    _ = interval.tick() => "timer",
+                };
 
                 if !context.ws_client.is_active()
                     || context.nonce_ready_connection_epoch.load(Ordering::Acquire) != context.ws_client.connection_epoch() {
@@ -562,7 +574,7 @@ impl LighterExecutionClient {
                 tokio::select! {
                     biased;
                     () = cancellation.cancelled() => break,
-                    result = context.refresh_scheduled_cancel(timeout_secs) => {
+                    result = context.refresh_scheduled_cancel(timeout_secs, trigger) => {
                         if let Err(e) = result {
                             log::error!("Scheduled cancellation refresh failed; the last deadline may expire: {e:#}");
                         }
@@ -1627,7 +1639,10 @@ impl LighterExecutionClient {
                                             );
                                             nonce_refresh_retry
                                                 .clone()
-                                                .spawn(connection_epoch);
+                                                .spawn(
+                                                    connection_epoch,
+                                                    Some(Arc::clone(&scheduled_cancel_notify)),
+                                                );
                                         }
                                     }
                                 }
@@ -1637,19 +1652,25 @@ impl LighterExecutionClient {
                                 let ack_consumer_utc_ns = trace_enabled.then(CreateSendTrace::utc_ns).flatten();
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
                                 let acked = match message {
-                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, .. } => {
-                                        handle_send_tx_ack_for_connection(&dispatch, account_index, connection_epoch, code, tx_hash.as_deref()).into_iter().collect()
+                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, metadata } => {
+                                        let pending = handle_send_tx_ack_for_connection(
+                                            &dispatch, account_index, connection_epoch, code, tx_hash.as_deref(),
+                                        );
+                                        if let Some(pending) = &pending {
+                                            metadata.log_matched(connection_epoch, &pending.tx_hash);
+                                        }
+                                        pending.into_iter().collect()
                                     }
-                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, .. } => {
+                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, metadata } => {
                                         let (acked, resync) = handle_send_tx_batch_result(
                                             &dispatch, &emitter, account_index, connection_epoch,
-                                            clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes,
+                                            clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes, &metadata,
                                         );
 
                                         if resync && ws_client.connection_epoch() == connection_epoch {
                                             nonce_ready_connection_epoch.store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
 
-                                            nonce_refresh_retry.clone().spawn(connection_epoch);
+                                            nonce_refresh_retry.clone().spawn(connection_epoch, None);
                                         }
                                         acked
                                     }
@@ -1699,6 +1720,7 @@ impl LighterExecutionClient {
                                 code,
                                 message,
                                 tx_hash,
+                                metadata,
                             }) => {
                                 let account_index = credential_for_loop
                                     .as_ref()
@@ -1713,6 +1735,7 @@ impl LighterExecutionClient {
                                     code,
                                     &message,
                                     tx_hash.as_deref(),
+                                    Some(&metadata),
                                 );
 
                                 // Invalid nonce means the sequential stream is
@@ -1763,7 +1786,7 @@ impl LighterExecutionClient {
                                             );
                                             nonce_refresh_retry
                                                 .clone()
-                                                .spawn(connection_epoch);
+                                                .spawn(connection_epoch, None);
                                         }
                                     }
                                 }
@@ -1986,7 +2009,7 @@ impl LighterExecutionClient {
 
     fn dispatch_create_order_plan(
         &self,
-        plan: &CreateOrderPlan,
+        plan: CreateOrderPlan,
         credential: &Credential,
         mut trace: Option<CreateSendTrace>,
     ) -> anyhow::Result<()> {
@@ -1994,13 +2017,20 @@ impl LighterExecutionClient {
         if let Some(trace) = trace.as_mut() {
             trace.market_index = Some(plan.market_index);
         }
-        let context = self.fanout_dispatch_context(credential)?;
+        let context = self.order_dispatch_context(credential)?;
+
+        // The worker cannot revalidate the market or position from Cache after
+        // waiting. Return even reduce-only orders to the strategy for a fresh decision.
+        let Ok(permit) = ordinary_permit(&self.tx_rate_limiter) else {
+            self.emitter.emit_order_denied(&plan.order, TX_CAPACITY);
+            return Ok(());
+        };
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignStart);
-        let prepared = context.sign_create_order(plan)?;
+        let prepared = context.sign_create_order(&plan)?;
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignDone);
         CreateSendTrace::mark(&mut trace, CreateSendMark::Spawn);
         self.spawn_task("submit_order", async move {
-            context.send_create_order(prepared, trace).await;
+            context.send_create_order(prepared, trace, permit).await;
             Ok(())
         });
 
@@ -2210,6 +2240,19 @@ impl LighterExecutionClient {
         })
     }
 
+    // Bind create and modify intents before spawning. Protective cancels
+    // and the long-lived renewal task can use a refreshed connection.
+    fn order_dispatch_context(
+        &self,
+        credential: &Credential,
+    ) -> anyhow::Result<FanoutDispatchContext> {
+        let mut context = self.fanout_dispatch_context(credential)?;
+        if self.tx_rate_limiter.separate_cancels() {
+            context.expected_epoch = Some(self.ws_client.connection_epoch());
+        }
+        Ok(context)
+    }
+
     fn fanout_dispatch_context(
         &self,
         credential: &Credential,
@@ -2219,6 +2262,7 @@ impl LighterExecutionClient {
             .spawner()
             .context("Lighter task admission is closed")?;
         Ok(FanoutDispatchContext {
+            expected_epoch: None,
             clock: self.clock,
             chain_id: self.config.chain_id(),
             integrator_account_index: self.integrator_account_index(),
@@ -2249,10 +2293,41 @@ impl LighterExecutionClient {
 
         let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
 
-        let prepared = match self
-            .prepare_cancel_order_plan(cmd)
-            .and_then(|plan| context.sign_cancel_order(&plan))
-        {
+        let plan = match self.prepare_cancel_order_plan(cmd) {
+            Ok(plan) => plan,
+            Err(e) => {
+                let reason = anyhow::anyhow!("Lighter cancel_order failed: {e:#}");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+                return;
+            }
+        };
+
+        if self.tx_rate_limiter.separate_cancels() {
+            if !self.dispatch.register_cancel_command(
+                cmd.client_order_id,
+                cmd.command_id,
+                emit_cancel_rejected,
+            ) {
+                return;
+            }
+            self.spawn_task("cancel_order", async move {
+                let permit = reserve_tx_quota(&context.tx_rate_limiter, true).await;
+                match context.sign_cancel_order(&plan) {
+                    Ok(prepared) => {
+                        context
+                            .send_cancel_order(prepared, emit_cancel_rejected, Some(permit))
+                            .await
+                    }
+                    Err(e) => context.reject_batch_plan(
+                        &BatchOrderPlan::Cancel(plan, emit_cancel_rejected),
+                        &format!("{e:#}"),
+                    ),
+                }
+                Ok(())
+            });
+            return;
+        }
+        let prepared = match context.sign_cancel_order(&plan) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
@@ -2280,7 +2355,7 @@ impl LighterExecutionClient {
 
         self.spawn_task("cancel_order", async move {
             context
-                .send_cancel_order(prepared, emit_cancel_rejected)
+                .send_cancel_order(prepared, emit_cancel_rejected, None)
                 .await;
             Ok(())
         });
@@ -2378,12 +2453,12 @@ impl LighterExecutionClient {
             }
         }
 
-        for (plan, emit) in &plans {
-            if let Some(command_id) = plan.command_id {
+        plans.retain(|(plan, emit)| {
+            plan.command_id.is_none_or(|command_id| {
                 self.dispatch
-                    .register_cancel_command(plan.client_order_id, command_id, *emit);
-            }
-        }
+                    .register_cancel_command(plan.client_order_id, command_id, *emit)
+            })
+        });
 
         if plans.is_empty() {
             return Ok(());
@@ -2413,7 +2488,7 @@ impl LighterExecutionClient {
 
     fn prepare_cancel_order_plan(&self, cmd: &CancelOrder) -> anyhow::Result<CancelOrderPlan> {
         anyhow::ensure!(
-            !self.cancel_terminal_pending(&cmd.client_order_id),
+            !self.dispatch.cancel_terminal_pending(&cmd.client_order_id),
             "Lighter cannot cancel an order with a confirmed terminal state"
         );
 
@@ -2458,25 +2533,6 @@ impl LighterExecutionClient {
         })
     }
 
-    fn cancel_terminal_pending(&self, cloid: &ClientOrderId) -> bool {
-        // An amend outcome can reach the strategy before its terminal hold is installed
-        let events = self.dispatch.order_events.lock();
-        self.dispatch
-            .terminals_pending
-            .lock()
-            .get(cloid)
-            .is_some_and(PendingTerminal::requires_complete_fills)
-            || (events
-                .get(cloid)
-                .and_then(|deferred| deferred.order.as_ref())
-                .is_some_and(|order| order.status.is_terminal())
-                && !self.dispatch.has_pending_modify(cloid)
-                && self
-                    .dispatch
-                    .order_identity(cloid)
-                    .is_some_and(|identity| identity.child_fill_baseline().is_some()))
-    }
-
     fn deny_modify_commands(&self, commands: &[ModifyOrder], error: &anyhow::Error) {
         let reason = error.to_string();
 
@@ -2514,6 +2570,14 @@ impl LighterExecutionClient {
             Ok(context) => context.probe_context(),
             Err(e) => {
                 log::warn!("Lighter modify probe unavailable: {e}");
+                self.deny_modify_commands(std::slice::from_ref(cmd), &e);
+                return;
+            }
+        };
+
+        let permit = match ordinary_permit(&self.tx_rate_limiter) {
+            Ok(permit) => permit,
+            Err(e) => {
                 self.deny_modify_commands(std::slice::from_ref(cmd), &e);
                 return;
             }
@@ -2576,7 +2640,10 @@ impl LighterExecutionClient {
 
         self.spawn_task("modify_order", async move {
             send_reservation.wait_for_turn().await;
-            await_tx_quota(&tx_rate_limiter).await;
+
+            if permit.is_none() {
+                await_tx_quota(&tx_rate_limiter).await;
+            }
 
             let pending = PendingSendTx {
                 batch_id: None,
@@ -2598,15 +2665,24 @@ impl LighterExecutionClient {
             dispatch.enqueue_pending_sendtx(pending.clone());
             spawn_order_probe(&pending, probe_context, false);
 
-            if let Err(e) = ws_client
+            let write = WsWrite {
+                epoch: connection_epoch,
+                id: &pending.tx_hash,
+                limiter: &tx_rate_limiter,
+                permit,
+                types: &[LighterTxType::ModifyOrder as u8],
+                renewal: false,
+            };
+            let result = ws_client
                 .send_tx_on_connection(
                     LighterTxType::ModifyOrder as u8,
                     tx_info,
                     Some(&pending.tx_hash),
                     connection_epoch,
                 )
-                .await
-            {
+                .await;
+            write.finish(&result);
+            if let Err(e) = result {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
                 let reason = command_failure_reason(&failure);
 
@@ -2897,6 +2973,7 @@ impl LighterExecutionClient {
             "initial_margin_fraction must be in 1..=10_000, was {initial_margin_fraction}",
         );
 
+        let permit = ordinary_permit(&self.tx_rate_limiter)?;
         let k = fresh_k()?;
         let ReservedTxContext {
             context,
@@ -2936,7 +3013,10 @@ impl LighterExecutionClient {
 
         self.spawn_task("update_leverage", async move {
             send_reservation.wait_for_turn().await;
-            await_tx_quota(&tx_rate_limiter).await;
+
+            if permit.is_none() {
+                await_tx_quota(&tx_rate_limiter).await;
+            }
             dispatch.enqueue_pending_sendtx(PendingSendTx {
                 batch_id: None,
                 connection_epoch,
@@ -2948,15 +3028,24 @@ impl LighterExecutionClient {
                 tx_hash: captured_tx_hash.clone(),
             });
 
-            if let Err(e) = ws_client
+            let write = WsWrite {
+                epoch: connection_epoch,
+                id: &captured_tx_hash,
+                limiter: &tx_rate_limiter,
+                permit,
+                types: &[LighterTxType::UpdateLeverage as u8],
+                renewal: false,
+            };
+            let result = ws_client
                 .send_tx_on_connection(
                     LighterTxType::UpdateLeverage as u8,
                     tx_info,
                     Some(&captured_tx_hash),
                     connection_epoch,
                 )
-                .await
-            {
+                .await;
+            write.finish(&result);
+            if let Err(e) = result {
                 let failure = classify_lighter_ws_command_failure("update_leverage", &e);
                 let reason = command_failure_reason(&failure);
 
@@ -3042,7 +3131,7 @@ struct NonceRefreshRetry {
 }
 
 impl NonceRefreshRetry {
-    fn spawn(self, connection_epoch: u64) {
+    fn spawn(self, connection_epoch: u64, rearm: Option<Arc<tokio::sync::Notify>>) {
         let pending_tasks = self.pending_tasks.clone();
 
         let future = async move {
@@ -3058,9 +3147,7 @@ impl NonceRefreshRetry {
                     () = tokio::time::sleep(retry_delay) => {}
                 }
 
-                if self.ws_client.connection_epoch() != connection_epoch
-                    || self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
-                {
+                if self.ws_client.connection_epoch() != connection_epoch {
                     return;
                 }
 
@@ -3069,10 +3156,12 @@ impl NonceRefreshRetry {
                     guard = self.submission_gate.write() => guard,
                 };
 
-                if self.ws_client.connection_epoch() != connection_epoch
-                    || self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
-                {
+                if self.ws_client.connection_epoch() != connection_epoch {
                     return;
+                }
+                // Another refresh may have recovered this same connection while we waited.
+                if self.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch {
+                    break;
                 }
 
                 let result = tokio::select! {
@@ -3102,7 +3191,7 @@ impl NonceRefreshRetry {
                             credential.account_index(),
                             response.nonce,
                         );
-                        return;
+                        break;
                     }
                     Err(e) => {
                         log::warn!(
@@ -3115,6 +3204,10 @@ impl NonceRefreshRetry {
                 retry_delay = retry_delay
                     .saturating_mul(2)
                     .min(NONCE_REFRESH_RETRY_MAX_DELAY);
+            }
+            // Release the submission gate before waking the protection writer.
+            if let Some(notify) = rearm {
+                notify.notify_one();
             }
         };
 
@@ -3249,6 +3342,77 @@ fn next_auth_token_refresh_retry_delay(current: Duration, max: Duration) -> Dura
     current.checked_mul(2).unwrap_or(max).min(max)
 }
 
+const TX_CAPACITY: &str = "LIGHTER_TX_CAPACITY";
+
+/// Time-sensitive commands must not sit unsigned while their terms go stale.
+/// The legacy limiter continues to gate at the writer in nonce order.
+fn ordinary_permit(limiter: &LighterTxRateLimiter) -> anyhow::Result<Option<TxPermit>> {
+    if limiter.separate_cancels() {
+        return try_reserve_tx_quota(limiter, false)
+            .map(Some)
+            .context(TX_CAPACITY);
+    }
+    Ok(None)
+}
+
+/// A permit is refundable until the writer starts. A dropped writer future or
+/// unknown write is counted conservatively and leaves order reconciliation intact.
+struct WsWrite<'a> {
+    limiter: &'a LighterTxRateLimiter,
+    permit: Option<TxPermit>,
+    types: &'a [u8],
+    renewal: bool,
+    epoch: u64,
+    id: &'a str,
+}
+
+impl WsWrite<'_> {
+    fn finish(mut self, result: &Result<(), LighterWsError>) {
+        match result {
+            Ok(()) => self.record(false),
+            Err(e)
+                if matches!(
+                    classify_lighter_ws_command_failure("send_tx", e),
+                    CommandFailure::NotSent(_)
+                ) =>
+            {
+                log::debug!(
+                    "Lighter WS transaction unsent epoch={} id={} types={:?}",
+                    self.epoch,
+                    self.id,
+                    self.types
+                );
+                self.types = &[];
+            }
+            Err(_) => self.record(true),
+        }
+    }
+
+    fn record(&mut self, uncertain: bool) {
+        let types = std::mem::take(&mut self.types);
+        if let Some(permit) = self.permit.take() {
+            permit.commit();
+        }
+        let renewal_ns = self
+            .renewal
+            .then(|| get_atomic_clock_realtime().get_time_ns().as_u64());
+        self.limiter.record_request(types, renewal_ns, uncertain);
+        log::debug!(
+            "Lighter WS transaction epoch={} id={} types={types:?} uncertain={uncertain} renewal_ns={renewal_ns:?}",
+            self.epoch,
+            self.id
+        );
+    }
+}
+
+impl Drop for WsWrite<'_> {
+    fn drop(&mut self) {
+        if !self.types.is_empty() {
+            self.record(true);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ReservedTxContext {
     context: TxContext,
@@ -3257,6 +3421,9 @@ struct ReservedTxContext {
 
 #[derive(Clone, Debug)]
 struct TxSendSequencer {
+    // A split-mode batch reserves one request. Keep its synchronous allocation contiguous.
+    // Individual allocations re-enter this lock. Never hold it over an await.
+    allocation: Arc<parking_lot::ReentrantMutex<()>>,
     state: Arc<Mutex<TxSendSequencerState>>,
     version: Arc<AtomicU64>,
     changed: tokio::sync::watch::Sender<u64>,
@@ -3267,6 +3434,7 @@ impl TxSendSequencer {
         let (changed, _) = tokio::sync::watch::channel(0);
 
         Self {
+            allocation: Arc::new(parking_lot::ReentrantMutex::new(())),
             state: Arc::new(Mutex::new(TxSendSequencerState::default())),
             version: Arc::new(AtomicU64::new(0)),
             changed,
@@ -3284,6 +3452,7 @@ impl TxSendSequencer {
             api_key_index,
         };
 
+        let _allocation = self.allocation.lock();
         let mut state = self.state.lock();
         let allocation = allocate_nonce()?;
         *state
@@ -3305,12 +3474,21 @@ impl TxSendSequencer {
     }
 
     async fn wait_for_turn(&self, key: TxSendKey, nonce: i64) {
+        let start = tokio::time::Instant::now();
+        let mut queued = false;
         let mut changed = self.changed.subscribe();
 
         loop {
             if self.ready_to_send(key, nonce) {
+                if queued {
+                    log::debug!(
+                        "Lighter nonce wait: nonce={nonce} elapsed_us={}",
+                        start.elapsed().as_micros()
+                    );
+                }
                 return;
             }
+            queued = true;
 
             if changed.changed().await.is_err() {
                 tokio::task::yield_now().await;
@@ -3487,6 +3665,8 @@ struct CancelOrderPlan {
 
 #[derive(Clone)]
 struct FanoutDispatchContext {
+    /// A queued order cannot be silently signed on a replacement connection.
+    expected_epoch: Option<u64>,
     clock: &'static AtomicTime,
     chain_id: u32,
     integrator_account_index: Option<u64>,
@@ -3505,7 +3685,11 @@ struct FanoutDispatchContext {
 }
 
 impl FanoutDispatchContext {
-    async fn refresh_scheduled_cancel(&self, timeout_secs: u64) -> anyhow::Result<()> {
+    async fn refresh_scheduled_cancel(
+        &self,
+        timeout_secs: u64,
+        trigger: &'static str,
+    ) -> anyhow::Result<()> {
         let deadline = self
             .clock
             .get_time_ms()
@@ -3519,7 +3703,7 @@ impl FanoutDispatchContext {
             self.send_cancel_all(
                 LighterCancelAllTimeInForce::Scheduled,
                 deadline,
-                true,
+                Some(trigger),
                 cancellation,
             ),
         )
@@ -3532,9 +3716,19 @@ impl FanoutDispatchContext {
         &self,
         time_in_force: LighterCancelAllTimeInForce,
         scheduled_time_ms: i64,
-        require_execution: bool,
+        renewal: Option<&'static str>,
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
+        let require_execution = renewal.is_some();
+        let permit = if self.tx_rate_limiter.separate_cancels() {
+            Some(tokio::select! {
+                biased;
+                () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
+                permit = reserve_tx_quota(&self.tx_rate_limiter, false) => permit,
+            })
+        } else {
+            None
+        };
         let credential = &self.credential;
         let k = fresh_k()?;
         let ReservedTxContext {
@@ -3570,7 +3764,10 @@ impl FanoutDispatchContext {
                 {
                     let ready = async {
                         send_reservation.wait_for_turn().await;
-                        await_tx_quota(&tx_rate_limiter).await;
+
+                        if permit.is_none() {
+                            await_tx_quota(&tx_rate_limiter).await;
+                        }
                     };
 
                     tokio::pin!(ready);
@@ -3602,12 +3799,28 @@ impl FanoutDispatchContext {
                 });
 
                 rollback_guard.disarm();
+
+                if let Some(trigger) = renewal {
+                    log::debug!(
+                        "Lighter scheduled cancellation dispatch: trigger={trigger} \
+                         hash={dispatched_hash} deadline_ms={scheduled_time_ms}",
+                    );
+                }
+                let write = WsWrite {
+                    epoch: connection_epoch,
+                    id: &dispatched_hash,
+                    limiter: &tx_rate_limiter,
+                    permit,
+                    types: &[LighterTxType::CancelAllOrders as u8],
+                    renewal: require_execution,
+                };
                 let response = ws_client.send_tx_on_connection(
                     LighterTxType::CancelAllOrders as u8,
                     tx_info,
                     Some(&dispatched_hash),
                     connection_epoch,
                 ).await;
+                write.finish(&response);
 
                 if let Err(e) = &response {
                     let failure =
@@ -3712,31 +3925,65 @@ impl FanoutDispatchContext {
         })?
     }
 
-    async fn dispatch_batch_plans(&self, plans: Vec<BatchOrderPlan>) {
+    async fn dispatch_batch_plans(self, plans: Vec<BatchOrderPlan>) {
+        let split = self.tx_rate_limiter.separate_cancels();
+
         for chunk in plans.chunks(LIGHTER_MAX_BATCH_TX) {
-            let mut batch = Vec::with_capacity(chunk.len());
-            let mut remaining = chunk.iter().peekable();
+            let mut remaining = chunk;
             let mut retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
 
-            while let Some(plan) = remaining.peek() {
-                match self.sign_batch_plan(plan) {
-                    Ok(prepared) => {
-                        batch.push(prepared);
-                        retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
+            while !remaining.is_empty() {
+                let permit = if split {
+                    let cancel = remaining
+                        .iter()
+                        .all(|p| matches!(p, BatchOrderPlan::Cancel(..)));
+                    let permit = if cancel {
+                        reserve_tx_quota(&self.tx_rate_limiter, true).await
+                    } else if let Some(permit) = try_reserve_tx_quota(&self.tx_rate_limiter, false)
+                    {
+                        permit
+                    } else {
+                        for plan in remaining {
+                            self.reject_batch_plan(plan, TX_CAPACITY);
+                        }
+                        break;
+                    };
+                    Some((cancel, permit))
+                } else {
+                    None
+                };
+
+                let mut batch = Vec::with_capacity(remaining.len());
+                {
+                    let _allocation = split.then(|| self.tx_send_sequencer.allocation.lock());
+
+                    while let Some(plan) = remaining.first() {
+                        match self.sign_batch_plan(plan) {
+                            Ok(prepared) => {
+                                batch.push(prepared);
+                                retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
+                            }
+                            Err(e)
+                                if should_retry_batch_signing(&e)
+                                    && self.expected_epoch.is_none_or(|epoch| {
+                                        epoch == self.ws_client.connection_epoch()
+                                    }) =>
+                            {
+                                break;
+                            }
+                            Err(e) => self.reject_batch_plan(plan, &format!("{e:#}")),
+                        }
+                        remaining = &remaining[1..];
                     }
-                    Err(e) if should_retry_batch_signing(&e) => {
-                        self.send_batch(std::mem::take(&mut batch)).await;
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(NONCE_REFRESH_RETRY_MAX_DELAY);
-                        continue;
-                    }
-                    Err(e) => self.reject_batch_plan(plan, &format!("{e:#}")),
                 }
 
-                remaining.next();
-            }
+                self.send_batch(batch, permit).await;
 
-            self.send_batch(batch).await;
+                if !remaining.is_empty() {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(NONCE_REFRESH_RETRY_MAX_DELAY);
+                }
+            }
         }
     }
 
@@ -3819,8 +4066,13 @@ impl FanoutDispatchContext {
                     return;
                 };
 
-                self.dispatch
-                    .clear_pending_cancel_if_command(&plan.client_order_id, command_id);
+                if !self
+                    .dispatch
+                    .clear_pending_cancel_if_command(&plan.client_order_id, command_id)
+                {
+                    // A terminal report has already resolved this command
+                    return;
+                }
                 let reason = format!("Lighter cancel_order failed: {error}");
 
                 self.emitter.emit_order_cancel_denied_event(
@@ -3846,7 +4098,9 @@ impl FanoutDispatchContext {
             .try_read_owned()
             .context("Lighter nonce refresh is in progress")?;
         anyhow::ensure!(
-            self.ws_client.connection_epoch() == connection_epoch
+            self.expected_epoch
+                .is_none_or(|epoch| epoch == connection_epoch)
+                && self.ws_client.connection_epoch() == connection_epoch
                 && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
@@ -4040,6 +4294,7 @@ impl FanoutDispatchContext {
         &self,
         prepared: PreparedCreateOrder,
         mut trace: Option<CreateSendTrace>,
+        permit: Option<TxPermit>,
     ) {
         CreateSendTrace::mark(&mut trace, CreateSendMark::FirstPoll);
         let PreparedCreateOrder {
@@ -4061,7 +4316,10 @@ impl FanoutDispatchContext {
         send_reservation.wait_for_turn().await;
         CreateSendTrace::mark(&mut trace, CreateSendMark::NonceReady);
         CreateSendTrace::mark(&mut trace, CreateSendMark::QuotaWaitStart);
-        await_tx_quota(&self.tx_rate_limiter).await;
+
+        if permit.is_none() {
+            await_tx_quota(&self.tx_rate_limiter).await;
+        }
         CreateSendTrace::mark(&mut trace, CreateSendMark::QuotaReady);
         self.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
@@ -4078,6 +4336,14 @@ impl FanoutDispatchContext {
         });
 
         CreateSendTrace::mark(&mut trace, CreateSendMark::WsCall);
+        let write = WsWrite {
+            epoch: connection_epoch,
+            id: &tx_hash,
+            limiter: &self.tx_rate_limiter,
+            permit,
+            types: &[LighterTxType::CreateOrder as u8],
+            renewal: false,
+        };
         let ws_result = self
             .ws_client
             .send_tx_on_connection(
@@ -4087,6 +4353,7 @@ impl FanoutDispatchContext {
                 connection_epoch,
             )
             .await;
+        write.finish(&ws_result);
         // This is when the adapter observes the writer result, not the physical wire time.
         let observation = trace.as_ref().map(|trace| CreateSendReturn {
             elapsed_ns: trace.elapsed_ns(),
@@ -4196,6 +4463,15 @@ impl FanoutDispatchContext {
 
     fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
         let k = fresh_k()?;
+        let split = self.tx_rate_limiter.separate_cancels();
+        let _allocation = split.then(|| self.tx_send_sequencer.allocation.lock());
+        if split {
+            self.dispatch.validate_queued_cancel(
+                &plan.client_order_id,
+                plan.command_id,
+                plan.venue_order_id,
+            )?;
+        }
         let ReservedTxContext {
             context,
             send_reservation,
@@ -4239,11 +4515,23 @@ impl FanoutDispatchContext {
         &self,
         mut prepared: PreparedCancelOrder,
         emit_cancel_rejected: bool,
+        permit: Option<TxPermit>,
     ) {
         let connection_epoch = prepared.send_reservation.connection_epoch;
         prepared.send_reservation.wait_for_turn().await;
-        await_tx_quota(&self.tx_rate_limiter).await;
+
+        if permit.is_none() {
+            await_tx_quota(&self.tx_rate_limiter).await;
+        }
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
+        let write = WsWrite {
+            epoch: connection_epoch,
+            id: &prepared.tx_hash,
+            limiter: &self.tx_rate_limiter,
+            permit,
+            types: &[LighterTxType::CancelOrder as u8],
+            renewal: false,
+        };
         let result = self
             .ws_client
             .send_tx_on_connection(
@@ -4253,6 +4541,7 @@ impl FanoutDispatchContext {
                 connection_epoch,
             )
             .await;
+        write.finish(&result);
 
         match result {
             Ok(()) => {
@@ -4272,7 +4561,11 @@ impl FanoutDispatchContext {
         prepared.send_reservation.release();
     }
 
-    async fn send_batch(&self, mut batch: Vec<PreparedBatchTx>) {
+    async fn send_batch(
+        &self,
+        mut batch: Vec<PreparedBatchTx>,
+        mut reserved: Option<(bool, TxPermit)>,
+    ) {
         let mut batch_ids = Vec::new();
 
         while !batch.is_empty() {
@@ -4288,10 +4581,12 @@ impl FanoutDispatchContext {
                 .map_or(batch.len(), |index| index + 1);
 
             let group: Vec<_> = batch.drain(..count).collect();
-            let id = self.send_batch_group(group).await;
+            let id = self.send_batch_group(group, reserved.take()).await;
             batch_ids.push(id);
         }
 
+        // A fully failed chunk has no writer and must release its permit immediately.
+        drop(reserved);
         // Release every signed reservation before waiting so nonce refresh can proceed
         let wait = async {
             while self.dispatch.pending_sendtx.lock().iter().any(|pending| {
@@ -4309,21 +4604,33 @@ impl FanoutDispatchContext {
         }
     }
 
-    async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> String {
+    async fn send_batch_group(
+        &self,
+        mut group: Vec<PreparedBatchTx>,
+        reserved: Option<(bool, TxPermit)>,
+    ) -> String {
         let connection_epoch = group[0].send_reservation.connection_epoch;
         let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
+        let types: Vec<_> = group.iter().map(|prepared| prepared.tx_type).collect();
+        let cancel = cancel_only(&types);
+        // A partial signing failure can change the class. Charge only the final
+        // vector, with one permit per group, including a nonce or epoch split.
+        let permit = match reserved.filter(|(class, _)| *class == cancel) {
+            Some((_, permit)) => Some(permit),
+            None if self.tx_rate_limiter.separate_cancels() => {
+                Some(reserve_tx_quota(&self.tx_rate_limiter, cancel).await)
+            }
+            None => None,
+        };
         group[0].send_reservation.wait_for_turn().await;
-        await_tx_quota(&self.tx_rate_limiter).await;
+
+        if permit.is_none() {
+            await_tx_quota(&self.tx_rate_limiter).await;
+        }
 
         let data = crate::websocket::messages::LighterWsSendTxBatch {
             id: id.clone(),
-            tx_types: serde_json::to_string(
-                &group
-                    .iter()
-                    .map(|prepared| prepared.tx_type)
-                    .collect::<Vec<_>>(),
-            )
-            .expect("transaction types serialize"),
+            tx_types: serde_json::to_string(&types).expect("transaction types serialize"),
             tx_infos: serde_json::to_string(
                 &group
                     .iter()
@@ -4339,10 +4646,19 @@ impl FanoutDispatchContext {
             self.enqueue_batch_tx(prepared);
         }
 
+        let write = WsWrite {
+            epoch: connection_epoch,
+            id: &id,
+            limiter: &self.tx_rate_limiter,
+            permit,
+            types: &types,
+            renewal: false,
+        };
         let result = self
             .ws_client
             .send_tx_batch_on_connection(data, connection_epoch)
             .await;
+        write.finish(&result);
 
         match result {
             Ok(()) => {
@@ -4839,6 +5155,7 @@ fn handle_send_tx_batch_result(
     code: i64,
     message: &str,
     tx_hashes: &[String],
+    metadata: &crate::websocket::messages::SendTxResponseMetadata,
 ) -> (Vec<PendingSendTx>, bool) {
     let mut pending: Vec<_> = dispatch
         .pending_sendtx
@@ -4856,7 +5173,7 @@ fn handle_send_tx_batch_result(
     }
 
     if code == 200 {
-        let acked = pending
+        let acked: Vec<_> = pending
             .iter()
             .filter(|pending| tx_hashes.contains(&pending.tx_hash))
             .filter_map(|pending| {
@@ -4879,9 +5196,13 @@ fn handle_send_tx_batch_result(
             );
         }
 
+        if !acked.is_empty() {
+            metadata.log_matched(connection_epoch, id);
+        }
         return (acked, false);
     }
 
+    metadata.log_matched(connection_epoch, id);
     // Roll back newest first so a rejected contiguous batch releases every nonce
     pending.sort_unstable_by_key(|pending| std::cmp::Reverse(pending.nonce));
     let mut resync = false;
@@ -4896,6 +5217,7 @@ fn handle_send_tx_batch_result(
             Some(code),
             message,
             Some(&pending.tx_hash),
+            None,
         );
     }
 
@@ -6701,6 +7023,7 @@ fn handle_send_tx_rejection_for_connection(
     code: Option<i64>,
     message: &str,
     tx_hash: Option<&str>,
+    metadata: Option<&crate::websocket::messages::SendTxResponseMetadata>,
 ) -> bool {
     let needs_nonce_resync = code == Some(LIGHTER_ERROR_CODE_INVALID_NONCE);
     let failure = venue_rejection_failure(code, message);
@@ -6723,6 +7046,10 @@ fn handle_send_tx_rejection_for_connection(
         );
         return needs_nonce_resync;
     };
+
+    if let Some(metadata) = metadata {
+        metadata.log_matched(connection_epoch, &pending.tx_hash);
+    }
 
     reject_pending_sendtx(
         dispatch,
@@ -7509,7 +7836,7 @@ impl ExecutionClient for LighterExecutionClient {
             }
         };
 
-        if let Err(e) = self.dispatch_create_order_plan(&plan, credential, trace) {
+        if let Err(e) = self.dispatch_create_order_plan(plan, credential, trace) {
             let reason = OrderDeniedReason::SubmitFailed {
                 detail: format!("Lighter submit_order failed: {e:#}"),
             };
@@ -7535,7 +7862,7 @@ impl ExecutionClient for LighterExecutionClient {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
                 .and_then(|plan| {
-                    let context = self.fanout_dispatch_context(credential)?;
+                    let context = self.order_dispatch_context(credential)?;
                     self.spawn_task("submit_grouped_orders", async move {
                         context
                             .dispatch_batch_plans(vec![BatchOrderPlan::CreateGroup(plan)])
@@ -7595,7 +7922,7 @@ impl ExecutionClient for LighterExecutionClient {
             return Ok(());
         }
 
-        let context = self.fanout_dispatch_context(credential)?;
+        let context = self.order_dispatch_context(credential)?;
         self.spawn_task("submit_order_list", async move {
             context
                 .dispatch_batch_plans(
@@ -7634,7 +7961,7 @@ impl ExecutionClient for LighterExecutionClient {
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
 
         let context = self
-            .fanout_dispatch_context(credential)
+            .order_dispatch_context(credential)
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
         let mut plans = Vec::with_capacity(cmd.modifies.len());
         for modify in &cmd.modifies {
@@ -7693,18 +8020,17 @@ impl ExecutionClient for LighterExecutionClient {
                 self.deny_cancel_commands(std::slice::from_ref(&cmd), e);
             })?;
 
+            if !self.dispatch.register_cancel_command(
+                cmd.client_order_id,
+                cmd.command_id,
+                self.can_emit_order_cancel_rejected(&cmd.client_order_id),
+            ) {
+                return Ok(());
+            }
             let plans = plans
                 .into_iter()
                 .map(|plan| {
                     let emit = self.can_emit_order_cancel_rejected(&plan.client_order_id);
-                    if let Some(command_id) = plan.command_id {
-                        self.dispatch.register_cancel_command(
-                            plan.client_order_id,
-                            command_id,
-                            emit,
-                        );
-                    }
-
                     BatchOrderPlan::Cancel(plan, emit)
                 })
                 .collect();
@@ -8694,7 +9020,7 @@ impl LighterExecutionClient {
 
         let peer = cache.order(peer_id)?;
         if peer.is_closed()
-            || self.cancel_terminal_pending(peer_id)
+            || self.dispatch.cancel_terminal_pending(peer_id)
             || peer.instrument_id() != order.instrument_id()
             || peer.strategy_id() != order.strategy_id()
             || peer.account_id() != order.account_id()
@@ -13274,6 +13600,7 @@ mod tests {
         response::IntoResponse,
         routing::{get, post},
     };
+    use futures_util::FutureExt;
     use nautilus_common::{
         cache::Cache,
         clock::{Clock, VirtualClock},
@@ -13315,6 +13642,7 @@ mod tests {
             enums::{
                 LighterDeployment, LighterEnvironment, LighterProductType, LighterTimeInForce,
             },
+            rate_limit::{LighterTxActivity, TxCounts, build_tx_rate_limiter},
         },
         http::models::{LighterNextNonce, LighterOrders, LighterTx},
     };
@@ -13365,6 +13693,7 @@ mod tests {
             code,
             message,
             tx_hash,
+            None,
         )
     }
 
@@ -13409,6 +13738,8 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
+            cancel_quota_per_min: None,
+            tx_activity: None,
             transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
@@ -13732,17 +14063,354 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_signing_failure_returns_permit_without_registering_a_write() {
+        let (mut client, cache, _) = create_execution_client();
+        let activity = Arc::new(LighterTxActivity::default());
+        client.tx_rate_limiter =
+            build_tx_rate_limiter_with_cancel(Some(1), Some(1), Some(activity.clone()));
+        let id = register_test_instrument(&client, &cache);
+        let order = test_limit_order(&mut test_order_factory(), id, "O-SIGN-FAIL");
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let guard = client.nonce_submission_gate.write().await;
+        let credential = client.credential.as_ref().unwrap();
+        assert!(
+            client
+                .dispatch_create_order_plan(plan, credential, None)
+                .is_err()
+        );
+        drop(guard);
+        assert!(try_reserve_tx_quota(&client.tx_rate_limiter, false).is_some());
+        assert_eq!(activity.take(), TxCounts::default());
+        assert_nonce_reusable(&client.dispatch);
+    }
+
+    #[tokio::test]
+    async fn exhausted_ordinary_allocation_denies_post_only_without_queueing() {
+        let mut config = test_config();
+        let activity = Arc::new(LighterTxActivity::default());
+        config.tx_activity = Some(activity.clone());
+        config.sendtx_quota_per_min = Some(1);
+        config.cancel_quota_per_min = Some(1);
+        let (client, cache, mut rx) = create_execution_client_with_config(config);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let order = test_order_factory().limit(
+            instrument_id,
+            OrderSide::Buy,
+            Quantity::from("0.1000"),
+            Price::from("2361.31"),
+            Some(TimeInForce::Gtc),
+            None,
+            Some(true),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ClientOrderId::from("O-NO-STALE-MAKER")),
+        );
+        assert!(order.is_post_only());
+        cache_order(&cache, order.clone());
+        await_tx_quota(&client.tx_rate_limiter).await;
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                trader_id(),
+                Some(client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+            ))
+            .unwrap();
+        let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
+            panic!("an unsigned quote must be denied locally");
+        };
+        assert_eq!(event.reason, TX_CAPACITY);
+        assert!(rx.try_recv().is_err());
+        assert!(try_reserve_tx_quota(&client.tx_rate_limiter, true).is_some());
+        assert_eq!(activity.take(), TxCounts::default());
+        assert_nonce_reusable(&client.dispatch);
+    }
+
+    #[tokio::test]
+    async fn denied_non_post_only_creates_and_waiting_renewal_leave_first_nonce_for_cancel() {
+        let (mut client, cache, mut rx) = create_execution_client();
+        client.tx_rate_limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let credential = client.credential.as_ref().unwrap();
+        let context = client.fanout_dispatch_context(credential).unwrap();
+        await_tx_quota(&client.tx_rate_limiter).await;
+
+        for (name, reduce) in [("O-ENTRY", false), ("O-EXIT", true)] {
+            let order = test_limit_order_with(
+                &mut test_order_factory(),
+                instrument_id,
+                name,
+                OrderSide::Buy,
+                TimeInForce::Gtc,
+                None,
+                reduce,
+            );
+            let plan = client.prepare_create_order_plan(&order, None).unwrap();
+            client
+                .dispatch_create_order_plan(plan, credential, None)
+                .unwrap();
+            let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
+                panic!("expected refusal before signing");
+            };
+            assert_eq!(event.reason, TX_CAPACITY);
+            assert!(client.pending_tasks_all_finished());
+        }
+        let renewal = context.refresh_scheduled_cancel(420, "timer");
+        tokio::pin!(renewal);
+        assert!(renewal.as_mut().now_or_never().is_none());
+        let _permit = try_reserve_tx_quota(&client.tx_rate_limiter, true).unwrap();
+        let id = ClientOrderId::from("O-PROTECT");
+        let command_id = UUID4::new();
+        assert!(
+            client
+                .dispatch
+                .register_cancel_command(id, command_id, true)
+        );
+        let cancel = context
+            .sign_cancel_order(&CancelOrderPlan {
+                command_id: Some(command_id),
+                client_order_id: id,
+                strategy_id: strategy_id(),
+                instrument_id,
+                venue_order_id: Some(VenueOrderId::from("123")),
+                market_index: TEST_MARKET_INDEX,
+                venue_index: 123,
+            })
+            .unwrap();
+        assert_eq!(cancel.nonce, TEST_NEXT_NONCE);
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn split_batch_cannot_sign_on_a_replacement_connection() {
+        let (mut client, cache, mut rx) = create_execution_client();
+        client.tx_rate_limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
+        let id = register_test_instrument(&client, &cache);
+        let order = test_limit_order(&mut test_order_factory(), id, "O-BEFORE-RECONNECT");
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let context = client
+            .order_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let batch = context.dispatch_batch_plans(vec![BatchOrderPlan::Create(Box::new(plan))]);
+
+        // Reconnect after the command was admitted but before the first worker poll
+        client
+            .ws_client
+            .connection_epoch_atomic()
+            .store(1, Ordering::Release);
+        client
+            .nonce_ready_connection_epoch
+            .store(1, Ordering::Release);
+        batch.await;
+        let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
+            panic!("stale batch must be denied before signing");
+        };
+        assert!(event.reason.contains("connection or nonce state changed"));
+        assert!(try_reserve_tx_quota(&client.tx_rate_limiter, false).is_some());
+        assert_nonce_reusable(&client.dispatch);
+    }
+
+    #[tokio::test]
+    async fn terminal_while_waiting_refunds_unsent_cancel_without_a_nonce() {
+        let (mut client, cache, mut rx) = create_execution_client();
+        client.tx_rate_limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
+        let held = try_reserve_tx_quota(&client.tx_rate_limiter, true).unwrap();
+        let id = register_test_instrument(&client, &cache);
+        let order = test_limit_order(&mut test_order_factory(), id, "O-FILLED-IN-QUEUE");
+        let cloid = order.client_order_id();
+        let venue = VenueOrderId::from("123");
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            id,
+            cloid,
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+        cache_pending_cancel_order(&cache, order, venue, Some(command.command_id));
+        client.cancel_order(command.clone()).unwrap();
+        client.cancel_order(command).unwrap();
+        client.dispatch.retire_order_identity(&cloid);
+        drop(held);
+        wait_for_spawned_tasks(&client).await;
+        assert!(rx.try_recv().is_err());
+        assert!(try_reserve_tx_quota(&client.tx_rate_limiter, true).is_some());
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+        assert_nonce_reusable(&client.dispatch);
+    }
+
+    #[tokio::test]
+    async fn split_cancel_batch_filters_terminal_children_before_signing_after_reconnect() {
+        let (mut client, cache, _rx) = create_execution_client();
+        let activity = Arc::new(LighterTxActivity::default());
+        client.tx_rate_limiter =
+            build_tx_rate_limiter_with_cancel(Some(1), Some(1), Some(activity.clone()));
+        let held = try_reserve_tx_quota(&client.tx_rate_limiter, true).unwrap();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        client.ws_client.drop_next_send_tx_result_for_test().await;
+        let filled = ClientOrderId::from("O-FILLED");
+        let open = ClientOrderId::from("O-OPEN");
+        let plans = [(filled, 123), (open, 124)]
+            .into_iter()
+            .map(|(id, index)| {
+                let command = UUID4::new();
+                assert!(client.dispatch.register_cancel_command(id, command, true));
+                assert!(!client.dispatch.register_cancel_command(id, command, true));
+                BatchOrderPlan::Cancel(
+                    CancelOrderPlan {
+                        command_id: Some(command),
+                        client_order_id: id,
+                        strategy_id: strategy_id(),
+                        instrument_id,
+                        venue_order_id: Some(VenueOrderId::from(index.to_string().as_str())),
+                        market_index: TEST_MARKET_INDEX,
+                        venue_index: index,
+                    },
+                    true,
+                )
+            })
+            .collect();
+        let batch = context.dispatch_batch_plans(plans);
+        tokio::pin!(batch);
+        assert!(batch.as_mut().now_or_never().is_none());
+        client.dispatch.retire_order_identity(&filled);
+        client
+            .ws_client
+            .connection_epoch_atomic()
+            .store(1, Ordering::Release);
+        client
+            .nonce_ready_connection_epoch
+            .store(1, Ordering::Release);
+        drop(held);
+
+        // The dropped write result leaves only the live target pending for reconciliation
+        tokio::select! {
+            () = &mut batch => panic!("expected a pending acknowledgement"),
+            () = wait_until_async(
+                || async { client.dispatch.pending_cancel_nonce(&open).is_some() },
+                Duration::from_secs(2),
+            ) => {},
+        }
+        let counts = activity.take();
+        assert_eq!((counts.cancels, counts.cancel_orders), (1, 1));
+        let pending = client.dispatch.pending_sendtx.lock();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].connection_epoch, 1);
+        assert_eq!(pending[0].nonce, TEST_NEXT_NONCE);
+        assert!(
+            matches!(pending[0].kind, PendingSendTxKind::Cancel { client_order_id, .. } if client_order_id == open)
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_cancel_batch_leaves_first_nonce_for_create() {
+        let (mut client, cache, _rx) = create_execution_client();
+        client.tx_rate_limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        try_reserve_tx_quota(&client.tx_rate_limiter, true)
+            .unwrap()
+            .commit();
+        let cancel = CancelOrderPlan {
+            command_id: Some(UUID4::new()),
+            client_order_id: ClientOrderId::from("O-BATCH-WAIT"),
+            strategy_id: strategy_id(),
+            instrument_id,
+            venue_order_id: Some(VenueOrderId::from("123")),
+            market_index: TEST_MARKET_INDEX,
+            venue_index: 123,
+        };
+        let batch = context
+            .clone()
+            .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(cancel, true)]);
+        tokio::pin!(batch);
+        assert!(batch.as_mut().now_or_never().is_none());
+        let order = test_limit_order(&mut test_order_factory(), instrument_id, "O-IMMEDIATE");
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let _permit = try_reserve_tx_quota(&client.tx_rate_limiter, false).unwrap();
+        assert_eq!(
+            context.sign_create_order(&plan).unwrap().nonce,
+            TEST_NEXT_NONCE
+        );
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn writer_counts_final_requests_and_recovers_only_definitely_unsent_permits() {
+        let activity = Arc::new(LighterTxActivity::default());
+        let limiter = build_tx_rate_limiter_with_cancel(Some(2), Some(1), Some(activity.clone()));
+        let cancels = [LighterTxType::CancelOrder as u8; 4];
+        let mixed = [
+            LighterTxType::CancelOrder as u8,
+            LighterTxType::CreateOrder as u8,
+        ];
+        let write = |types, renewal| WsWrite {
+            epoch: 1,
+            id: "test",
+            limiter: &limiter,
+            permit: Some(try_reserve_tx_quota(&limiter, cancel_only(types)).unwrap()),
+            types,
+            renewal,
+        };
+        write(&cancels, false).finish(&Err(LighterWsError::Transport(
+            SendError::ConnectionChanged,
+        )));
+        assert_eq!(activity.take(), TxCounts::default());
+        write(&cancels, false).finish(&Ok(()));
+        write(&mixed, false).finish(&Err(LighterWsError::Transport(SendError::WriteTimeout)));
+        drop(write(&[LighterTxType::CancelAllOrders as u8], true));
+        let writes = activity.take();
+        assert_eq!(
+            (writes.ordinary, writes.cancels, writes.cancel_orders),
+            (2, 1, 4)
+        );
+        assert_eq!(
+            (
+                writes.transactions,
+                writes.quota_candidates,
+                writes.uncertain_ws
+            ),
+            (7, 2, 2)
+        );
+        assert_eq!(writes.renewal_times_ns.len(), 1);
+        assert!(writes.renewal_times_ns[0] > 0);
+        assert_eq!(activity.take(), TxCounts::default());
+        assert!(try_reserve_tx_quota(&limiter, true).is_none());
+        assert!(try_reserve_tx_quota(&limiter, false).is_none());
+    }
+
+    #[tokio::test]
     async fn scheduled_cancel_timeout_preserves_non_tail_nonce() {
         let (mut client, _, _) = create_execution_client();
         client.tx_rate_limiter = build_tx_rate_limiter(Some(1));
-        let key = ustr::Ustr::from(crate::common::rate_limit::LIGHTER_TX_BUCKET);
-        assert!(client.tx_rate_limiter.check_key(&key).is_ok());
+        assert!(
+            await_tx_quota(&client.tx_rate_limiter)
+                .now_or_never()
+                .is_some()
+        );
         let context = client
             .fanout_dispatch_context(client.credential.as_ref().unwrap())
             .unwrap();
 
         let later = {
-            let renewal = context.refresh_scheduled_cancel(420);
+            let renewal = context.refresh_scheduled_cancel(420, "timer");
             tokio::pin!(renewal);
             tokio::select! {
                 result = &mut renewal => panic!("renewal must wait for quota: {result:?}"),
@@ -13785,15 +14453,18 @@ mod tests {
     async fn scheduled_cancel_timeout_cancels_quota_wait_and_releases_nonce() {
         let (mut client, _, _) = create_execution_client();
         client.tx_rate_limiter = build_tx_rate_limiter(Some(1));
-        let key = ustr::Ustr::from(crate::common::rate_limit::LIGHTER_TX_BUCKET);
-        assert!(client.tx_rate_limiter.check_key(&key).is_ok());
+        assert!(
+            await_tx_quota(&client.tx_rate_limiter)
+                .now_or_never()
+                .is_some()
+        );
         let context = client
             .fanout_dispatch_context(client.credential.as_ref().unwrap())
             .unwrap();
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(50),
-                context.refresh_scheduled_cancel(420)
+                context.refresh_scheduled_cancel(420, "timer")
             )
             .await
             .is_err()
@@ -13825,9 +14496,11 @@ mod tests {
     async fn account_cancellation_dropped_during_quota_wait_is_retained_until_shutdown() {
         let (mut client, _, _) = create_execution_client();
         client.tx_rate_limiter = build_tx_rate_limiter(Some(1));
-        let key = ustr::Ustr::from(crate::common::rate_limit::LIGHTER_TX_BUCKET);
-        assert!(client.tx_rate_limiter.check_key(&key).is_ok());
-
+        assert!(
+            await_tx_quota(&client.tx_rate_limiter)
+                .now_or_never()
+                .is_some()
+        );
         {
             let pending = client.cancel_all_orders_account();
             tokio::pin!(pending);
@@ -17374,6 +18047,14 @@ mod tests {
             }
         );
 
+        // Mirror cancel_order: only the initiating leg owns a registered command.
+        // A failure after that command has been resolved must not emit a second denial.
+        assert!(client.dispatch.register_cancel_command(
+            command.client_order_id,
+            command.command_id,
+            false,
+        ));
+
         for plan in plans {
             context.reject_batch_plan(&BatchOrderPlan::Cancel(plan, false), "signing failed");
         }
@@ -18501,10 +19182,13 @@ mod tests {
 
         let task = tokio::spawn(async move {
             context
-                .send_batch(vec![
-                    PreparedBatchTx::from((first, false)),
-                    PreparedBatchTx::from((second, false)),
-                ])
+                .send_batch(
+                    vec![
+                        PreparedBatchTx::from((first, false)),
+                        PreparedBatchTx::from((second, false)),
+                    ],
+                    None,
+                )
                 .await;
         });
 
@@ -18936,9 +19620,25 @@ mod tests {
             code,
             "batch failure",
             &hashes,
+            &Default::default(),
         );
         assert_eq!(resync, resync_expected);
         assert_eq!(acked.len(), acked_count);
+        let remaining = client.dispatch.pending_sendtx_len();
+        let (repeated, _) = handle_send_tx_batch_result(
+            &client.dispatch,
+            &client.emitter,
+            Some(TEST_ACCOUNT_INDEX_I64),
+            epoch,
+            UnixNanos::default(),
+            id,
+            code,
+            "batch failure",
+            &hashes,
+            &Default::default(),
+        );
+        assert!(repeated.is_empty());
+        assert_eq!(client.dispatch.pending_sendtx_len(), remaining);
         let rejected = code != 200;
         assert_eq!(
             client.dispatch.pending_sendtx_len(),
@@ -25542,6 +26242,7 @@ mod tests {
             Some(21702),
             "invalid price",
             Some("same-hash"),
+            None,
         ));
         assert_eq!(client.dispatch.pending_sendtx_len(), 0);
         assert!(
@@ -26170,8 +26871,15 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::reconnect(true, false)]
+    #[case::concurrent_recovery(true, true)]
+    #[case::invalid_nonce(false, false)]
     #[tokio::test]
-    async fn nonce_refresh_retry_reopens_submission_with_replacement_baseline() {
+    async fn nonce_refresh_retry_reopens_submission_with_replacement_baseline(
+        #[case] reconnect: bool,
+        #[case] recovered: bool,
+    ) {
         let (base_url_http, requests) = spawn_counting_next_nonce_server(100).await;
         let mut config = test_config();
         config.base_url_http = Some(base_url_http);
@@ -26196,7 +26904,10 @@ mod tests {
             cancellation_token: client.cancellation_token.clone(),
             pending_tasks: client.pending_tasks.spawner().expect("task spawner"),
         }
-        .spawn(connection_epoch);
+        .spawn(
+            connection_epoch,
+            reconnect.then(|| Arc::clone(&client.scheduled_cancel_notify)),
+        );
 
         assert_eq!(client.pending_tasks.len(), 1);
 
@@ -26207,16 +26918,30 @@ mod tests {
             err.to_string(),
             format!("Lighter nonce refresh is pending for connection epoch {connection_epoch}"),
         );
+
+        if recovered {
+            client
+                .dispatch
+                .nonce_manager
+                .refresh(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, 100);
+            client
+                .nonce_ready_connection_epoch
+                .store(connection_epoch, Ordering::Release);
+        }
         wait_until_async(
             || async {
                 client.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch
+                    && client.pending_tasks.all_finished()
             },
             Duration::from_secs(3),
         )
         .await;
 
+        let notify = &client.scheduled_cancel_notify;
+        assert_eq!(notify.notified().now_or_never().is_some(), reconnect);
+        assert!(notify.notified().now_or_never().is_none());
         let reserved = client.build_tx_context(&credential).unwrap();
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), usize::from(!recovered));
         assert_eq!(reserved.context.nonce, 100);
         assert_eq!(
             client
@@ -26570,6 +27295,7 @@ mod tests {
             Some(21727),
             "later cancel failed",
             Some(&pending.tx_hash),
+            None,
         );
         promote_cancel_submission(&client.dispatch, &pending);
 
@@ -26666,6 +27392,7 @@ mod tests {
             Some(21727),
             "unmarked batch failed",
             Some(&batch.pending.tx_hash),
+            None,
         );
         assert_eq!(
             client.dispatch.pending_cancel_nonce(&id),
@@ -26682,6 +27409,7 @@ mod tests {
             Some(21727),
             "explicit cancel failed",
             Some(&explicit.tx_hash),
+            None,
         );
         let event = recv_order_event(&mut rx).await;
         cache.borrow_mut().update_order(&event).unwrap();

@@ -1863,12 +1863,69 @@ impl WsDispatchState {
             .map(|entry| entry.action)
     }
 
+    pub(crate) fn cancel_terminal_pending(&self, cloid: &ClientOrderId) -> bool {
+        // An amend outcome can reach the strategy before its terminal hold is installed
+        let events = self.order_events.lock();
+        self.terminals_pending
+            .lock()
+            .get(cloid)
+            .is_some_and(PendingTerminal::requires_complete_fills)
+            || (events
+                .get(cloid)
+                .and_then(|deferred| deferred.order.as_ref())
+                .is_some_and(|order| order.status.is_terminal())
+                && !self.has_pending_modify(cloid)
+                && self
+                    .order_identity(cloid)
+                    .is_some_and(|identity| identity.child_fill_baseline().is_some()))
+    }
+
+    pub(crate) fn validate_queued_cancel(
+        &self,
+        cloid: &ClientOrderId,
+        command_id: Option<UUID4>,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> anyhow::Result<()> {
+        // A terminal may still be waiting for trailing fills. Keep its
+        // reconciliation state intact and discard only the unsigned cancel.
+        let events = self.order_events.lock();
+        let terminal = events
+            .get(cloid)
+            .and_then(|deferred| deferred.order.as_ref())
+            .is_some_and(|order| order.status.is_terminal());
+        anyhow::ensure!(
+            !terminal
+                && !self.terminals_pending.lock().contains_key(cloid)
+                && (self.order_identities.contains_key(cloid)
+                    || self.retired_orders.identity_for_cloid(cloid).is_none()),
+            "Lighter cancel target has reached a terminal state",
+        );
+
+        if let Some(command_id) = command_id {
+            anyhow::ensure!(
+                self.pending_order_actions.get(cloid).is_some_and(|state| {
+                    state
+                        .cancel_commands
+                        .iter()
+                        .any(|(id, _)| *id == command_id)
+                }),
+                "Lighter cancel command is no longer pending",
+            );
+        }
+
+        if let (Some(expected), Some(current)) = (venue_order_id, self.lookup_venue_order_id(cloid))
+        {
+            anyhow::ensure!(expected == current, "Lighter cancel target changed");
+        }
+        Ok(())
+    }
+
     pub(crate) fn register_cancel_command(
         &self,
         cloid: ClientOrderId,
         command_id: UUID4,
         emit_cancel_rejected: bool,
-    ) {
+    ) -> bool {
         let action = PendingOrderAction::cancel(emit_cancel_rejected);
 
         let mut state =
@@ -1881,15 +1938,20 @@ impl WsDispatchState {
                     cancel_commands: Vec::new(),
                 });
 
-        if !state
+        if state
             .cancel_commands
             .iter()
             .any(|(id, _)| *id == command_id)
+            || state
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.command_id == command_id)
         {
-            state.cancel_commands.push((command_id, action));
+            return false;
         }
-
+        state.cancel_commands.push((command_id, action));
         state.refresh_action();
+        true
     }
 
     pub(crate) fn clear_pending_cancel_if_command(

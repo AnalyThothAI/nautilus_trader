@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use crate::{
     common::enums::{LighterCandleResolution, LighterTxStatus},
-    http::models::{LighterOrder, LighterPriceLevel, LighterTrade},
+    http::models::{LighterOrder, LighterPriceLevel, LighterTrade, tx_resource_value},
 };
 
 pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
@@ -94,6 +94,7 @@ pub enum NautilusWsMessage {
         code: Option<i64>,
         message: String,
         tx_hash: Option<String>,
+        metadata: SendTxResponseMetadata,
     },
     SendTxBatchResult {
         connection_epoch: u64,
@@ -151,14 +152,35 @@ pub struct SendTxResponseMetadata {
     pub predicted_execution_time_ms: Option<i64>,
     pub volume_quota_remaining: Option<i64>,
     pub remaining_send_tx: Option<i64>,
+    pub remaining_cancel_tx: Option<i64>,
 }
 
 impl SendTxResponseMetadata {
-    pub(super) fn from_json(value: &serde_json::Value) -> Self {
+    pub(super) fn from_json(frame: &serde_json::Value) -> Self {
+        let read = |name: &str| {
+            frame
+                .get(name)
+                .and_then(tx_resource_value)
+                .or_else(|| frame.get("error")?.get(name).and_then(tx_resource_value))
+        };
         Self {
-            predicted_execution_time_ms: value["predicted_execution_time_ms"].as_i64(),
-            volume_quota_remaining: value["volume_quota_remaining"].as_i64(),
-            remaining_send_tx: value["remaining_send_tx"].as_i64(),
+            predicted_execution_time_ms: frame["predicted_execution_time_ms"].as_i64(),
+            remaining_send_tx: read("remaining_send_tx"),
+            remaining_cancel_tx: read("remaining_cancel_tx"),
+            volume_quota_remaining: read("volume_quota_remaining"),
+        }
+    }
+
+    // A response has no account watermark, so it never replenishes a local allocation
+    pub(crate) fn log_matched(&self, connection_epoch: u64, request_id: &str) {
+        if *self != Self::default() {
+            log::debug!(
+                "Lighter transaction resources epoch={connection_epoch} id={request_id} \
+                 remaining_send_tx={:?} remaining_cancel_tx={:?} volume_quota_remaining={:?}",
+                self.remaining_send_tx,
+                self.remaining_cancel_tx,
+                self.volume_quota_remaining,
+            );
         }
     }
 }
@@ -989,6 +1011,18 @@ mod tests {
         LighterOrderKind, LighterOrderStatus, LighterOrderTimeInForce, LighterTradeType,
         LighterTriggerStatus,
     };
+
+    #[rstest]
+    fn null_fields_do_not_hide_nested_resource_observations() {
+        let observed = SendTxResponseMetadata::from_json(&serde_json::json!({
+            "remaining_send_tx": 0,
+            "remaining_cancel_tx": null,
+            "error": {"remaining_send_tx": 7, "remaining_cancel_tx": "8"}
+        }));
+        assert_eq!(observed.remaining_send_tx, Some(0));
+        assert_eq!(observed.remaining_cancel_tx, Some(8));
+        assert_eq!(observed.volume_quota_remaining, None);
+    }
 
     const WS_ORDER_BOOK_UPDATE: &str = include_str!("../../test_data/ws_order_book_update.json");
     const WS_ORDER_BOOK_SUBSCRIBED: &str =

@@ -1173,6 +1173,7 @@ impl FeedHandler {
                 true,
                 Some(send_tx_rejected_from_error_body(
                     error,
+                    SendTxResponseMetadata::from_json(value),
                     SendTxRejectionSource::Ack,
                     Some(tx_hash),
                 )),
@@ -2269,7 +2270,7 @@ fn parse_send_tx_batch_response(
     value: &serde_json::Value,
     id: Option<&str>,
 ) -> Option<NautilusWsMessage> {
-    let body = value.get("error").unwrap_or(value);
+    let body = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
     let code = body.get("code").and_then(|v| v.as_i64());
 
     let (Some(id), Some(code)) = (id, code) else {
@@ -2297,16 +2298,12 @@ fn parse_send_tx_batch_response(
 fn parse_send_tx_response(value: &serde_json::Value) -> Option<NautilusWsMessage> {
     let code = value.get("code").and_then(|v| v.as_u64());
     match code {
-        Some(200) => {
-            log::debug!("Lighter WebSocket sendTx ack: {value}");
-
-            Some(NautilusWsMessage::SendTxAck {
-                connection_epoch: 0,
-                tx_hash: response_tx_hash(value),
-                code: 200,
-                metadata: SendTxResponseMetadata::from_json(value),
-            })
-        }
+        Some(200) => Some(NautilusWsMessage::SendTxAck {
+            connection_epoch: 0,
+            tx_hash: response_tx_hash(value),
+            code: 200,
+            metadata: SendTxResponseMetadata::from_json(value),
+        }),
         Some(code) => {
             if code == LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED {
                 log_integrator_not_approved();
@@ -2314,6 +2311,7 @@ fn parse_send_tx_response(value: &serde_json::Value) -> Option<NautilusWsMessage
 
             Some(send_tx_rejected_from_error_body(
                 value,
+                SendTxResponseMetadata::from_json(value),
                 SendTxRejectionSource::Ack,
                 response_tx_hash(value),
             ))
@@ -2354,7 +2352,12 @@ fn handle_bare_control_error(
             None
         };
 
-        send_tx_rejected_from_error_body(error, SendTxRejectionSource::BareError, tx_hash)
+        send_tx_rejected_from_error_body(
+            error,
+            SendTxResponseMetadata::from_json(value),
+            SendTxRejectionSource::BareError,
+            tx_hash,
+        )
     });
 
     (true, rejected)
@@ -2362,6 +2365,7 @@ fn handle_bare_control_error(
 
 fn send_tx_rejected_from_error_body(
     error: &serde_json::Value,
+    metadata: SendTxResponseMetadata,
     source: SendTxRejectionSource,
     tx_hash: Option<String>,
 ) -> NautilusWsMessage {
@@ -2378,6 +2382,7 @@ fn send_tx_rejected_from_error_body(
         code,
         message,
         tx_hash,
+        metadata,
     }
 }
 
@@ -3941,6 +3946,7 @@ mod tests {
             predicted_execution_time_ms: Some(1_751_465_475),
             volume_quota_remaining: Some(122),
             remaining_send_tx: Some(9),
+            remaining_cancel_tx: None,
         },
     )]
     #[case::error(
@@ -3982,6 +3988,51 @@ mod tests {
     }
 
     #[rstest]
+    fn tx_resources_survive_connection_stamping_and_unknown_fields() {
+        let mut handler = make_handler_with_account();
+        let ack = serde_json::json!({
+            "type": "jsonapi/sendtx", "code": 200, "tx_hash": "0000abcd",
+            "remaining_send_tx": 0, "remaining_cancel_tx": "9",
+            "volume_quota_remaining": "unknown",
+        });
+        let batch = serde_json::json!({
+            "type": "jsonapi/sendtxbatch", "id": "tx-batch:abc", "code": 200,
+            "tx_hash": ["abc"], "error": null, "remaining_send_tx": 0,
+            "remaining_cancel_tx": 9,
+        });
+        let error = serde_json::json!({
+            "id": "tx:0000abcd", "remaining_send_tx": 0,
+            "error": {"code": 23000, "message": "throttled", "remaining_cancel_tx": 9},
+        });
+
+        for frame in [ack, batch, error] {
+            let (_, response) = handler.handle_control_value(&frame);
+            let (epoch, resources) = match response.unwrap().with_connection_epoch(5) {
+                NautilusWsMessage::SendTxAck {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxBatchResult {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxRejected {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                } => (connection_epoch, resources),
+                other => panic!("expected transaction response, was {other:?}"),
+            };
+            assert_eq!(epoch, 5);
+            assert_eq!(resources.remaining_send_tx, Some(0));
+            assert_eq!(resources.remaining_cancel_tx, Some(9));
+            assert_eq!(resources.volume_quota_remaining, None);
+        }
+    }
+
+    #[rstest]
     #[case::complete(
         serde_json::json!(1_751_465_474_i64),
         serde_json::json!(123),
@@ -3989,6 +4040,7 @@ mod tests {
             predicted_execution_time_ms: Some(1_751_465_474),
             volume_quota_remaining: Some(123),
             remaining_send_tx: Some(0),
+            remaining_cancel_tx: None,
         },
     )]
     #[case::malformed_optional_fields(
