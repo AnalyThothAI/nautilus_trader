@@ -2670,6 +2670,8 @@ impl LighterExecutionClient {
             spawn_order_probe(&pending, probe_context, false);
 
             let write = WsWrite {
+                epoch: connection_epoch,
+                id: &pending.tx_hash,
                 limiter: &tx_rate_limiter,
                 permit,
                 types: &[LighterTxType::ModifyOrder as u8],
@@ -3026,6 +3028,8 @@ impl LighterExecutionClient {
             });
 
             let write = WsWrite {
+                epoch: connection_epoch,
+                id: &captured_tx_hash,
                 limiter: &tx_rate_limiter,
                 permit,
                 types: &[LighterTxType::UpdateLeverage as u8],
@@ -3348,34 +3352,53 @@ struct WsWrite<'a> {
     permit: Option<TxPermit>,
     types: &'a [u8],
     renewal: bool,
+    epoch: u64,
+    id: &'a str,
 }
 
 impl WsWrite<'_> {
     fn finish(mut self, result: &Result<(), LighterWsError>) {
-        if let Err(e) = result
-            && matches!(
-                classify_lighter_ws_command_failure("send_tx", e),
-                CommandFailure::NotSent(_)
-            )
-        {
-            self.types = &[];
+        match result {
+            Ok(()) => self.record(false),
+            Err(e)
+                if matches!(
+                    classify_lighter_ws_command_failure("send_tx", e),
+                    CommandFailure::NotSent(_)
+                ) =>
+            {
+                log::debug!(
+                    "Lighter WS transaction unsent epoch={} id={} types={:?}",
+                    self.epoch,
+                    self.id,
+                    self.types
+                );
+                self.types = &[];
+            }
+            Err(_) => self.record(true),
         }
+    }
+
+    fn record(&mut self, uncertain: bool) {
+        let types = std::mem::take(&mut self.types);
+        if let Some(permit) = self.permit.take() {
+            permit.commit();
+        }
+        let renewal_ns = self
+            .renewal
+            .then(|| get_atomic_clock_realtime().get_time_ns().as_u64());
+        self.limiter.record_request(types, renewal_ns, uncertain);
+        log::debug!(
+            "Lighter WS transaction epoch={} id={} types={types:?} uncertain={uncertain} renewal_ns={renewal_ns:?}",
+            self.epoch,
+            self.id
+        );
     }
 }
 
 impl Drop for WsWrite<'_> {
     fn drop(&mut self) {
-        if self.types.is_empty() {
-            return;
-        }
-        if let Some(permit) = self.permit.take() {
-            permit.commit();
-        }
-        if self.renewal {
-            self.limiter
-                .record_renewal(get_atomic_clock_realtime().get_time_ns().as_u64());
-        } else {
-            self.limiter.record_request(self.types);
+        if !self.types.is_empty() {
+            self.record(true);
         }
     }
 }
@@ -3769,6 +3792,8 @@ impl FanoutDispatchContext {
                     );
                 }
                 let write = WsWrite {
+                    epoch: connection_epoch,
+                    id: &dispatched_hash,
                     limiter: &tx_rate_limiter,
                     permit,
                     types: &[LighterTxType::CancelAllOrders as u8],
@@ -4304,6 +4329,8 @@ impl FanoutDispatchContext {
 
         CreateSendTrace::mark(&mut trace, CreateSendMark::WsCall);
         let write = WsWrite {
+            epoch: connection_epoch,
+            id: &tx_hash,
             limiter: &self.tx_rate_limiter,
             permit,
             types: &[LighterTxType::CreateOrder as u8],
@@ -4487,6 +4514,8 @@ impl FanoutDispatchContext {
         }
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
         let write = WsWrite {
+            epoch: connection_epoch,
+            id: &prepared.tx_hash,
             limiter: &self.tx_rate_limiter,
             permit,
             types: &[LighterTxType::CancelOrder as u8],
@@ -4606,6 +4635,8 @@ impl FanoutDispatchContext {
         }
 
         let write = WsWrite {
+            epoch: connection_epoch,
+            id: &id,
             limiter: &self.tx_rate_limiter,
             permit,
             types: &types,
@@ -14135,6 +14166,8 @@ mod tests {
             LighterTxType::CreateOrder as u8,
         ];
         let write = |types, renewal| WsWrite {
+            epoch: 1,
+            id: "test",
             limiter: &limiter,
             permit: Some(try_reserve_tx_quota(&limiter, cancel_only(types)).unwrap()),
             types,
@@ -14151,6 +14184,14 @@ mod tests {
         assert_eq!(
             (writes.ordinary, writes.cancels, writes.cancel_orders),
             (2, 1, 4)
+        );
+        assert_eq!(
+            (
+                writes.transactions,
+                writes.quota_candidates,
+                writes.uncertain_ws
+            ),
+            (7, 2, 2)
         );
         assert_eq!(writes.renewal_times_ns.len(), 1);
         assert!(writes.renewal_times_ns[0] > 0);

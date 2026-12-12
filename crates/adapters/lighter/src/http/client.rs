@@ -1663,7 +1663,8 @@ async fn admit_transaction(limiter: &LighterTxRateLimiter, tx_types: &[u8]) {
     } else {
         await_tx_quota(limiter).await;
     }
-    limiter.record_request(tx_types);
+    log::debug!("Lighter HTTP transaction attempt types={tx_types:?}");
+    limiter.record_request(tx_types, None, false);
 }
 
 fn venue_error(code: i32, message: Option<&str>, default_message: &str) -> LighterHttpError {
@@ -1681,9 +1682,7 @@ mod tests {
 
     #[tokio::test]
     async fn tx_batches_use_their_shared_request_class_once() {
-        use crate::common::rate_limit::{
-            build_tx_rate_limiter_with_cancel, try_reserve_tx_quota,
-        };
+        use crate::common::rate_limit::{build_tx_rate_limiter_with_cancel, try_reserve_tx_quota};
 
         let limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
         let ordinary = try_reserve_tx_quota(&limiter, false).unwrap();

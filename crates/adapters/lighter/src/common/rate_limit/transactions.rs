@@ -34,6 +34,12 @@ pub struct TxCounts {
     pub cancels: u64,
     /// Individual transactions within pure cancel requests.
     pub cancel_orders: u64,
+    /// All children across both classes, including cancels inside mixed batches.
+    pub transactions: u64,
+    /// Grid transactions subject to quota before exemptions or venue rejection.
+    pub quota_candidates: u64,
+    /// WS writer outcomes unknown, including dropped write futures.
+    pub uncertain_ws: u64,
     /// Scheduled cancellations included in ordinary, by write time (Unix nanoseconds).
     pub renewal_times_ns: Vec<u64>,
 }
@@ -108,30 +114,39 @@ impl LighterTxRateLimiter {
         }
     }
 
-    pub(crate) fn record_request(&self, types: &[u8]) {
-        if let Some(activity) = &self.activity {
-            let mut counts = activity.counts.lock();
-            if cancel_only(types) {
-                counts.cancels += 1;
-                counts.cancel_orders += types.len() as u64;
-            } else {
-                counts.ordinary += 1;
-            }
-        }
-    }
-
-    pub(crate) fn record_renewal(&self, at_ns: u64) {
-        if let Some(activity) = &self.activity {
-            let mut counts = activity.counts.lock();
+    pub(crate) fn record_request(&self, types: &[u8], renewal_ns: Option<u64>, uncertain_ws: bool) {
+        let Some(activity) = &self.activity else {
+            return;
+        };
+        use LighterTxType::{CancelAllOrders, CreateGroupedOrders, CreateOrder, ModifyOrder};
+        let billable = [
+            CreateOrder as u8,
+            ModifyOrder as u8,
+            CancelAllOrders as u8,
+            CreateGroupedOrders as u8,
+        ];
+        let candidates = types.iter().filter(|t| billable.contains(t)).count() as u64;
+        let mut counts = activity.counts.lock();
+        if cancel_only(types) {
+            counts.cancels += 1;
+            counts.cancel_orders += types.len() as u64;
+        } else {
             counts.ordinary += 1;
-            counts.renewal_times_ns.push(at_ns);
+        }
+        counts.transactions += types.len() as u64;
+        counts.quota_candidates += candidates;
+        counts.uncertain_ws += u64::from(uncertain_ws);
+        if let Some(at) = renewal_ns {
+            counts.renewal_times_ns.push(at);
         }
     }
 
     async fn acquire(&self, cancel: bool) {
         match &self.admission {
             Admission::Shared(shared) => {
-                shared.await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)])).await;
+                shared
+                    .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)]))
+                    .await;
             }
             Admission::Split { .. } => reserve_tx_quota(self, cancel).await.commit(),
         }
@@ -234,7 +249,10 @@ pub(crate) async fn reserve_tx_quota(limiter: &LighterTxRateLimiter, cancel: boo
     TxPermit(Some(Arc::clone(window)))
 }
 
-pub(crate) fn try_reserve_tx_quota(limiter: &LighterTxRateLimiter, cancel: bool) -> Option<TxPermit> {
+pub(crate) fn try_reserve_tx_quota(
+    limiter: &LighterTxRateLimiter,
+    cancel: bool,
+) -> Option<TxPermit> {
     let window = limiter.window(cancel)?;
     window.try_hold().ok()?;
     Some(TxPermit(Some(Arc::clone(window))))
@@ -305,9 +323,9 @@ mod tests {
         assert!(!cancel_only(&[16]));
         let activity = Arc::new(LighterTxActivity::default());
         let limiter = build_tx_rate_limiter_with_cancel(Some(4), Some(1), Some(activity.clone()));
-        limiter.record_request(&[15; 4]);
+        limiter.record_request(&[15; 4], None, false);
         for _ in 0..4 {
-            limiter.record_request(&[14]);
+            limiter.record_request(&[14], None, false);
         }
         assert_eq!(
             activity.take(),
@@ -315,19 +333,37 @@ mod tests {
                 ordinary: 4,
                 cancels: 1,
                 cancel_orders: 4,
-                renewal_times_ns: vec![],
+                transactions: 8,
+                quota_candidates: 4,
+                ..TxCounts::default()
             },
         );
-        limiter.record_request(&[15, 14]);
-        limiter.record_renewal(42);
+        limiter.record_request(&[15, 14, 15, 14, 15, 14, 15, 14, 15, 14], None, false);
+        limiter.record_request(&[16], Some(42), false);
         assert_eq!(
             activity.take(),
             TxCounts {
                 ordinary: 2,
                 cancels: 0,
                 cancel_orders: 0,
+                transactions: 11,
+                quota_candidates: 6,
+                uncertain_ws: 0,
                 renewal_times_ns: vec![42],
             },
+        );
+        limiter.record_request(&[15, 15], None, false);
+        limiter.record_request(&[15, 15], None, false);
+        limiter.record_request(&[17, 28], None, false);
+        let split = activity.take();
+        assert_eq!(
+            (
+                split.cancels,
+                split.cancel_orders,
+                split.ordinary,
+                split.quota_candidates
+            ),
+            (2, 4, 1, 2)
         );
         assert_eq!(activity.take(), TxCounts::default());
     }
