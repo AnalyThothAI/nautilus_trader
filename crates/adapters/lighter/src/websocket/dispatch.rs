@@ -1826,8 +1826,16 @@ impl WsDispatchState {
         command_id: Option<UUID4>,
         venue_order_id: Option<VenueOrderId>,
     ) -> anyhow::Result<()> {
+        // A terminal may still be waiting for trailing fills. Keep its
+        // reconciliation state intact and discard only the unsigned cancel.
+        let events = self.order_events.lock();
+        let terminal = events
+            .get(cloid)
+            .and_then(|deferred| deferred.order.as_ref())
+            .is_some_and(|order| order.status.is_terminal());
         anyhow::ensure!(
-            !self.cancel_terminal_pending(cloid)
+            !terminal
+                && !self.terminals_pending.lock().contains_key(cloid)
                 && (self.order_identities.contains_key(cloid)
                     || self.retired_orders.identity_for_cloid(cloid).is_none()),
             "Lighter cancel target has reached a terminal state",
