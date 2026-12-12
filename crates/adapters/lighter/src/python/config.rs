@@ -127,6 +127,7 @@ impl LighterExecutionClientConfig {
         venue = None,
         use_gtd = true,
         scheduled_cancel_timeout_secs = None,
+        cancel_quota_per_min = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -148,6 +149,7 @@ impl LighterExecutionClientConfig {
         venue: Option<Venue>,
         use_gtd: bool,
         scheduled_cancel_timeout_secs: Option<u64>,
+        cancel_quota_per_min: Option<u32>,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -174,6 +176,8 @@ impl LighterExecutionClientConfig {
             market_order_slippage_bps,
             rest_quota_per_min,
             sendtx_quota_per_min,
+            cancel_quota_per_min,
+            tx_activity: None,
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             use_gtd,
             scheduled_cancel_timeout_secs,

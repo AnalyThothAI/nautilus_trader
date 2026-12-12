@@ -46,7 +46,8 @@ use crate::{
             LighterMarketStatus,
         },
         rate_limit::{
-            LIGHTER_REST_BUCKET, LIGHTER_REST_QUOTA, LighterTxRateLimiter, await_tx_quota,
+            LIGHTER_REST_BUCKET, LIGHTER_REST_QUOTA, LighterTxRateLimiter, await_cancel_quota,
+            await_tx_quota, cancel_only,
         },
         symbol::{MarketRegistry, format_instrument_id_with_venue},
         urls::lighter_http_base_url,
@@ -203,7 +204,7 @@ impl LighterRawHttpClient {
     /// resolved from the client's configured `rest_quota_per_min` (detected tier
     /// only logs hints). `tx_rate_limiter` paces `sendTx` / `sendTxBatch`; the
     /// execution client shares one limiter across this and the WebSocket
-    /// `sendTx` path so their combined rate honors the single venue tx bucket.
+    /// `sendTx` path so each request consumes its class's allowance once.
     /// The data client passes `None` (it sends no transactions).
     ///
     /// # Errors
@@ -470,7 +471,8 @@ impl LighterRawHttpClient {
         request: &LighterSendTxRequest,
     ) -> LighterHttpResult<LighterSendTxResponse> {
         let fields = request.form_fields();
-        self.send_post_form(ENDPOINT_SEND_TX, &fields).await
+        self.send_post_form(ENDPOINT_SEND_TX, &fields, &[request.tx_type])
+            .await
     }
 
     /// Calls `POST /api/v1/sendTxBatch`.
@@ -482,8 +484,10 @@ impl LighterRawHttpClient {
         &self,
         request: &LighterSendTxBatchRequest,
     ) -> LighterHttpResult<LighterSendTxBatchResponse> {
+        let tx_types: Vec<u8> = serde_json::from_str(&request.tx_types)?;
         let fields = request.form_fields();
-        self.send_post_form(ENDPOINT_SEND_TX_BATCH, &fields).await
+        self.send_post_form(ENDPOINT_SEND_TX_BATCH, &fields, &tx_types)
+            .await
     }
 
     async fn send_get_request<T, P>(
@@ -549,18 +553,15 @@ impl LighterRawHttpClient {
         &self,
         endpoint: &str,
         fields: &[(&str, String)],
+        tx_types: &[u8],
     ) -> LighterHttpResult<T>
     where
         T: DeserializeOwned + LighterResponseCheck,
     {
-        // send_post_form only carries sendTx / sendTxBatch. With a shared tx
-        // limiter (execution client) pace on it and pass no REST keys, so the
-        // read quota does not also cap transactions. Without one (e.g. the
-        // integrator-revoke utility) fall back to the internal REST limiter so
-        // the request is still bounded rather than unthrottled.
+        // A standalone utility without the execution limiter still uses the REST bound
         let rate_keys = match &self.tx_rate_limiter {
             Some(limiter) => {
-                await_tx_quota(limiter).await;
+                admit_transaction(limiter, tx_types).await;
                 None
             }
             None => Some(Self::rate_limit_keys(endpoint)),
@@ -1654,6 +1655,17 @@ impl LighterHttpClient {
     }
 }
 
+// One HTTP request shares its transaction allocation with WebSocket writes.
+// A dropped HTTP future cannot prove the signed payload stayed local.
+async fn admit_transaction(limiter: &LighterTxRateLimiter, tx_types: &[u8]) {
+    if cancel_only(tx_types) {
+        await_cancel_quota(limiter).await;
+    } else {
+        await_tx_quota(limiter).await;
+    }
+    limiter.record_request(tx_types);
+}
+
 fn venue_error(code: i32, message: Option<&str>, default_message: &str) -> LighterHttpError {
     LighterHttpError::Venue {
         code: i64::from(code),
@@ -1666,6 +1678,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[tokio::test]
+    async fn tx_batches_use_their_shared_request_class_once() {
+        use crate::common::rate_limit::{
+            build_tx_rate_limiter_with_cancel, try_reserve_tx_quota,
+        };
+
+        let limiter = build_tx_rate_limiter_with_cancel(Some(1), Some(1), None);
+        let ordinary = try_reserve_tx_quota(&limiter, false).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            admit_transaction(&limiter, &[15; 4]),
+        )
+        .await
+        .unwrap();
+        assert!(try_reserve_tx_quota(&limiter, true).is_none());
+        drop(ordinary);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            admit_transaction(&limiter, &[15, 14]),
+        )
+        .await
+        .unwrap();
+        assert!(try_reserve_tx_quota(&limiter, false).is_none());
+    }
 
     #[rstest]
     fn test_parse_response_does_not_register_live_markets() {

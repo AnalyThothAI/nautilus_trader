@@ -44,13 +44,50 @@ use zeroize::Zeroize;
 
 use crate::{
     common::enums::{LighterCandleResolution, LighterTxStatus},
-    http::models::{LighterOrder, LighterPriceLevel, LighterTrade},
+    http::models::{LighterOrder, LighterPriceLevel, LighterTrade, tx_resource_value},
 };
 
 pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 
 /// Request ID prefix of a single `jsonapi/sendtx`, followed by the signed transaction hash.
 pub(crate) const TX_ID_PREFIX: &str = "tx:";
+
+/// Optional venue diagnostics for a single transaction request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxResources {
+    pub remaining_send_tx: Option<i64>,
+    pub remaining_cancel_tx: Option<i64>,
+    pub volume_quota_remaining: Option<i64>,
+}
+
+impl TxResources {
+    pub(crate) fn from_frame(frame: &serde_json::Value) -> Self {
+        let read = |name: &str| {
+            frame
+                .get(name)
+                .or_else(|| frame.get("error")?.get(name))
+                .and_then(tx_resource_value)
+        };
+        Self {
+            remaining_send_tx: read("remaining_send_tx"),
+            remaining_cancel_tx: read("remaining_cancel_tx"),
+            volume_quota_remaining: read("volume_quota_remaining"),
+        }
+    }
+
+    // A response has no account watermark, so it never replenishes a local allocation
+    pub(crate) fn log_matched(&self, connection_epoch: u64, request_id: &str) {
+        if *self != Self::default() {
+            log::debug!(
+                "Lighter transaction resources epoch={connection_epoch} id={request_id} \
+                 remaining_send_tx={:?} remaining_cancel_tx={:?} volume_quota_remaining={:?}",
+                self.remaining_send_tx,
+                self.remaining_cancel_tx,
+                self.volume_quota_remaining,
+            );
+        }
+    }
+}
 
 /// Inbound message produced by the Lighter feed handler and consumed by the
 /// data and execution clients.
@@ -84,11 +121,13 @@ pub enum NautilusWsMessage {
     AccountState(Box<AccountState>),
     SendTxAck {
         connection_epoch: u64,
+        resources: TxResources,
         tx_hash: Option<String>,
         code: i64,
     },
     SendTxRejected {
         connection_epoch: u64,
+        resources: TxResources,
         source: SendTxRejectionSource,
         code: Option<i64>,
         message: String,
@@ -96,6 +135,7 @@ pub enum NautilusWsMessage {
     },
     SendTxBatchResult {
         connection_epoch: u64,
+        resources: TxResources,
         id: String,
         code: i64,
         message: String,
@@ -119,45 +159,23 @@ pub enum NautilusWsMessage {
 
 impl NautilusWsMessage {
     #[must_use]
-    pub(crate) fn with_connection_epoch(self, connection_epoch: u64) -> Self {
-        match self {
-            Self::AccountTx { txs, .. } => Self::AccountTx {
-                connection_epoch,
-                txs,
-            },
-            Self::SendTxAck { tx_hash, code, .. } => Self::SendTxAck {
-                connection_epoch,
-                tx_hash,
-                code,
-            },
-            Self::SendTxRejected {
-                source,
-                code,
-                message,
-                tx_hash,
-                ..
-            } => Self::SendTxRejected {
-                connection_epoch,
-                source,
-                code,
-                message,
-                tx_hash,
-            },
-            Self::SendTxBatchResult {
-                id,
-                code,
-                message,
-                tx_hashes,
-                ..
-            } => Self::SendTxBatchResult {
-                connection_epoch,
-                id,
-                code,
-                message,
-                tx_hashes,
-            },
-            other => other,
+    pub(crate) fn with_connection_epoch(mut self, epoch: u64) -> Self {
+        match &mut self {
+            Self::AccountTx {
+                connection_epoch, ..
+            }
+            | Self::SendTxAck {
+                connection_epoch, ..
+            }
+            | Self::SendTxRejected {
+                connection_epoch, ..
+            }
+            | Self::SendTxBatchResult {
+                connection_epoch, ..
+            } => *connection_epoch = epoch,
+            _ => {}
         }
+        self
     }
 }
 

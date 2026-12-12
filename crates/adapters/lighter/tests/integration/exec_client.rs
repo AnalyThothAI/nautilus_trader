@@ -106,7 +106,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::{
-    ratelimiter::{RateLimiter, quota::Quota},
+    ratelimiter::quota::Quota,
     websocket::TransportBackend,
 };
 use rstest::rstest;
@@ -1058,6 +1058,8 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         market_order_slippage_bps: 50,
         rest_quota_per_min: None,
         sendtx_quota_per_min: None,
+        cancel_quota_per_min: None,
+        tx_activity: None,
         transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
@@ -15057,12 +15059,8 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
     config.scheduled_cancel_timeout_secs = Some(420);
     let (mut client, mut rx, cache) = build_client_with(config);
 
-    client.tx_rate_limiter = Arc::new(RateLimiter::new_with_quota(
-        None,
-        vec![(
-            Ustr::from(crate::common::rate_limit::LIGHTER_TX_BUCKET),
-            Quota::with_period(Duration::from_secs(5)).unwrap(),
-        )],
+    client.tx_rate_limiter = Arc::new(crate::common::rate_limit::LighterTxRateLimiter::shared(
+        Quota::with_period(Duration::from_secs(5)).unwrap(),
     ));
     client.connect().await.unwrap();
     {
@@ -15074,7 +15072,7 @@ async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
     let context = client
         .fanout_dispatch_context(client.credential.as_ref().unwrap())
         .unwrap();
-    let renewal = context.refresh_scheduled_cancel(420);
+    let renewal = context.refresh_scheduled_cancel(420, "timer");
     tokio::pin!(renewal);
     assert!(futures_util::poll!(&mut renewal).is_pending());
     let order = make_limit_order(

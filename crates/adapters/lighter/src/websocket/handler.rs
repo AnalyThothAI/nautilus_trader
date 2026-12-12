@@ -64,7 +64,7 @@ use super::{
         AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
         LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
         LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
+        SendTxRejectionSource, TX_BATCH_ID_PREFIX, TX_ID_PREFIX, TxResources,
     },
     parse::{
         parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
@@ -1130,7 +1130,7 @@ impl FeedHandler {
                 .and_then(|v| v.as_str())
                 .is_some_and(|id| id.starts_with(TX_BATCH_ID_PREFIX))
         {
-            let body = value.get("error").unwrap_or(value);
+            let body = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
             let id = value.get("id").and_then(|v| v.as_str());
             let code = body.get("code").and_then(|v| v.as_i64());
 
@@ -1143,6 +1143,7 @@ impl FeedHandler {
                 true,
                 Some(NautilusWsMessage::SendTxBatchResult {
                     connection_epoch: 0,
+                    resources: TxResources::from_frame(value),
                     id: id.to_string(),
                     code,
                     message: body
@@ -1185,6 +1186,7 @@ impl FeedHandler {
                 true,
                 Some(send_tx_rejected_from_error_body(
                     error,
+                    TxResources::from_frame(value),
                     SendTxRejectionSource::Ack,
                     Some(tx_hash),
                 )),
@@ -1230,12 +1232,12 @@ impl FeedHandler {
                         )
                     }
                     Some(200) => {
-                        log::debug!("Lighter WebSocket sendTx ack: {value}");
                         let tx_hash = response_tx_hash(value);
                         (
                             true,
                             Some(NautilusWsMessage::SendTxAck {
                                 connection_epoch: 0,
+                                resources: TxResources::from_frame(value),
                                 tx_hash,
                                 code: 200,
                             }),
@@ -1313,6 +1315,7 @@ impl FeedHandler {
                     let rejected = is_sendtx_error_code(nested_code).then(|| {
                         send_tx_rejected_from_error_body(
                             error,
+                            TxResources::from_frame(value),
                             SendTxRejectionSource::BareError,
                             None,
                         )
@@ -2347,24 +2350,18 @@ fn send_tx_rejected_from_value(
     value: &serde_json::Value,
     source: SendTxRejectionSource,
 ) -> NautilusWsMessage {
-    let code = value.get("code").and_then(|v| v.as_i64());
-    let message = value
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    NautilusWsMessage::SendTxRejected {
-        connection_epoch: 0,
+    send_tx_rejected_from_error_body(
+        value,
+        TxResources::from_frame(value),
         source,
-        code,
-        message,
-        tx_hash: response_tx_hash(value),
-    }
+        response_tx_hash(value),
+    )
 }
 
 // SendTxRejected from an error body, using the transaction hash from its request ID when known.
 fn send_tx_rejected_from_error_body(
     error: &serde_json::Value,
+    resources: TxResources,
     source: SendTxRejectionSource,
     tx_hash: Option<String>,
 ) -> NautilusWsMessage {
@@ -2376,6 +2373,7 @@ fn send_tx_rejected_from_error_body(
         .to_string();
     NautilusWsMessage::SendTxRejected {
         connection_epoch: 0,
+        resources,
         source,
         code,
         message,
@@ -3928,7 +3926,9 @@ mod tests {
                 code,
                 message,
                 tx_hashes,
+                resources,
             } => {
+                assert_eq!(resources, TxResources::default());
                 assert_eq!(connection_epoch, 7);
                 assert_eq!(id, "tx-batch:abc");
                 assert_eq!(code, expected_code);
@@ -3936,6 +3936,51 @@ mod tests {
                 assert_eq!(tx_hashes, expected_hashes);
             }
             message => panic!("expected batch response, was {message:?}"),
+        }
+    }
+
+    #[rstest]
+    fn tx_resources_survive_connection_stamping_and_unknown_fields() {
+        let mut handler = make_handler_with_account();
+        let ack = serde_json::json!({
+            "type": "jsonapi/sendtx", "code": 200, "tx_hash": "0000abcd",
+            "remaining_send_tx": 0, "remaining_cancel_tx": "9",
+            "volume_quota_remaining": "unknown",
+        });
+        let batch = serde_json::json!({
+            "type": "jsonapi/sendtxbatch", "id": "tx-batch:abc", "code": 200,
+            "tx_hash": ["abc"], "error": null, "remaining_send_tx": 0,
+            "remaining_cancel_tx": 9,
+        });
+        let error = serde_json::json!({
+            "id": "tx:0000abcd", "remaining_send_tx": 0,
+            "error": {"code": 23000, "message": "throttled", "remaining_cancel_tx": 9},
+        });
+
+        for frame in [ack, batch, error] {
+            let (_, response) = handler.handle_control_value(&frame);
+            let (epoch, resources) = match response.unwrap().with_connection_epoch(5) {
+                NautilusWsMessage::SendTxAck {
+                    connection_epoch,
+                    resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxBatchResult {
+                    connection_epoch,
+                    resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxRejected {
+                    connection_epoch,
+                    resources,
+                    ..
+                } => (connection_epoch, resources),
+                other => panic!("expected transaction response, was {other:?}"),
+            };
+            assert_eq!(epoch, 5);
+            assert_eq!(resources.remaining_send_tx, Some(0));
+            assert_eq!(resources.remaining_cancel_tx, Some(9));
+            assert_eq!(resources.volume_quota_remaining, None);
         }
     }
 

@@ -282,6 +282,12 @@ pub struct LighterExecutionClientConfig {
     /// startup integrator approval, and scheduled cancellation. Low quotas can delay arming
     /// and renewal; Standard accounts must budget combined REST and transaction traffic.
     pub sendtx_quota_per_min: Option<u32>,
+    /// Explicit, independent pure-cancel share (requests/min). If set, the
+    /// ordinary share above must already exclude these requests.
+    pub cancel_quota_per_min: Option<u32>,
+    /// Optional single account observer shared by HTTP and WebSocket.
+    #[serde(skip)]
+    pub tx_activity: Option<std::sync::Arc<crate::common::rate_limit::LighterTxActivity>>,
     /// WebSocket transport backend.
     #[builder(default)]
     pub transport_backend: TransportBackend,
@@ -319,6 +325,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     market_order_slippage_bps: u32,
     rest_quota_per_min: Option<u32>,
     sendtx_quota_per_min: Option<u32>,
+    cancel_quota_per_min: Option<u32>,
     transport_backend: TransportBackend,
     use_gtd: bool,
     scheduled_cancel_timeout_secs: Option<u64>,
@@ -870,6 +877,8 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
+            cancel_quota_per_min: None,
+            tx_activity: None,
             transport_backend: TransportBackend::default(),
             use_gtd: true,
             scheduled_cancel_timeout_secs: None,
