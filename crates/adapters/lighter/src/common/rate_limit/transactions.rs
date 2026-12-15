@@ -269,8 +269,12 @@ pub fn build_tx_rate_limiter(sendtx_per_min: Option<u32>) -> Arc<LighterTxRateLi
     build_tx_rate_limiter_with_cancel(sendtx_per_min, None, None)
 }
 
-/// Builds a limiter with disjoint, explicitly allocated per-minute shares.
-/// A missing or zero cancel share preserves the shared limiter.
+/// Builds a limiter with a send bucket and, when `cancel_per_min` is set, a separate
+/// cancel-only bucket.
+///
+/// Requests containing only `L2CancelOrder` use the cancel bucket. Every other request,
+/// including a batch that mixes cancels with other types, uses the send bucket only.
+/// A missing or zero cancel quota keeps one shared bucket.
 #[must_use]
 pub fn build_tx_rate_limiter_with_cancel(
     sendtx_per_min: Option<u32>,
@@ -317,6 +321,18 @@ mod tests {
         try_reserve_tx_quota(&limiter, false).unwrap().commit();
         assert!(try_reserve_tx_quota(&limiter, false).is_none());
         assert!(try_reserve_tx_quota(&limiter, true).is_none());
+    }
+
+    #[rstest::rstest]
+    fn venue_shape_has_full_send_and_cancel_buckets() {
+        let limiter = build_tx_rate_limiter_with_cancel(Some(2), Some(2), None);
+
+        for cancel in [false, true] {
+            for _ in 0..2 {
+                try_reserve_tx_quota(&limiter, cancel).unwrap().commit();
+            }
+            assert!(try_reserve_tx_quota(&limiter, cancel).is_none());
+        }
     }
 
     #[rstest::rstest]

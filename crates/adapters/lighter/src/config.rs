@@ -255,6 +255,15 @@ pub struct LighterExecutionClientConfig {
     /// Robinhood Chain accepts 40-byte Schnorr keys. Falls back to the environment variable
     /// selected by `deployment` and `environment`.
     pub private_key: Option<SecretString>,
+    /// Optional second API key index of the same account, for maker transactions.
+    ///
+    /// When set with `maker_private_key`, this key signs post-only creates, order cancels, and
+    /// modifies. The main key signs everything else. Each key has its own nonce sequence, so
+    /// maker transactions never queue behind a slower transaction on the main key. Must differ
+    /// from `api_key_index`. There is no environment fallback.
+    pub maker_api_key_index: Option<u8>,
+    /// Hex-encoded private key for `maker_api_key_index`, in the same formats as `private_key`.
+    pub maker_private_key: Option<SecretString>,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
     /// Optional WebSocket URL override. URLs containing `readonly=true` are rejected because
@@ -284,9 +293,14 @@ pub struct LighterExecutionClientConfig {
     /// `None` or 0 uses 60. HTTP and WebSocket sends share this limiter, including trading,
     /// startup integrator approval, and scheduled cancellation. Low quotas can delay arming
     /// and renewal; Standard accounts must budget combined REST and transaction traffic.
+    /// One limiter covers both API keys of the client.
     pub sendtx_quota_per_min: Option<u32>,
-    /// Explicit, independent pure-cancel share (requests/min). If set, the
-    /// ordinary share above must already exclude these requests.
+    /// Optional cancel-only bucket (requests/min), separate from `sendtx_quota_per_min`.
+    ///
+    /// Premium, Advanced, and Plus accounts have a per-L1 cancel bucket of the same size as
+    /// the `sendTx` bucket. Requests containing only `L2CancelOrder` use it; any request with
+    /// another type, including a mixed batch, uses the `sendTx` bucket only. Set both quotas
+    /// to the tier limit to model the venue. `None` or 0 keeps one shared bucket.
     pub cancel_quota_per_min: Option<u32>,
     /// Optional single account observer shared by HTTP and WebSocket.
     #[serde(skip)]
@@ -321,6 +335,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     account_id: AccountId,
     account_index: Option<u64>,
     api_key_index: Option<u8>,
+    maker_api_key_index: Option<u8>,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     http_timeout_secs: u64,
@@ -870,6 +885,8 @@ mod tests {
             api_key_index: Some(5),
             account_index: Some(12_345),
             private_key: Some(PRIVATE_KEY_HEX.into()),
+            maker_api_key_index: None,
+            maker_private_key: None,
             base_url_http: None,
             base_url_ws: None,
             proxy_url: None,
@@ -890,6 +907,31 @@ mod tests {
 
         let dbg_out = format!("{config:?}");
 
+        assert!(dbg_out.contains(REDACTED));
+        assert!(!dbg_out.contains(PRIVATE_KEY_HEX));
+    }
+
+    #[rstest]
+    fn exec_config_maker_key_defaults_unset_and_redacts_its_secret() {
+        let default = LighterExecutionClientConfig::default();
+        assert_eq!(default.maker_api_key_index, None);
+        assert!(default.maker_private_key.is_none());
+
+        let config: LighterExecutionClientConfig = serde_json::from_value(serde_json::json!({
+            "maker_api_key_index": 6,
+            "maker_private_key": PRIVATE_KEY_HEX,
+        }))
+        .unwrap();
+        assert_eq!(config.maker_api_key_index, Some(6));
+        assert_eq!(
+            config
+                .maker_private_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some(PRIVATE_KEY_HEX)
+        );
+
+        let dbg_out = format!("{config:?}");
         assert!(dbg_out.contains(REDACTED));
         assert!(!dbg_out.contains(PRIVATE_KEY_HEX));
     }
