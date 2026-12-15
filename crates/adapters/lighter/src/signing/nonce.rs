@@ -88,6 +88,7 @@ pub enum NonceError {
 pub struct NonceManager {
     skip_window: u32,
     states: DashMap<(i64, u8), AccountNonce>,
+    released: tokio::sync::Notify,
 }
 
 impl NonceManager {
@@ -97,7 +98,14 @@ impl NonceManager {
         Self {
             skip_window,
             states: DashMap::new(),
+            released: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Completes after any key's window may have gained room: an acknowledgement, a rollback,
+    /// or a refresh. Enable it before checking the window so a release cannot be missed.
+    pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
+        self.released.notified()
     }
 
     /// Configured outstanding-allocation bound.
@@ -131,6 +139,7 @@ impl NonceManager {
                 next_allocation_id: 1,
                 allocations: VecDeque::new(),
             });
+        self.released.notify_waiters();
     }
 
     /// Monotonically advance the baseline toward the venue's reported
@@ -220,6 +229,8 @@ impl NonceManager {
         }
 
         state.baseline = state.baseline.max(nonce);
+        drop(state);
+        self.released.notify_waiters();
         Ok(())
     }
 
@@ -237,14 +248,17 @@ impl NonceManager {
     /// [`NonceManager::ack_failure_if_latest`] instead.
     pub fn ack_failure(&self, account_index: i64, api_key_index: u8) -> Result<i64, NonceError> {
         let mut state = self.state_for(account_index, api_key_index)?;
-        state
+        let rolled_back = state
             .allocations
             .pop_back()
             .map(|allocation| allocation.nonce)
             .ok_or(NonceError::NothingToRollBack {
                 account_index,
                 api_key_index,
-            })
+            });
+        drop(state);
+        self.released.notify_waiters();
+        rolled_back
     }
 
     /// Roll back `nonce` only when it is still the most recent issuance.
@@ -272,6 +286,8 @@ impl NonceManager {
         }
 
         state.allocations.pop_back();
+        drop(state);
+        self.released.notify_waiters();
         Ok(true)
     }
 
@@ -293,6 +309,8 @@ impl NonceManager {
         }
 
         state.allocations.pop_back();
+        drop(state);
+        self.released.notify_waiters();
         Ok(true)
     }
 
@@ -487,6 +505,27 @@ mod tests {
             }
             other => panic!("expected SkipWindowExhausted, was {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_wakes_a_full_window_waiter() {
+        let mgr = NonceManager::new(1);
+        mgr.refresh(ACCOUNT, API_KEY, 10);
+        let issued = mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
+
+        let released = mgr.released();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        assert!(matches!(
+            mgr.next_nonce(ACCOUNT, API_KEY),
+            Err(NonceError::SkipWindowExhausted { .. })
+        ));
+
+        mgr.ack_success(ACCOUNT, API_KEY, issued).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), released)
+            .await
+            .expect("an acknowledgement releases waiters");
+        assert_eq!(mgr.next_nonce(ACCOUNT, API_KEY), Ok(issued + 1));
     }
 
     #[rstest]

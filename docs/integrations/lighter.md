@@ -914,22 +914,38 @@ receives its usual submitted, accepted, rejected, or canceled events. A backtest
 and runs the same commands.
 
 - **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in total, deny
-  the list with `VALIDATION_FAILED`.
-- **Waiting.** Only a list waits, and only for its declared cancels. One callback's commands enter
-  the node's trading-command channel together and in order, so the cancels are the next commands
-  the client receives. Any other command that sends a transaction first releases a waiting pack
-  with the cancels it has; queries do not. A pack still short of its declared cancels after 20 ms
-  is released the same way.
-- **Cancels never wait.** A tagged cancel with no waiting list goes out alone, for example when the
-  RiskEngine denied or delayed the list. A list that arrives after its cancels went is sent at once.
+  the list with `VALIDATION_FAILED`. A cancel naming an order the pack already cancels is denied.
+- **A lone cancel never waits.** A tagged cancel with no waiting list goes out at once, for example
+  when the RiskEngine denied or delayed the list. A list that arrives after its cancels went is sent
+  at once. The adapter remembers the last 64 such pack IDs, so IDs must not be reused.
+- **A pack's cancels wait for the pack.** A list waits only for its declared cancels, and cancels that
+  joined it wait with it. One callback's commands enter the node's trading-command queue together and
+  in order, but the node handles timer events and queued execution events before trading commands,
+  so other callbacks can run between a list and its cancels. The wait is bounded: a pack still short
+  of its declared cancels after 20 ms is released with the cancels it has.
+- **Other commands.** A command that sends a transaction and does not join the pack (an order, a list,
+  a modify, an untagged cancel, a batch cancel, or an instrument cancel-all) first releases a waiting
+  pack with the cancels it has. Queries do not. Release only dispatches the pack: an order, a modify,
+  or a lone cancel signs in its own handler, so it can take a lower maker nonce and reach the venue
+  before the released pack.
+- **Account-wide cancellation.** An immediate account-wide cancel-all (`cancel_all_orders_account`)
+  first denies a waiting pack's creates with `OrderDenied`, so no new quote lands after it; the pack's
+  cancels still go out. Arming or revoking scheduled cancellation leaves the pack waiting.
 - **Capacity.** With a separate cancel bucket and no free `sendTx` request, the creates are denied
-  with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket.
+  with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket. With the maker
+  key's [nonce window](#nonce-allocation-and-transaction-admission) full, creates that do not fit are
+  denied with `LIGHTER_NONCE_WINDOW` and cancels wait for the next acknowledgement.
 - **Shutdown.** A pack still waiting when the session stops is denied: `OrderDenied` for its creates,
   `OrderCancelDenied` for its cancels.
 
 `BatchCancelOrders`, cancels of OCO orders, and malformed `lighter_pack` values on a cancel do not
 join a pack; they release any waiting pack and proceed as usual. A nonce refresh during signing can
 split a pack into more requests.
+
+The client logs pack releases by cause (`complete`, `deadline`, `other_command`, `account_cancel`,
+`session_stop`) at most once a minute and at session stop. The line is a warning when packs were
+released at the deadline since the previous line, which means a strategy declared more cancels than
+it sent.
 
 #### Nonce allocation and transaction admission
 
@@ -938,8 +954,16 @@ Each batch uses one account, one API key, and consecutive nonces. Lighter's
 With a [maker key](#maker-api-key), each key keeps its own nonce sequence.
 
 The local window permits 16 unconfirmed allocations per key, never out-of-order venue transactions.
-Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
-and drops queued work.
+It is an adapter limit, not a venue rule. A window full of transactions still in flight (signed, or
+written on the current connection less than 10 seconds ago and awaiting a reply) is flow control:
+
+- A create or modify that does not fit is denied at once with `LIGHTER_NONCE_WINDOW`, whether single,
+  in a list, or in a pack. It is never sent later at an old price; the strategy decides again.
+- A cancel, including an account-wide cancel-all, waits for the key's next acknowledgement instead.
+
+A full window with nothing in flight means acknowledgements stopped: the adapter reads `nextNonce` under
+the key's submission gate, single commands are denied, and batch commands retry. Work still waiting when
+the session stops is denied rather than dropped.
 
 Batch responses correlate by request ID and signed transaction hash. A single `sendTx` request ID
 carries its signed transaction hash, which correlates rejections: the venue echoes the request ID in
@@ -1681,7 +1705,10 @@ of the same account to sign maker transactions separately:
   the rejected transaction, or both keys if the venue names no transaction. Recovery on one key
   does not stop signing on the other. On each key, a transaction written to a closed connection
   holds no nonce, so the key reuses the venue's next nonce right after a reconnect.
-- A `sendTxBatch` never mixes keys. A list with orders for both keys splits where the key changes.
+- A `sendTxBatch` never mixes keys. A list whose orders need both keys (post-only and other orders) is
+  denied whole with `VALIDATION_FAILED`.
+- Per-order cancels and modifies need the maker key. While it is not ready (a reconnect or resync in
+  progress), none can be sent; the main key's account-wide cancel-all remains available.
 - Both keys share the client's transaction limiter, as they share the venue's per-L1 buckets.
 - The main key authenticates private streams and REST reads.
 - Connect verifies an ECDSA maker key against `/apikeys`, like the main key. The maker index must

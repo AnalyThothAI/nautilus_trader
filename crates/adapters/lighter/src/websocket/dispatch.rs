@@ -117,6 +117,8 @@ pub(crate) struct OrderIdentity {
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
+    // A nonce identifies a transaction only together with the API key that signed it
+    submission_api_key_index: Option<u8>,
     submission_nonce: Option<i64>,
     submission_tx_hash: Option<String>,
     signed_ioc: Option<SignedIoc>,
@@ -455,8 +457,9 @@ impl OrderIdentity {
         quantity >= report.filled_qty.as_decimal()
     }
 
-    fn mark_submission(&self, nonce: i64, tx_hash: &str) {
+    fn mark_submission(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
         let mut binding = self.binding.lock();
+        binding.submission_api_key_index = Some(api_key_index);
         binding.submission_nonce = Some(nonce);
         binding.submission_tx_hash = Some(tx_hash.to_string());
         binding.signed_ioc = None;
@@ -464,6 +467,7 @@ impl OrderIdentity {
 
     fn mark_signed_ioc(&self, pending: &PendingSendTx) {
         let mut binding = self.binding.lock();
+        binding.submission_api_key_index = Some(pending.api_key_index);
         binding.submission_nonce = Some(pending.nonce);
         binding.submission_tx_hash = Some(pending.tx_hash.clone());
         binding.signed_ioc = Some(SignedIoc {
@@ -482,11 +486,12 @@ impl OrderIdentity {
         binding.signed_ioc.clone()
     }
 
-    /// Whether venue evidence confirmed this order's create, signed at `nonce` by a transaction
-    /// other than `tx_hash`.
-    fn applied_by_other_tx(&self, nonce: i64, tx_hash: &str) -> bool {
+    /// Whether venue evidence confirmed this order's create, signed by `api_key_index` at `nonce`
+    /// by a transaction other than `tx_hash`.
+    fn applied_by_other_tx(&self, api_key_index: u8, nonce: i64, tx_hash: &str) -> bool {
         let binding = self.binding.lock();
         binding.create_resolution == CreateResolution::Confirmed
+            && binding.submission_api_key_index == Some(api_key_index)
             && binding.submission_nonce == Some(nonce)
             && binding
                 .submission_tx_hash
@@ -524,8 +529,13 @@ impl OrderIdentity {
     }
 
     pub(crate) fn shares_submission(&self, other: &Self) -> bool {
-        let nonce = self.binding.lock().submission_nonce;
-        nonce.is_some() && nonce == other.binding.lock().submission_nonce
+        let submission = {
+            let binding = self.binding.lock();
+            (binding.submission_api_key_index, binding.submission_nonce)
+        };
+        let other = other.binding.lock();
+        submission.1.is_some()
+            && submission == (other.submission_api_key_index, other.submission_nonce)
     }
 
     fn accepted_was_emitted(&self) -> bool {
@@ -830,7 +840,12 @@ impl RetiredOrderCache {
             .map(|(retired, _)| retired.cloid)
     }
 
-    fn applied_by_other_tx(&self, nonce: i64, tx_hash: &str) -> Option<ClientOrderId> {
+    fn applied_by_other_tx(
+        &self,
+        api_key_index: u8,
+        nonce: i64,
+        tx_hash: &str,
+    ) -> Option<ClientOrderId> {
         let inner = self.inner.lock();
         inner
             .by_index
@@ -839,7 +854,7 @@ impl RetiredOrderCache {
             .find_map(|(retired, _)| {
                 retired
                     .identity
-                    .applied_by_other_tx(nonce, tx_hash)
+                    .applied_by_other_tx(api_key_index, nonce, tx_hash)
                     .then_some(retired.cloid)
             })
     }
@@ -1408,6 +1423,7 @@ impl WsDispatchState {
             } else {
                 self.mark_order_submission(
                     &order.client_order_id(),
+                    pending.api_key_index,
                     pending.nonce,
                     &pending.tx_hash,
                 );
@@ -2177,9 +2193,15 @@ impl WsDispatchState {
         Ok(client_order_index)
     }
 
-    pub(crate) fn mark_order_submission(&self, cloid: &ClientOrderId, nonce: i64, tx_hash: &str) {
+    pub(crate) fn mark_order_submission(
+        &self,
+        cloid: &ClientOrderId,
+        api_key_index: u8,
+        nonce: i64,
+        tx_hash: &str,
+    ) {
         if let Some(identity) = self.order_identities.get(cloid) {
-            identity.mark_submission(nonce, tx_hash);
+            identity.mark_submission(api_key_index, nonce, tx_hash);
         }
     }
 
@@ -2195,10 +2217,11 @@ impl WsDispatchState {
     }
 
     /// An order, active or retired, whose create venue evidence confirmed was applied at
-    /// `nonce` by a transaction other than `tx_hash`. Lighter applies one transaction per nonce
-    /// of an API key, and every create here is signed with this client's one key.
+    /// `nonce` of `api_key_index` by a transaction other than `tx_hash`. Lighter applies one
+    /// transaction per nonce of an API key, and each key counts its own nonces.
     pub(crate) fn create_applied_at_nonce(
         &self,
+        api_key_index: u8,
         nonce: i64,
         tx_hash: &str,
     ) -> Option<ClientOrderId> {
@@ -2207,10 +2230,13 @@ impl WsDispatchState {
             .find_map(|entry| {
                 entry
                     .value()
-                    .applied_by_other_tx(nonce, tx_hash)
+                    .applied_by_other_tx(api_key_index, nonce, tx_hash)
                     .then_some(*entry.key())
             })
-            .or_else(|| self.retired_orders.applied_by_other_tx(nonce, tx_hash))
+            .or_else(|| {
+                self.retired_orders
+                    .applied_by_other_tx(api_key_index, nonce, tx_hash)
+            })
     }
 
     pub(crate) fn confirm_create_submission(
@@ -3964,6 +3990,8 @@ mod tests {
 
     use super::*;
 
+    const TEST_API_KEY_INDEX: u8 = 5;
+
     impl RetiredOrderCache {
         fn cloid_for_index(&self, index: i64) -> Option<ClientOrderId> {
             let inner = self.inner.lock();
@@ -4780,7 +4808,7 @@ mod tests {
 
         state.register_cloid(1, active).unwrap();
         state.register_order_identity(active, identity.clone());
-        state.mark_order_submission(&active, 41, "tx-test");
+        state.mark_order_submission(&active, TEST_API_KEY_INDEX, 41, "tx-test");
         state.store_snapshot(active, shape.clone());
         assert_eq!(
             state.resolve_live_order_cloid("1", venue_order_id),
@@ -4848,22 +4876,73 @@ mod tests {
                     index,
                 ),
             );
-            state.mark_order_submission(&cid, 7, tx_hash);
+            state.mark_order_submission(&cid, TEST_API_KEY_INDEX, 7, tx_hash);
             cid
         };
         let parent = register("GROUP-PARENT", 1, "group-tx");
         register("GROUP-CHILD", 2, "group-tx");
         assert!(state.confirm_create_submission(&parent, 1, 7));
-        assert_eq!(state.create_applied_at_nonce(7, "group-tx"), None);
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "group-tx"),
+            None
+        );
 
         let other = register("OTHER-TX", 3, "other-tx");
-        assert_eq!(state.create_applied_at_nonce(7, "group-tx"), None);
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "group-tx"),
+            None
+        );
         assert!(state.confirm_create_submission(&other, 3, 7));
-        assert_eq!(state.create_applied_at_nonce(7, "group-tx"), Some(other));
-        assert_eq!(state.create_applied_at_nonce(8, "group-tx"), None);
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "group-tx"),
+            Some(other)
+        );
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 8, "group-tx"),
+            None
+        );
 
         state.retire_order_identity(&other);
-        assert_eq!(state.create_applied_at_nonce(7, "group-tx"), Some(other));
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "group-tx"),
+            Some(other)
+        );
+    }
+
+    // Each API key counts its own nonces: a create applied at nonce 7 of one key says nothing
+    // about a transaction at nonce 7 of another key
+    #[rstest]
+    fn create_applied_at_nonce_is_scoped_to_the_signing_key() {
+        let state = WsDispatchState::new();
+        let maker_key = TEST_API_KEY_INDEX + 1;
+        let maker = cloid("MAKER-QUOTE");
+        state.register_order_identity(
+            maker,
+            OrderIdentity::new(
+                InstrumentId::from("ETH-PERP.LIGHTER"),
+                StrategyId::new("S-T"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                1,
+            ),
+        );
+        state.mark_order_submission(&maker, maker_key, 7, "maker-tx");
+        assert!(state.confirm_create_submission(&maker, 1, 7));
+
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "main-tx"),
+            None
+        );
+        assert_eq!(
+            state.create_applied_at_nonce(maker_key, 7, "main-tx"),
+            Some(maker)
+        );
+
+        state.retire_order_identity(&maker);
+        assert_eq!(
+            state.create_applied_at_nonce(TEST_API_KEY_INDEX, 7, "main-tx"),
+            None
+        );
     }
 
     #[rstest]
@@ -4975,7 +5054,7 @@ mod tests {
                 index,
             ),
         );
-        state.mark_order_submission(&cid, 10, "tx-test");
+        state.mark_order_submission(&cid, TEST_API_KEY_INDEX, 10, "tx-test");
 
         state.register_order_identity(
             cid,
@@ -4987,7 +5066,7 @@ mod tests {
                 index,
             ),
         );
-        state.mark_order_submission(&cid, 11, "tx-test");
+        state.mark_order_submission(&cid, TEST_API_KEY_INDEX, 11, "tx-test");
 
         assert!(!state.observe_create_submission(&cid, index, 10, voi("281476929510110")));
         assert!(state.lookup_venue_order_id(&cid).is_none());
@@ -5017,7 +5096,7 @@ mod tests {
                 42,
             ),
         );
-        state.mark_order_submission(&original, 9, "tx-test");
+        state.mark_order_submission(&original, TEST_API_KEY_INDEX, 9, "tx-test");
 
         let report = stub_open_order_status_report("42");
         assert_eq!(
@@ -5178,7 +5257,7 @@ mod tests {
                 42,
             ),
         );
-        state.mark_order_submission(&original, 9, "tx-test");
+        state.mark_order_submission(&original, TEST_API_KEY_INDEX, 9, "tx-test");
 
         let report = stub_fill_report("42");
         assert_eq!(
@@ -5248,7 +5327,7 @@ mod tests {
                 42,
             ),
         );
-        state.mark_order_submission(&original, 9, "tx-test");
+        state.mark_order_submission(&original, TEST_API_KEY_INDEX, 9, "tx-test");
         assert_eq!(
             state.resolve_live_order_cloid("42", VenueOrderId::new("281476929510109")),
             Some(original),
