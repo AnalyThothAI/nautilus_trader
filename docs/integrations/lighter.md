@@ -898,14 +898,84 @@ Lighter's [trading guide](https://apidocs.lighter.xyz/docs/trading#batch) gives 
 [WebSocket reference](https://apidocs.lighter.xyz/docs/websocket-reference#send-batch-tx) states 15.
 The adapter uses the lower documented limit.
 
+#### Packs of cancels and creates
+
+A pack sends post-only creates and cancels, across instruments, as one `sendTxBatch`, which costs
+one request of the `sendTx` bucket:
+
+1. Submit a `SubmitOrderList` of independent post-only orders with the params `lighter_pack`, a
+   non-empty string unique to the pack, and `lighter_pack_cancels`, the number of cancels that follow.
+1. In the same callback, right after the list, send that many `CancelOrder` commands with the same
+   `lighter_pack`.
+
+The adapter signs the cancels first, then the creates, with the [maker key](#maker-api-key) when it
+is configured. All commands stay official: the strategy marks orders pending cancel, and each order
+receives its usual submitted, accepted, rejected, or canceled events. A backtest ignores the params
+and runs the same commands.
+
+- **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in total, deny
+  the list with `VALIDATION_FAILED`. A cancel naming an order the pack already cancels is denied.
+- **A cancel without its list goes alone.** A tagged cancel whose list is not waiting goes out at
+  once as a plain cancel, for example when the RiskEngine denied or delayed the list. Like any
+  cancel, it waits only when its key's [nonce window](#nonce-allocation-and-transaction-admission) is
+  full. A list that arrives after its cancels went is sent at once. The adapter remembers the last 64
+  such pack IDs, so IDs must not be reused.
+- **A pack's cancels wait for the pack.** A list waits only for its declared cancels, and cancels that
+  joined it wait with it. One callback's commands enter the node's trading-command queue together and
+  in order, but the node handles timer events and queued execution events before trading commands,
+  so other callbacks can run between a list and its cancels. The wait is bounded: a pack still short
+  of its declared cancels after 20 ms is released with the cancels it has.
+- **Other commands.** A command that sends a transaction and does not join the pack (an order, a list,
+  a modify, an untagged cancel, a batch cancel, or an instrument cancel-all) first releases a waiting
+  pack with the cancels it has. Queries do not. Release only dispatches the pack: an order, a modify,
+  or a lone cancel signs in its own handler, so it can take a lower maker nonce and reach the venue
+  before the released pack.
+- **Account-wide cancellation.** An immediate account-wide cancel-all (`cancel_all_orders_account`)
+  first denies a waiting pack's creates with `OrderDenied`, so the waiting pack adds no quote after
+  it; the pack's cancels still go out. A pack released earlier but not yet sent can still land after
+  the cancel-all. Arming or revoking scheduled cancellation leaves the pack waiting.
+- **Capacity.** With a separate cancel bucket and no free `sendTx` request, the creates are denied
+  with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket. With the maker
+  key's [nonce window](#nonce-allocation-and-transaction-admission) full, creates that do not fit are
+  denied with `LIGHTER_NONCE_WINDOW` and cancels wait for the window.
+- **Shutdown.** A pack still waiting when the session stops is denied: `OrderDenied` for its creates,
+  `OrderCancelDenied` for its cancels.
+
+`BatchCancelOrders`, cancels of OCO orders, and malformed `lighter_pack` values on a cancel do not
+join a pack; they release any waiting pack and proceed as usual. A nonce refresh during signing can
+split a pack into more requests.
+
+The client logs pack releases by cause (`complete`, `deadline`, `other_command`, `account_cancel`,
+`session_stop`) at most once a minute and at session stop. The line is a warning when packs were
+released at the deadline since the previous line: their declared cancels were not sent, or reached
+the adapter after the deadline, for example when the node handled other work between the list and
+its cancels.
+
 #### Nonce allocation and transaction admission
 
 Each batch uses one account, one API key, and consecutive nonces. Lighter's
 [nonce contract](https://apidocs.lighter.xyz/docs/core-concepts#nonce) requires nonce order with `skip_nonce=0`.
+With a [maker key](#maker-api-key), each key keeps its own nonce sequence.
 
 The local window permits 16 unconfirmed allocations per key, never out-of-order venue transactions.
-Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
-and drops queued work.
+It is an adapter limit, not a venue rule. A window full of transactions still in flight (signed, or
+written on the current connection less than 10 seconds ago and awaiting a reply) is flow control:
+
+- A create or modify that does not fit is denied at once with `LIGHTER_NONCE_WINDOW`, whether single,
+  in a list, or in a pack. It is never sent later at an old price; the strategy decides again.
+- A cancel, including an account-wide cancel-all, waits instead, and waiting cancels take freed
+  slots first, in arrival order. While any cancel of a key waits, every other transaction signed by
+  that key (create, modify, or leverage update) is denied with `LIGHTER_NONCE_WINDOW`, so a new
+  quote never takes the slot of an earlier cancel. A cancel-all gives back its `sendTx` request while
+  it waits.
+- A nonce refresh after a reconnect or a resync wakes waiting cancels, possibly before their key is
+  ready again. A waiting cancel that finds its key not ready retries on the batch backoff (one second,
+  doubling up to 30 seconds) and keeps its place; the key's other transactions stay denied until it
+  is signed.
+
+A full window with nothing in flight means acknowledgements stopped: the adapter reads `nextNonce` under
+the key's submission gate, single commands are denied, and batch commands retry. Work still waiting when
+the session stops is denied rather than dropped.
 
 Batch responses correlate by request ID and signed transaction hash. A single `sendTx` request ID
 carries its signed transaction hash, which correlates rejections: the venue echoes the request ID in
@@ -1344,6 +1414,9 @@ Higher [tiers](#account-tiers) require explicit local quotas:
 - `rest_quota_per_min`: reads per minute on both clients; default 60.
 - `sendtx_quota_per_min`: transaction requests per minute on execution clients; default 60 in a separate
   bucket, independent of `rest_quota_per_min`.
+- `cancel_quota_per_min`: cancel-only requests per minute on execution clients, in a bucket separate
+  from `sendtx_quota_per_min`; unset keeps one shared transaction bucket. See
+  [shared adapter limiters](#shared-adapter-limiters).
 
 Overrides change only local pacing. Public data remains unauthenticated and does not gain account-level
 venue limits through higher local quotas.
@@ -1405,7 +1478,17 @@ non-transaction traffic. Reconcile pending outcomes; do not resend blindly.
 
 One execution limiter enforces `sendtx_quota_per_min` across WebSocket `sendTx`/`sendTxBatch` trading,
 including account-wide cancellation and schedule control, and startup HTTP `sendTx` integrator approval.
+It covers both API keys when a [maker key](#maker-api-key) is set.
 Raw calls use it when configured, falling back to the raw client's REST limiter otherwise.
+
+Premium, Advanced, and Plus accounts also have a per-L1 cancel-only bucket with the same per-minute
+limit as the `sendTx` bucket ([rate limits](https://docs.lighter.xyz/developers/reference/rate-limits)).
+To model both, set `sendtx_quota_per_min` and `cancel_quota_per_min` to the tier limit. A request
+containing only `L2CancelOrder` transactions then uses the cancel bucket. Any other request uses the
+`sendTx` bucket only, including a batch that mixes cancels with creates and `L2CancelAllOrders`. With
+both buckets, the adapter counts each bucket's requests in a rolling minute: a cancel-only request waits
+for its bucket, while an order, modification, or order list that finds the `sendTx` bucket full is denied
+with `LIGHTER_TX_CAPACITY` rather than signed late.
 HTTP `sendTx` and `sendTxBatch` responses expose optional `remaining_send_tx`, the transactions still
 available in the venue's rolling minute (Lighter Core, per
 [`sendTx`](https://docs.lighter.xyz/api/transactions/sendtx)). Premium accounts return it; the adapter does
@@ -1562,6 +1645,9 @@ Within a session:
   the most recent allocation.
 - Stale state triggers a `GET /api/v1/nextNonce` resync.
 
+With a [maker key](#maker-api-key), each key recovers on its own: a reconnect refreshes both, and
+an invalid-nonce rejection resyncs the key that signed the rejected transaction.
+
 Use one execution writer per API key, including maintenance tools. Nonce tracking is local to the
 execution session. After stopping the client, reconcile outstanding transactions before reusing
 the same API key.
@@ -1608,6 +1694,40 @@ environment variable for the selected `deployment` and `environment`.
 
 Separate namespaces let one process target multiple deployments without sharing credentials.
 
+### Maker API key
+
+Lighter runs a transaction after any slower transaction ahead of it on the same API key
+([account types](https://docs.lighter.xyz/developers/reference/account-types)). Taker orders on
+Premium and Advanced accounts carry a delay, so maker orders and cancels signed by the same key
+can wait behind them. Set `maker_api_key_index` and `maker_private_key` to a second registered key
+of the same account to sign maker transactions separately:
+
+| Transaction                                                         | Signing key |
+| ------------------------------------------------------------------- | ----------- |
+| Post-only `L2CreateOrder`                                           | Maker       |
+| `L2CancelOrder`, including instrument `CancelAllOrders` and batches | Maker       |
+| `L2ModifyOrder`                                                     | Maker       |
+| Other `L2CreateOrder` (IOC, GTC, market, conditional)               | Main        |
+| `L2CreateGroupedOrders`                                             | Main        |
+| `L2CancelAllOrders` (account and scheduled cancellation)            | Main        |
+| `ApproveIntegrator` and `UpdateLeverage`                            | Main        |
+
+- Each key has its own nonce sequence, submission gate, readiness, and recovery. A reconnect
+  refreshes both keys concurrently. An invalid-nonce rejection resyncs only the key that signed
+  the rejected transaction, or both keys if the venue names no transaction. Recovery on one key
+  does not stop signing on the other. On each key, a transaction written to a closed connection
+  holds no nonce, so the key reuses the venue's next nonce right after a reconnect.
+- A `sendTxBatch` never mixes keys. A list whose orders need both keys (post-only and other orders) is
+  denied whole with `VALIDATION_FAILED`.
+- Per-order cancels and modifies need the maker key. While it is not ready (a reconnect or resync in
+  progress), none can be sent; the main key's account-wide cancel-all remains available.
+- Both keys share the client's transaction limiter, as they share the venue's per-L1 buckets.
+- The main key authenticates private streams and REST reads.
+- Connect verifies an ECDSA maker key against `/apikeys`, like the main key. The maker index must
+  differ from `api_key_index`. Both maker fields come from config only, with no environment fallback.
+
+With both fields unset, the main key signs every transaction.
+
 Execution rejects incomplete credentials. All data subscriptions and REST requests for instruments,
 books, trades, bars, and funding use public endpoints without credentials.
 The data config accepts credential fields for compatibility, but the client does not parse or use them.
@@ -1647,6 +1767,8 @@ and the data client check field presence, including environment fallback; they d
 | `account_index`                 | `None`              | Lighter account index.                                                                                                                              |
 | `api_key_index`                 | `None`              | Lighter API key slot.                                                                                                                               |
 | `private_key`                   | `None`              | Hex private key for auth and L2 transaction signing.                                                                                                |
+| `maker_api_key_index`           | `None`              | Optional second API key slot of the account; signs post-only creates, cancels, and modifies. See [maker API key](#maker-api-key).                   |
+| `maker_private_key`             | `None`              | Hex private key for `maker_api_key_index`.                                                                                                          |
 | `base_url_http`                 | `None`              | Optional REST URL override.                                                                                                                         |
 | `base_url_ws`                   | `None`              | Optional WebSocket URL override.                                                                                                                    |
 | `proxy_url`                     | `None`              | Optional proxy URL for HTTP and WebSocket.                                                                                                          |
@@ -1655,6 +1777,7 @@ and the data client check field presence, including environment fallback; they d
 | `market_order_slippage_bps`     | `50`                | Slippage cap (bps) for `MARKET` / `STOP_MARKET` / `MIT`.                                                                                            |
 | `rest_quota_per_min`            | `None`              | REST quota override; unset or 0 keeps 60 req/min.                                                                                                   |
 | `sendtx_quota_per_min`          | `None`              | Transaction quota override; unset or 0 keeps 60 req/min.                                                                                            |
+| `cancel_quota_per_min`          | `None`              | Separate cancel-only bucket (req/min); unset or 0 keeps one shared transaction bucket.                                                              |
 | `transport_backend`             | Default             | WebSocket transport backend.                                                                                                                        |
 | `use_gtd`                       | `true`              | Use venue-native GTD; false requires strategy `manage_gtd_expiry`. See [GTD policy](#gtd-policy).                                                   |
 | `scheduled_cancel_timeout_secs` | `None`              | Automatic account-wide cancellation timeout in seconds; `None` leaves the venue schedule untouched. See [cancellation](#account-wide-cancellation). |

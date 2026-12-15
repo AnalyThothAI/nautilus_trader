@@ -227,6 +227,51 @@ fn test_python_scheduled_cancel(#[case] timeout: Option<u64>, #[case] valid: boo
 }
 
 #[rstest]
+#[case(None)]
+#[case(Some(6))]
+fn test_python_maker_api_key(#[case] maker_api_key_index: Option<u8>) {
+    Python::initialize();
+    Python::attach(|py| {
+        let kwargs = PyDict::new(py);
+        kwargs
+            .set_item("account_id", AccountId::from("LIGHTER-123"))
+            .unwrap();
+
+        if let Some(index) = maker_api_key_index {
+            kwargs.set_item("maker_api_key_index", index).unwrap();
+            kwargs
+                .set_item("maker_private_key", "maker-secret")
+                .unwrap();
+        }
+
+        let config = py
+            .get_type::<LighterExecutionClientConfig>()
+            .call((), Some(&kwargs))
+            .unwrap();
+        assert_eq!(
+            config
+                .getattr("maker_api_key_index")
+                .unwrap()
+                .extract::<Option<u8>>()
+                .unwrap(),
+            maker_api_key_index
+        );
+
+        let config = config
+            .extract::<PyRef<LighterExecutionClientConfig>>()
+            .unwrap();
+        assert_eq!(config.maker_api_key_index, maker_api_key_index);
+        assert_eq!(
+            config
+                .maker_private_key
+                .as_ref()
+                .map(|secret| secret.expose_secret().to_owned()),
+            maker_api_key_index.map(|_| "maker-secret".to_owned())
+        );
+    });
+}
+
+#[rstest]
 fn test_data_config_py_new_book_timeout() {
     Python::initialize();
     Python::attach(|py| {

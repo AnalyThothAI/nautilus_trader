@@ -128,6 +128,8 @@ impl LighterExecutionClientConfig {
         use_gtd = true,
         scheduled_cancel_timeout_secs = None,
         cancel_quota_per_min = None,
+        maker_api_key_index = None,
+        maker_private_key = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -150,6 +152,8 @@ impl LighterExecutionClientConfig {
         use_gtd: bool,
         scheduled_cancel_timeout_secs: Option<u64>,
         cancel_quota_per_min: Option<u32>,
+        maker_api_key_index: Option<u8>,
+        maker_private_key: Option<String>,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -168,6 +172,8 @@ impl LighterExecutionClientConfig {
             account_index,
             api_key_index,
             private_key: private_key.map(SecretString::from),
+            maker_api_key_index,
+            maker_private_key: maker_private_key.map(SecretString::from),
             base_url_http,
             base_url_ws,
             proxy_url,

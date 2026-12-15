@@ -20,7 +20,11 @@
 use std::fmt::Debug;
 
 use anyhow::Context;
-use nautilus_core::{env::get_or_env_var_opt, hex, string::secret::REDACTED};
+use nautilus_core::{
+    env::get_or_env_var_opt,
+    hex,
+    string::secret::{REDACTED, SecretString},
+};
 use secp256k1::constants::SECRET_KEY_SIZE;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -261,6 +265,48 @@ impl Credential {
     pub(crate) fn ecdsa_address(&self) -> Option<[u8; ADDRESS_BYTES]> {
         self.ecdsa_key().map(EcdsaPrivateKey::address)
     }
+}
+
+/// Resolves the optional maker API key of the account that `main` signs for.
+///
+/// The maker key comes from config only, with no environment fallback. A blank private key
+/// counts as missing.
+///
+/// # Errors
+///
+/// Returns an error if only one maker field is set, if the main credential is missing, if the
+/// maker index equals the main index or is invalid, or if the key is invalid for the deployment.
+pub(crate) fn resolve_maker_credential(
+    main: Option<&Credential>,
+    api_key_index: Option<u8>,
+    private_key: Option<&SecretString>,
+    deployment: LighterDeployment,
+) -> anyhow::Result<Option<Credential>> {
+    let private_key = private_key
+        .map(SecretString::expose_secret)
+        .filter(|secret| !secret.trim().is_empty());
+    let (api_key_index, private_key) = match (api_key_index, private_key) {
+        (None, None) => return Ok(None),
+        (Some(index), Some(secret)) => (index, secret),
+        _ => anyhow::bail!(
+            "incomplete Lighter maker credentials: set maker_api_key_index and maker_private_key"
+        ),
+    };
+
+    let main = main.context("the Lighter maker key requires the main API key credentials")?;
+    anyhow::ensure!(
+        api_key_index != main.api_key_index(),
+        "Lighter maker_api_key_index must differ from api_key_index"
+    );
+
+    let account_index =
+        u64::try_from(main.account_index()).context("Lighter account index is negative")?;
+    let credential = Credential::new(api_key_index, private_key, account_index)?;
+    anyhow::ensure!(
+        deployment != LighterDeployment::Robinhood || credential.ecdsa_key().is_none(),
+        "Lighter ECDSA API keys are supported only on Core"
+    );
+    Ok(Some(credential))
 }
 
 #[derive(Clone, ZeroizeOnDrop)]
@@ -615,5 +661,88 @@ mod tests {
     #[rstest]
     fn scrub_auth_empty_input_returns_empty() {
         assert_eq!(scrub_auth(""), "");
+    }
+
+    fn main_credential() -> Credential {
+        Credential::new(5, PRIVATE_KEY_HEX, 12_345).unwrap()
+    }
+
+    #[rstest]
+    fn test_resolve_maker_credential_uses_main_account() {
+        let secret = SecretString::from(format!("0x{SYNTHETIC_ECDSA_SECRET}"));
+
+        assert!(
+            resolve_maker_credential(
+                Some(&main_credential()),
+                None,
+                None,
+                LighterDeployment::Lighter
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let maker = resolve_maker_credential(
+            Some(&main_credential()),
+            Some(6),
+            Some(&secret),
+            LighterDeployment::Lighter,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(maker.api_key_index(), 6);
+        assert_eq!(maker.account_index(), 12_345);
+        assert!(maker.ecdsa_key().is_some());
+    }
+
+    #[rstest]
+    #[case::index_only(Some(6), None, "incomplete Lighter maker credentials")]
+    #[case::key_only(None, Some(PRIVATE_KEY_HEX), "incomplete Lighter maker credentials")]
+    #[case::blank_key(Some(6), Some("   "), "incomplete Lighter maker credentials")]
+    #[case::main_index(Some(5), Some(PRIVATE_KEY_HEX), "must differ from api_key_index")]
+    #[case::sentinel_index(Some(255), Some(PRIVATE_KEY_HEX), "must be in 0..=254")]
+    #[case::invalid_key(Some(6), Some("not-hex"), "valid hex")]
+    fn test_resolve_maker_credential_rejects_invalid_fields(
+        #[case] api_key_index: Option<u8>,
+        #[case] secret: Option<&str>,
+        #[case] message: &str,
+    ) {
+        let secret = secret.map(SecretString::from);
+        let error = resolve_maker_credential(
+            Some(&main_credential()),
+            api_key_index,
+            secret.as_ref(),
+            LighterDeployment::Lighter,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+
+    #[rstest]
+    fn test_resolve_maker_credential_requires_main_credential() {
+        let secret = SecretString::from(PRIVATE_KEY_HEX);
+        let error =
+            resolve_maker_credential(None, Some(6), Some(&secret), LighterDeployment::Lighter)
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the Lighter maker key requires the main API key credentials"
+        );
+    }
+
+    #[rstest]
+    fn test_resolve_maker_credential_rejects_ecdsa_on_robinhood() {
+        let secret = SecretString::from(SYNTHETIC_ECDSA_SECRET);
+        let error = resolve_maker_credential(
+            Some(&main_credential()),
+            Some(6),
+            Some(&secret),
+            LighterDeployment::Robinhood,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Lighter ECDSA API keys are supported only on Core"
+        );
     }
 }

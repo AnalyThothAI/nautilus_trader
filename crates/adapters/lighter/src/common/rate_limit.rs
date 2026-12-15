@@ -17,10 +17,13 @@
 //!
 //! Lighter meters requests against both the caller IP and the account L1 address.
 //!
-//! REST reads use a per-client read quota. HTTP and WebSocket share one
-//! transaction limiter. By default all writes compete. Where the venue allows
-//! it, callers can explicitly allocate an independent pure-cancel share per L1.
-//! Other clients and API keys on the same L1 must use disjoint allocations.
+//! REST reads use a per-client read quota. HTTP and WebSocket, and both API keys of an
+//! execution client, share one transaction limiter. By default all writes compete in one
+//! bucket. Premium, Advanced, and Plus accounts also have a cancel-only bucket per L1 address,
+//! the same size as the `sendTx` bucket: a configured cancel quota models it, and a request
+//! with any other transaction type, including a mixed batch, uses the send bucket only.
+//! Venue buckets are per L1 address, so other clients on the same L1 must use disjoint
+//! allocations.
 //!
 //! # WebSocket client messages
 //!

@@ -28,7 +28,8 @@
 mod timing;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt::Debug,
     future::Future,
     ops::ControlFlow,
     sync::{
@@ -107,10 +108,11 @@ use crate::{
     common::{
         consts::{
             DISCONNECT_TIMEOUT, LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE,
-            LIGHTER_MAX_BATCH_TX, SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
+            LIGHTER_MAX_BATCH_TX, LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_PARAM,
+            SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
-        credential::{Credential, scrub_auth},
+        credential::{Credential, resolve_maker_credential, scrub_auth},
         deployment,
         enums::{
             LighterAccountTier, LighterCancelAllTimeInForce, LighterGroupingType,
@@ -148,7 +150,7 @@ use crate::{
     },
     signing::{
         auth_token::build_auth_token_for,
-        nonce::{NonceAllocation, NonceError, NonceManager},
+        nonce::{CancelTurn, NonceAllocation, NonceError, NonceManager},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
@@ -282,6 +284,8 @@ pub struct LighterExecutionClient {
     dispatch: WsDispatchState,
     nonce_recovery_inflight: Arc<AtomicBool>,
     auth_refresh_notify: Arc<tokio::sync::Notify>,
+    maker_key: Option<MakerKey>,
+    packs: PackState,
 }
 
 impl LighterExecutionClient {
@@ -342,6 +346,14 @@ impl LighterExecutionClient {
             config.environment,
         )
         .context("failed to resolve Lighter credentials")?;
+        let maker_key = resolve_maker_credential(
+            credential.as_ref(),
+            config.maker_api_key_index,
+            config.maker_private_key.as_ref(),
+            config.deployment,
+        )
+        .context("failed to resolve Lighter maker credentials")?
+        .map(MakerKey::new);
 
         let registry = Arc::new(MarketRegistry::new_with_venue_and_settlement_currency(
             core.venue,
@@ -350,7 +362,7 @@ impl LighterExecutionClient {
 
         let socket_factory = SocketControlFactory::new(core.client_id, Some(core.venue));
 
-        // HTTP and WS share the same allocation, including the optional pure cancel share.
+        // HTTP and WS, and both API keys, share the send bucket and the optional cancel bucket
         let tx_rate_limiter = build_tx_rate_limiter_with_cancel(
             config.sendtx_quota_per_min,
             config.cancel_quota_per_min,
@@ -424,6 +436,8 @@ impl LighterExecutionClient {
             dispatch: WsDispatchState::new(),
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            maker_key,
+            packs: PackState::default(),
         })
     }
 
@@ -518,6 +532,11 @@ impl LighterExecutionClient {
             .credential
             .as_ref()
             .context("Lighter account cancellation requires credentials")?;
+
+        if time_in_force == LighterCancelAllTimeInForce::Immediate {
+            self.withdraw_held_pack_creates();
+        }
+
         self.fanout_dispatch_context(credential)
             .context("failed to spawn Lighter account cancellation")?
             .send_cancel_all(
@@ -702,6 +721,7 @@ impl LighterExecutionClient {
     }
 
     fn begin_session_shutdown(&mut self) {
+        self.deny_held_pack();
         self.pending_tasks.begin_shutdown();
         self.cancellation_token.cancel();
         self.ws_client.begin_shutdown();
@@ -823,6 +843,12 @@ impl LighterExecutionClient {
         self.dispatch.clear_unanswered_creates();
         self.nonce_recovery_inflight.store(false, Ordering::Release);
 
+        if let Some(maker) = &self.maker_key {
+            maker
+                .nonce_recovery_inflight
+                .store(false, Ordering::Release);
+        }
+
         if !self.shutdown_errors.is_empty() {
             let errors = std::mem::take(&mut self.shutdown_errors);
             anyhow::bail!("Failed to terminate Lighter tasks: {}", errors.join("; "));
@@ -923,32 +949,60 @@ impl LighterExecutionClient {
             return Ok(());
         };
 
-        self.nonce_ready_connection_epoch
-            .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
-        let _refresh_guard = self.nonce_submission_gate.write().await;
+        let keys = std::iter::once(self.signing_key(credential))
+            .chain(self.maker_key.as_ref().map(MakerKey::signing_key));
 
-        let response = self
-            .http_client
-            .get_next_nonce(credential.account_index(), credential.api_key_index())
-            .await
-            .context("failed to fetch Lighter nextNonce")?;
+        for key in keys {
+            key.ready_connection_epoch
+                .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
+            let _refresh_guard = key.submission_gate.write().await;
+            let credential = key.credential;
 
-        self.dispatch.nonce_manager.refresh(
-            credential.account_index(),
-            credential.api_key_index(),
-            response.nonce,
-        );
+            let response = self
+                .http_client
+                .get_next_nonce(credential.account_index(), credential.api_key_index())
+                .await
+                .context("failed to fetch Lighter nextNonce")?;
 
-        // Release the latch in case a disconnect aborted recovery mid-task
-        self.nonce_recovery_inflight.store(false, Ordering::Release);
+            self.dispatch.nonce_manager.refresh(
+                credential.account_index(),
+                credential.api_key_index(),
+                response.nonce,
+            );
 
-        log::debug!(
-            "Refreshed Lighter nonce baseline: account_index={}, api_key_index={}, next_nonce={}",
-            credential.account_index(),
-            credential.api_key_index(),
-            response.nonce,
-        );
+            // Release the latch in case a disconnect aborted recovery mid-task
+            key.recovery_inflight.store(false, Ordering::Release);
+
+            log::debug!(
+                "Refreshed Lighter nonce baseline: account_index={}, api_key_index={}, next_nonce={}",
+                credential.account_index(),
+                credential.api_key_index(),
+                response.nonce,
+            );
+        }
         Ok(())
+    }
+
+    /// Returns the configured key with the index of `credential`, with the nonce state it owns.
+    fn signing_key<'a>(&'a self, credential: &'a Credential) -> SigningKey<'a> {
+        match &self.maker_key {
+            Some(maker) if maker.credential.api_key_index() == credential.api_key_index() => {
+                maker.signing_key()
+            }
+            _ => SigningKey {
+                credential,
+                submission_gate: &self.nonce_submission_gate,
+                ready_connection_epoch: &self.nonce_ready_connection_epoch,
+                recovery_inflight: &self.nonce_recovery_inflight,
+            },
+        }
+    }
+
+    /// Returns the credential that signs post-only creates, cancels, and modifies.
+    fn maker_credential<'a>(&'a self, main: &'a Credential) -> &'a Credential {
+        self.maker_key
+            .as_ref()
+            .map_or(main, |maker| &maker.credential)
     }
 
     async fn sync_nonce_from_venue(&self) -> anyhow::Result<()> {
@@ -1320,8 +1374,6 @@ impl LighterExecutionClient {
         let http_client_for_loop = self.http_client.clone();
         let registry_for_loop = Arc::clone(&self.registry);
         let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let nonce_ready_connection_epoch = Arc::clone(&self.nonce_ready_connection_epoch);
         let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
         let pending_tasks_for_loop = self
             .pending_tasks
@@ -1347,16 +1399,28 @@ impl LighterExecutionClient {
 
         dispatch.seed_order_restorations(orders_cached);
 
-        let nonce_refresh_retry = NonceRefreshRetry {
-            http_client: self.http_client.clone(),
-            dispatch: self.dispatch.clone(),
-            credential: self.credential.clone(),
-            submission_gate: Arc::clone(&self.nonce_submission_gate),
-            ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
-            ws_client: ws_client.clone(),
-            cancellation_token: self.cancellation_token.clone(),
-            pending_tasks: pending_tasks_for_loop.clone(),
-        };
+        // One nonce recovery per signing key. The main key comes first and alone rearms
+        // scheduled cancellation, which it signs.
+        let key_refreshes: Vec<NonceRefreshRetry> =
+            self.credential
+                .as_ref()
+                .map_or_else(Vec::new, |credential| {
+                    let main = NonceRefreshRetry {
+                        http_client: self.http_client.clone(),
+                        dispatch: self.dispatch.clone(),
+                        credential: Some(credential.clone()),
+                        submission_gate: Arc::clone(&self.nonce_submission_gate),
+                        ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+                        ws_client: ws_client.clone(),
+                        cancellation_token: self.cancellation_token.clone(),
+                        pending_tasks: pending_tasks_for_loop.clone(),
+                    };
+                    let maker = self
+                        .maker_key
+                        .as_ref()
+                        .map(|maker| maker.nonce_refresh_retry(&main));
+                    std::iter::once(main).chain(maker).collect()
+                });
 
         let child_context = credential_for_loop
             .as_ref()
@@ -1577,10 +1641,12 @@ impl LighterExecutionClient {
                                 dispatch.terminals_recover.notify_one();
                                 dispatch.invalidate_position_snapshot();
                                 dispatch.stop_cancel_probes_before(connection_epoch);
-                                nonce_ready_connection_epoch.store(
-                                    NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                    Ordering::Release,
-                                );
+                                for key in &key_refreshes {
+                                    key.ready_connection_epoch.store(
+                                        NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                        Ordering::Release,
+                                    );
+                                }
                                 // Subscriptions are restored by
                                 // `LighterWebSocketClient`'s reconnect logic;
                                 // the execution context is preserved by the
@@ -1601,7 +1667,12 @@ impl LighterExecutionClient {
                                 // `generate_position_status_reports` may
                                 // return stale data.
 
-                                let refresh_guard = nonce_submission_gate.write().await;
+                                // Quiesce every key before reading the closed connection's
+                                // transactions. Keys are always taken in the same order.
+                                let mut refresh_guards = Vec::with_capacity(key_refreshes.len());
+                                for key in &key_refreshes {
+                                    refresh_guards.push(key.submission_gate.write().await);
+                                }
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
                                 let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
                                     .filter(|pending| pending.connection_epoch == disconnected_epoch)
@@ -1618,36 +1689,54 @@ impl LighterExecutionClient {
                                     dispatch.retain_unanswered_creates(stale);
                                 }
 
-                                if let Some(credential) = &credential_for_loop {
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            drop(refresh_guard);
-                                            scheduled_cancel_notify.notify_one();
-                                            log::debug!(
-                                                "Refreshed Lighter nonce after reconnect: \
-                                                 account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
+                                // Keys refresh concurrently, so a slow or failed refresh of one
+                                // key does not delay the other
+                                let refreshes = key_refreshes.iter().zip(refresh_guards).enumerate().map(
+                                    |(index, (key, refresh_guard))| {
+                                        let dispatch = &dispatch;
+                                        let http_client = &http_client_for_loop;
+                                        let scheduled_cancel_notify = &scheduled_cancel_notify;
+                                        async move {
+                                            let Some(credential) = &key.credential else {
+                                                return;
+                                            };
+                                            let main = index == 0;
+
+                                            match refresh_nonce_baseline(
+                                                dispatch, http_client, credential, connection_epoch,
+                                                clock_for_loop.get_time_ns(),
+                                            ).await {
+                                                Ok(next_nonce) => {
+                                                    key.ready_connection_epoch
+                                                        .store(connection_epoch, Ordering::Release);
+                                                    drop(refresh_guard);
+                                                    if main {
+                                                        scheduled_cancel_notify.notify_one();
+                                                    }
+                                                    log::debug!(
+                                                        "Refreshed Lighter nonce after reconnect: \
+                                                         account_index={}, api_key_index={}, next_nonce={}",
+                                                        credential.account_index(),
+                                                        credential.api_key_index(),
+                                                        next_nonce,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    log::warn!(
+                                                        "Failed to refresh Lighter nonce after reconnect: \
+                                                         api_key_index={}: {e}",
+                                                        credential.api_key_index(),
+                                                    );
+                                                    key.clone().spawn(
+                                                        connection_epoch,
+                                                        main.then(|| Arc::clone(scheduled_cancel_notify)),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "Failed to refresh Lighter nonce after reconnect: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(
-                                                    connection_epoch,
-                                                    Some(Arc::clone(&scheduled_cancel_notify)),
-                                                );
-                                        }
-                                    }
-                                }
+                                    },
+                                );
+                                futures_util::future::join_all(refreshes).await;
                             }
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
                                 let trace_enabled = CreateSendTrace::enabled();
@@ -1669,14 +1758,18 @@ impl LighterExecutionClient {
                                             clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes, &metadata,
                                         );
 
-                                        if resync
+                                        if let Some(resync) = resync
                                             && ws_client.connection_epoch() == connection_epoch
-                                            && nonce_ready_connection_epoch.swap(
-                                                NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                                Ordering::AcqRel,
-                                            ) == connection_epoch
                                         {
-                                            nonce_refresh_retry.clone().spawn(connection_epoch, None);
+                                            for key in key_refreshes.iter().filter(|key| resync.covers(key)) {
+                                                if key.ready_connection_epoch.swap(
+                                                    NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                                    Ordering::AcqRel,
+                                                ) == connection_epoch
+                                                {
+                                                    key.clone().spawn(connection_epoch, None);
+                                                }
+                                            }
                                         }
                                         acked
                                     }
@@ -1748,8 +1841,8 @@ impl LighterExecutionClient {
                                 // Invalid nonce means the sequential stream is
                                 // wedged on a burned nonce; only a hard refresh
                                 // moves allocation back down.
-                                if needs_nonce_resync
-                                    && let Some(credential) = &credential_for_loop
+                                if let Some(resync) = needs_nonce_resync
+                                    && !key_refreshes.is_empty()
                                 {
                                     if ws_client.connection_epoch() != connection_epoch {
                                         log::warn!(
@@ -1758,36 +1851,43 @@ impl LighterExecutionClient {
                                         );
                                         continue;
                                     }
-                                    if nonce_ready_connection_epoch.swap(
-                                        NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                        Ordering::AcqRel,
-                                    ) != connection_epoch {
-                                        continue;
-                                    }
-                                    let _refresh_guard = nonce_submission_gate.write().await;
 
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            log::debug!(
-                                                "Hard-refreshed Lighter nonce after invalid-nonce \
-                                                 rejection: account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
+                                    // Only the rejected transaction's key resyncs; the other key keeps signing
+                                    for key in key_refreshes.iter().filter(|key| resync.covers(key)) {
+                                        let Some(credential) = &key.credential else {
+                                            continue;
+                                        };
+                                        if key.ready_connection_epoch.swap(
+                                            NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                            Ordering::AcqRel,
+                                        ) != connection_epoch {
+                                            continue;
                                         }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "Failed to refresh Lighter nonce after \
-                                                 invalid-nonce rejection: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(connection_epoch, None);
+                                        let _refresh_guard = key.submission_gate.write().await;
+
+                                        match refresh_nonce_baseline(
+                                            &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                            clock_for_loop.get_time_ns(),
+                                        ).await {
+                                            Ok(next_nonce) => {
+                                                key.ready_connection_epoch
+                                                    .store(connection_epoch, Ordering::Release);
+                                                log::debug!(
+                                                    "Hard-refreshed Lighter nonce after invalid-nonce \
+                                                     rejection: account_index={}, api_key_index={}, next_nonce={}",
+                                                    credential.account_index(),
+                                                    credential.api_key_index(),
+                                                    next_nonce,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "Failed to refresh Lighter nonce after \
+                                                     invalid-nonce rejection: api_key_index={}: {e}",
+                                                    credential.api_key_index(),
+                                                );
+                                                key.clone().spawn(connection_epoch, None);
+                                            }
                                         }
                                     }
                                 }
@@ -1937,20 +2037,35 @@ impl LighterExecutionClient {
         Ok(value)
     }
 
+    // Reserves a nonce of the configured key with the index of `credential`, for a transaction
+    // other than a cancel
     fn build_tx_context(&self, credential: &Credential) -> anyhow::Result<ReservedTxContext> {
+        let key = self.signing_key(credential);
+        let credential = key.credential;
         let connection_epoch = self.ws_client.connection_epoch();
         anyhow::ensure!(
-            self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+            key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::NonceRefreshPending(connection_epoch),
         );
-        let nonce_guard = Arc::clone(&self.nonce_submission_gate)
+        let nonce_guard = Arc::clone(key.submission_gate)
             .try_read_owned()
             .context("Lighter nonce refresh is in progress")?;
         anyhow::ensure!(
             self.ws_client.connection_epoch() == connection_epoch
-                && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+                && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
+
+        if self.dispatch.nonce_manager.yields_to_waiting_cancels(
+            credential.account_index(),
+            credential.api_key_index(),
+            None,
+        ) {
+            return Err(NonceWindowFull::CancelsWaiting {
+                api_key_index: credential.api_key_index(),
+            }
+            .into());
+        }
 
         let send_reservation = match self.tx_send_sequencer.reserve(
             credential.account_index(),
@@ -1962,8 +2077,24 @@ impl LighterExecutionClient {
             },
         ) {
             Ok(reservation) => reservation,
+            Err(NonceError::SkipWindowExhausted { outstanding, .. })
+                if nonce_window_in_flight(
+                    &self.tx_send_sequencer,
+                    &self.dispatch,
+                    credential.account_index(),
+                    credential.api_key_index(),
+                    connection_epoch,
+                    self.clock.get_time_ns(),
+                ) =>
+            {
+                return Err(NonceWindowFull::InFlight {
+                    api_key_index: credential.api_key_index(),
+                    outstanding,
+                }
+                .into());
+            }
             Err(e @ NonceError::SkipWindowExhausted { .. }) => {
-                self.spawn_nonce_window_recovery(credential);
+                self.spawn_nonce_window_recovery(key);
                 anyhow::bail!("failed to allocate Lighter nonce: {e}");
             }
             Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
@@ -1989,18 +2120,18 @@ impl LighterExecutionClient {
         })
     }
 
-    fn spawn_nonce_window_recovery(&self, credential: &Credential) {
-        if self.nonce_recovery_inflight.swap(true, Ordering::AcqRel) {
+    fn spawn_nonce_window_recovery(&self, key: SigningKey<'_>) {
+        if key.recovery_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
 
         let recovery = recover_nonce_window(
             self.http_client.clone(),
             Arc::clone(&self.dispatch.nonce_manager),
-            Arc::clone(&self.nonce_submission_gate),
-            Arc::clone(&self.nonce_recovery_inflight),
-            credential.account_index(),
-            credential.api_key_index(),
+            Arc::clone(key.submission_gate),
+            Arc::clone(key.recovery_inflight),
+            key.credential.account_index(),
+            key.credential.api_key_index(),
         );
 
         self.spawn_task("nonce_window_recovery", async move {
@@ -2028,7 +2159,14 @@ impl LighterExecutionClient {
             return Ok(());
         };
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignStart);
-        let prepared = context.sign_create_order(plan)?;
+        let prepared = match context.sign_create_order(plan) {
+            Ok(prepared) => prepared,
+            Err(e) if is_nonce_window_full(&e) => {
+                self.emitter.emit_order_denied(&plan.order, NONCE_WINDOW);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         CreateSendTrace::mark(&mut trace, CreateSendMark::SignDone);
         CreateSendTrace::mark(&mut trace, CreateSendMark::Spawn);
         self.spawn_task("submit_order", async move {
@@ -2279,6 +2417,7 @@ impl LighterExecutionClient {
             nonce_ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
             dispatch: self.dispatch.clone(),
             nonce_recovery_inflight: Arc::clone(&self.nonce_recovery_inflight),
+            maker_key: self.maker_key.clone(),
             pending_tasks,
         })
     }
@@ -2313,11 +2452,33 @@ impl LighterExecutionClient {
                 return;
             }
             self.spawn_task("cancel_order", async move {
-                let permit = reserve_tx_quota(&context.tx_rate_limiter, true).await;
-                match context.sign_cancel_order(&plan) {
+                let stopped = context.pending_tasks.cancellation_token();
+                let permit = tokio::select! {
+                    biased;
+                    () = stopped.cancelled() => {
+                        context.reject_batch_plan(
+                            &BatchOrderPlan::Cancel(plan, emit_cancel_rejected),
+                            SESSION_STOPPED,
+                        );
+                        return Ok(());
+                    }
+                    permit = reserve_tx_quota(&context.tx_rate_limiter, true) => permit,
+                };
+
+                match context.sign_cancel_order(&plan, None) {
                     Ok(prepared) => {
                         context
                             .send_cancel_order(prepared, emit_cancel_rejected, Some(permit))
+                            .await;
+                    }
+                    // Flow control: wait for the key's window in arrival order, never deny
+                    Err(e) if is_nonce_window_full(&e) => {
+                        drop(permit);
+                        context
+                            .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
+                                plan,
+                                emit_cancel_rejected,
+                            )])
                             .await;
                     }
                     Err(e) => context.reject_batch_plan(
@@ -2329,8 +2490,27 @@ impl LighterExecutionClient {
             });
             return;
         }
-        let prepared = match context.sign_cancel_order(&plan) {
+        let prepared = match context.sign_cancel_order(&plan, None) {
             Ok(prepared) => prepared,
+            // Flow control: wait for the key's window in arrival order, never deny. Registered
+            // and sent as on the immediate path below.
+            Err(e) if is_nonce_window_full(&e) => {
+                self.dispatch.register_cancel_command(
+                    cmd.client_order_id,
+                    cmd.command_id,
+                    emit_cancel_rejected,
+                );
+                self.spawn_task("cancel_order", async move {
+                    context
+                        .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
+                            plan,
+                            emit_cancel_rejected,
+                        )])
+                        .await;
+                    Ok(())
+                });
+                return;
+            }
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
 
@@ -2479,6 +2659,187 @@ impl LighterExecutionClient {
         });
 
         Ok(())
+    }
+
+    /// Dispatches the held pack, if any.
+    ///
+    /// Every command that sends a transaction and does not join the pack calls this first, so
+    /// a later transaction never overtakes a held pack. Queries send none and leave it held:
+    /// the node's inflight check sends them directly, between queued commands.
+    fn release_held_pack(&self) {
+        let pack = self.packs.held.lock().take();
+        if let Some(pack) = pack {
+            self.packs.releases.record(PackRelease::Command);
+            log::debug!(
+                "Releasing Lighter pack {} with {} of {} declared cancels before another command",
+                pack.id,
+                pack.cancels_received,
+                pack.cancels_expected,
+            );
+            self.spawn_pack(pack);
+        }
+    }
+
+    fn spawn_pack(&self, pack: HeldPack) {
+        let (context, plans) = pack.into_dispatch();
+        self.spawn_task("submit_pack", async move {
+            context.dispatch_batch_plans(plans).await;
+            Ok(())
+        });
+    }
+
+    /// Holds a tagged list until its declared cancels arrive, or dispatches it at once.
+    fn hold_pack(
+        &self,
+        tag: PackTag,
+        creates: Vec<BatchOrderPlan>,
+        context: FanoutDispatchContext,
+    ) {
+        let late = self.packs.take_released(&tag.id);
+        let generation = self.packs.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let pack = HeldPack {
+            id: tag.id,
+            generation,
+            cancels_expected: tag.cancels,
+            cancels_received: 0,
+            cancels: Vec::new(),
+            creates,
+            context,
+        };
+
+        if late {
+            log::warn!(
+                "Lighter pack {} arrived after its cancels; sending its orders alone",
+                pack.id
+            );
+        }
+
+        if late || pack.cancels_expected == 0 {
+            self.spawn_pack(pack);
+            return;
+        }
+
+        *self.packs.held.lock() = Some(pack);
+
+        let held = Arc::clone(&self.packs.held);
+        let releases = Arc::clone(&self.packs.releases);
+        self.spawn_task("release_pack", async move {
+            tokio::time::sleep(PACK_RELEASE_TIMEOUT).await;
+            let pack = {
+                let mut held = held.lock();
+                if held
+                    .as_ref()
+                    .is_some_and(|pack| pack.generation == generation)
+                {
+                    held.take()
+                } else {
+                    None
+                }
+            };
+
+            if let Some(pack) = pack {
+                releases.record(PackRelease::Deadline);
+                log::debug!(
+                    "Lighter pack {} released after {}ms with {} of {} declared cancels",
+                    pack.id,
+                    PACK_RELEASE_TIMEOUT.as_millis(),
+                    pack.cancels_received,
+                    pack.cancels_expected,
+                );
+                let (context, plans) = pack.into_dispatch();
+                context.dispatch_batch_plans(plans).await;
+            }
+            Ok(())
+        });
+    }
+
+    /// Adds a tagged cancel to the held pack with its ID.
+    ///
+    /// Returns `false` when no such pack is held, or for an OCO cancel, which also cancels its
+    /// peer and keeps its own path.
+    fn join_pack(&self, pack_id: &str, cmd: &CancelOrder) -> bool {
+        let mut held = self.packs.held.lock();
+        let Some(pack) = held.as_mut().filter(|pack| pack.id == pack_id) else {
+            return false;
+        };
+
+        if self.prepare_oco_cancel_plans(cmd).is_some() {
+            return false;
+        }
+
+        pack.cancels_received += 1;
+        let duplicate = pack.cancels.iter().any(|plan| {
+            matches!(plan, BatchOrderPlan::Cancel(plan, _) if plan.client_order_id == cmd.client_order_id)
+        });
+        let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
+        match self.prepare_cancel_order_plan(cmd) {
+            // The first cancel of an order owns its place in the pack
+            Ok(_) if duplicate => {
+                let reason = anyhow::anyhow!("Duplicate cancel target in pack");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+            }
+            Ok(plan) => {
+                if self.dispatch.register_cancel_command(
+                    cmd.client_order_id,
+                    cmd.command_id,
+                    emit_cancel_rejected,
+                ) {
+                    pack.cancels
+                        .push(BatchOrderPlan::Cancel(plan, emit_cancel_rejected));
+                }
+            }
+            Err(e) => {
+                let reason = anyhow::anyhow!("Lighter cancel_order failed: {e:#}");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+            }
+        }
+
+        if pack.cancels_received >= pack.cancels_expected
+            && let Some(pack) = held.take()
+        {
+            drop(held);
+            self.packs.releases.record(PackRelease::Complete);
+            self.spawn_pack(pack);
+        }
+        true
+    }
+
+    /// Keeps a held pack's quotes from landing after an account-wide cancellation: its creates
+    /// are denied, and its cancels go out on their own.
+    fn withdraw_held_pack_creates(&self) {
+        let pack = self.packs.held.lock().take();
+        let Some(pack) = pack else {
+            return;
+        };
+
+        self.packs.releases.record(PackRelease::AccountCancel);
+        let (context, plans) = pack.into_dispatch();
+        let (cancels, creates): (Vec<_>, Vec<_>) = plans
+            .into_iter()
+            .partition(|plan| matches!(plan, BatchOrderPlan::Cancel(..)));
+
+        for plan in &creates {
+            context.reject_batch_plan(plan, ACCOUNT_CANCEL);
+        }
+
+        if !cancels.is_empty() {
+            self.spawn_task("submit_pack_cancels", async move {
+                context.dispatch_batch_plans(cancels).await;
+                Ok(())
+            });
+        }
+    }
+
+    /// Refuses a held pack's transactions when the session stops before they are signed.
+    fn deny_held_pack(&self) {
+        let pack = self.packs.held.lock().take();
+        if let Some(pack) = pack {
+            self.packs.releases.record(PackRelease::Stopped);
+            let (context, plans) = pack.into_dispatch();
+            for plan in &plans {
+                context.reject_batch_plan(plan, SESSION_STOPPED);
+            }
+        }
     }
 
     fn can_emit_order_cancel_rejected(&self, client_order_id: &ClientOrderId) -> bool {
@@ -2634,7 +2995,7 @@ impl LighterExecutionClient {
 
         let ws_client = self.ws_client.clone();
         let dispatch = self.dispatch.clone();
-        let credential = credential.clone();
+        let credential = self.maker_credential(credential).clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
 
@@ -2761,6 +3122,7 @@ impl LighterExecutionClient {
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
         let context = self.fanout_dispatch_context(credential)?;
+        let credential = self.maker_credential(credential);
         let signer = credential.tx_signer()?;
         let reserved = self.build_tx_context(credential)?;
         context.sign_modify_order(&plan, reserved, signer)
@@ -3346,6 +3708,61 @@ fn next_auth_token_refresh_retry_delay(current: Duration, max: Duration) -> Dura
 
 const TX_CAPACITY: &str = "LIGHTER_TX_CAPACITY";
 
+/// Denial reason for work refused because the execution session stopped before it was signed.
+const SESSION_STOPPED: &str = "Lighter execution session stopped";
+
+/// Denial reason for a held pack's creates when an account-wide cancellation goes out first.
+const ACCOUNT_CANCEL: &str = "Lighter account-wide cancellation withdrew the pack";
+
+/// Denial reason for a create or modify that finds its key's nonce window full of transactions
+/// awaiting acknowledgement, or cancels waiting for it. The strategy decides again; nothing is
+/// sent later on its behalf.
+const NONCE_WINDOW: &str = "LIGHTER_NONCE_WINDOW";
+
+/// A key's nonce window has no slot for this transaction: flow control, not a fault.
+#[derive(Debug, thiserror::Error)]
+enum NonceWindowFull {
+    /// Every slot holds a transaction still in flight.
+    #[error(
+        "{NONCE_WINDOW}: API key {api_key_index} has {outstanding} transactions awaiting acknowledgement"
+    )]
+    InFlight { api_key_index: u8, outstanding: u32 },
+    /// Cancels wait for the window, and freed slots go to them first, in arrival order.
+    #[error("{NONCE_WINDOW}: API key {api_key_index} has cancels waiting for its nonce window")]
+    CancelsWaiting { api_key_index: u8 },
+}
+
+fn is_nonce_window_full(error: &anyhow::Error) -> bool {
+    error.is::<NonceWindowFull>()
+}
+
+/// Whether `api_key_index` has transactions that will free its nonce window: signed and not yet
+/// written, or written on the current connection and awaiting a reply within the ack timeout.
+/// Without them a full window is stuck and needs a venue resync.
+fn nonce_window_in_flight(
+    sequencer: &TxSendSequencer,
+    dispatch: &WsDispatchState,
+    account_index: i64,
+    api_key_index: u8,
+    connection_epoch: u64,
+    now: UnixNanos,
+) -> bool {
+    let key = TxSendKey {
+        account_index,
+        api_key_index,
+    };
+    let reply_cutoff = now
+        .as_u64()
+        .saturating_sub(BATCH_ACK_TIMEOUT.as_nanos() as u64);
+
+    sequencer.has_reservations(key)
+        || dispatch.pending_sendtx.lock().iter().any(|pending| {
+            pending.api_key_index == api_key_index
+                && pending.connection_epoch == connection_epoch
+                && pending.submitted_at.as_u64() >= reply_cutoff
+        })
+}
+
 /// Time-sensitive commands must not sit unsigned while their terms go stale.
 /// The legacy limiter continues to gate at the writer in nonce order.
 fn ordinary_permit(limiter: &LighterTxRateLimiter) -> anyhow::Result<Option<TxPermit>> {
@@ -3419,6 +3836,293 @@ impl Drop for WsWrite<'_> {
 struct ReservedTxContext {
     context: TxContext,
     send_reservation: TxSendReservation,
+}
+
+/// The account's second API key, which signs post-only creates, cancels, and modifies.
+///
+/// Lighter queues a transaction behind slower ones on the same API key, so maker transactions
+/// use their own key and nonce sequence. The key owns its submission gate, readiness, and
+/// recovery latch: refreshing or recovering one key never blocks signing on the other.
+#[derive(Clone, Debug)]
+struct MakerKey {
+    credential: Credential,
+    nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
+    nonce_ready_connection_epoch: Arc<AtomicU64>,
+    nonce_recovery_inflight: Arc<AtomicBool>,
+}
+
+impl MakerKey {
+    fn new(credential: Credential) -> Self {
+        Self {
+            credential,
+            nonce_submission_gate: Arc::new(tokio::sync::RwLock::new(())),
+            nonce_ready_connection_epoch: Arc::new(AtomicU64::new(
+                NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+            )),
+            nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn signing_key(&self) -> SigningKey<'_> {
+        SigningKey {
+            credential: &self.credential,
+            submission_gate: &self.nonce_submission_gate,
+            ready_connection_epoch: &self.nonce_ready_connection_epoch,
+            recovery_inflight: &self.nonce_recovery_inflight,
+        }
+    }
+
+    fn nonce_refresh_retry(&self, template: &NonceRefreshRetry) -> NonceRefreshRetry {
+        NonceRefreshRetry {
+            credential: Some(self.credential.clone()),
+            submission_gate: Arc::clone(&self.nonce_submission_gate),
+            ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+            ..template.clone()
+        }
+    }
+}
+
+/// One API key with the nonce state it owns.
+#[derive(Clone, Copy)]
+struct SigningKey<'a> {
+    credential: &'a Credential,
+    submission_gate: &'a Arc<tokio::sync::RwLock<()>>,
+    ready_connection_epoch: &'a Arc<AtomicU64>,
+    recovery_inflight: &'a Arc<AtomicBool>,
+}
+
+/// A pack declared by a `SubmitOrderList`'s parameters.
+#[derive(Debug, PartialEq, Eq)]
+struct PackTag {
+    id: String,
+    cancels: usize,
+}
+
+/// Reads a list's pack tag. A malformed tag denies the list.
+fn list_pack_tag(params: Option<&Params>) -> anyhow::Result<Option<PackTag>> {
+    let id = params.and_then(|params| params.get(LIGHTER_PACK_PARAM));
+    let cancels = params.and_then(|params| params.get(LIGHTER_PACK_CANCELS_PARAM));
+    let Some(id) = id else {
+        anyhow::ensure!(
+            cancels.is_none(),
+            "Lighter {LIGHTER_PACK_CANCELS_PARAM} requires {LIGHTER_PACK_PARAM}"
+        );
+        return Ok(None);
+    };
+
+    let id = id
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .with_context(|| format!("Lighter {LIGHTER_PACK_PARAM} must be a non-empty string"))?;
+    let cancels = match cancels {
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .with_context(|| {
+                format!("Lighter {LIGHTER_PACK_CANCELS_PARAM} must be an unsigned integer")
+            })?,
+        None => 0,
+    };
+
+    Ok(Some(PackTag {
+        id: id.to_string(),
+        cancels,
+    }))
+}
+
+/// A pack is one request on one key: independent post-only orders that fit one batch with its
+/// cancels.
+fn validate_pack(tag: &PackTag, orders: &[OrderAny]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !orders.iter().any(is_grouped_order),
+        "Lighter pack {} cannot carry contingent orders",
+        tag.id,
+    );
+    anyhow::ensure!(
+        orders.iter().all(OrderAny::is_post_only),
+        "Lighter pack {} orders must be post-only",
+        tag.id,
+    );
+    anyhow::ensure!(
+        orders.len().saturating_add(tag.cancels) <= LIGHTER_MAX_BATCH_TX,
+        "Lighter pack {} of {} orders and {} cancels exceeds {LIGHTER_MAX_BATCH_TX} transactions",
+        tag.id,
+        orders.len(),
+        tag.cancels,
+    );
+    Ok(())
+}
+
+/// Reads a cancel's pack ID. A malformed tag leaves the cancel untagged: a cancel always goes out.
+fn cancel_pack_id(params: Option<&Params>) -> Option<&str> {
+    let value = params?.get(LIGHTER_PACK_PARAM)?;
+    let id = value.as_str().filter(|id| !id.is_empty());
+    if id.is_none() {
+        log::warn!("Ignoring malformed Lighter {LIGHTER_PACK_PARAM} on a cancel: {value}");
+    }
+    id
+}
+
+/// How long a held pack waits for declared cancels that have not arrived.
+///
+/// A strategy callback enqueues the cancels right behind their list, and the node delivers them
+/// in the same burst, well inside this bound. It only releases a pack that declared more cancels
+/// than its strategy sent.
+const PACK_RELEASE_TIMEOUT: Duration = Duration::from_millis(20);
+
+/// Pack IDs remembered after their cancels went out before the list arrived.
+const RELEASED_PACK_IDS: usize = 64;
+
+/// Packs of cancels and post-only creates that travel as one `sendTxBatch`.
+#[derive(Default)]
+struct PackState {
+    held: Arc<Mutex<Option<HeldPack>>>,
+    generation: AtomicU64,
+    released: Mutex<VecDeque<String>>,
+    releases: Arc<PackReleases>,
+}
+
+impl Debug for PackState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(PackState))
+            .field("held", &self.held.lock().as_ref().map(|pack| &pack.id))
+            .field("released", &self.released.lock().len())
+            .field("releases", &self.releases.counts())
+            .finish()
+    }
+}
+
+/// Why a held pack stopped waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackRelease {
+    /// All declared cancels arrived.
+    Complete,
+    /// The deadline passed with declared cancels missing.
+    Deadline,
+    /// Another command that sends a transaction arrived first.
+    Command,
+    /// An account-wide cancellation withdrew its creates.
+    AccountCancel,
+    /// The session stopped and its transactions were denied.
+    Stopped,
+}
+
+/// Held-pack releases by cause since the client was created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PackReleaseCounts {
+    complete: u64,
+    deadline: u64,
+    command: u64,
+    account_cancel: u64,
+    stopped: u64,
+}
+
+/// Minimum interval between pack-release summary log lines, except at session stop.
+const PACK_RELEASE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct PackReleases {
+    inner: Mutex<PackReleaseLog>,
+}
+
+#[derive(Debug, Default)]
+struct PackReleaseLog {
+    counts: PackReleaseCounts,
+    logged_at: Option<std::time::Instant>,
+    logged_deadline: u64,
+}
+
+impl PackReleases {
+    /// Counts a release and logs the totals at most once per interval. The line is a warning
+    /// when packs were released short of their declared cancels since the previous line.
+    fn record(&self, release: PackRelease) {
+        let mut log = self.inner.lock();
+        let counts = &mut log.counts;
+        match release {
+            PackRelease::Complete => counts.complete += 1,
+            PackRelease::Deadline => counts.deadline += 1,
+            PackRelease::Command => counts.command += 1,
+            PackRelease::AccountCancel => counts.account_cancel += 1,
+            PackRelease::Stopped => counts.stopped += 1,
+        }
+
+        let now = std::time::Instant::now();
+        let due = release == PackRelease::Stopped
+            || log
+                .logged_at
+                .is_none_or(|at| now.duration_since(at) >= PACK_RELEASE_LOG_INTERVAL);
+
+        if !due {
+            return;
+        }
+
+        let counts = log.counts;
+        let short = counts.deadline > log.logged_deadline;
+        log.logged_at = Some(now);
+        log.logged_deadline = counts.deadline;
+        drop(log);
+
+        let message = format!(
+            "Lighter pack releases: complete={} deadline={} other_command={} account_cancel={} session_stop={}",
+            counts.complete, counts.deadline, counts.command, counts.account_cancel, counts.stopped,
+        );
+
+        if short {
+            log::warn!(
+                "{message}; packs reached their deadline short of their declared cancels, \
+                 because cancels were not sent or arrived later than the deadline"
+            );
+        } else {
+            log::info!("{message}");
+        }
+    }
+
+    fn counts(&self) -> PackReleaseCounts {
+        self.inner.lock().counts
+    }
+}
+
+impl PackState {
+    /// Remembers a pack whose cancel went out without its list.
+    fn note_released(&self, id: &str) {
+        let mut released = self.released.lock();
+        if !released.iter().any(|known| known == id) {
+            if released.len() == RELEASED_PACK_IDS {
+                released.pop_front();
+            }
+            released.push_back(id.to_string());
+        }
+    }
+
+    /// Returns `true` once for a pack whose cancels already went out.
+    fn take_released(&self, id: &str) -> bool {
+        let mut released = self.released.lock();
+        let Some(index) = released.iter().position(|known| known == id) else {
+            return false;
+        };
+        released.remove(index);
+        true
+    }
+}
+
+/// A list waiting for the cancels its strategy sent right behind it.
+struct HeldPack {
+    id: String,
+    generation: u64,
+    cancels_expected: usize,
+    cancels_received: usize,
+    cancels: Vec<BatchOrderPlan>,
+    creates: Vec<BatchOrderPlan>,
+    context: FanoutDispatchContext,
+}
+
+impl HeldPack {
+    /// Cancels go first, so an old quote leaves before its replacement arrives.
+    fn into_dispatch(self) -> (FanoutDispatchContext, Vec<BatchOrderPlan>) {
+        let mut plans = self.cancels;
+        plans.extend(self.creates);
+        (self.context, plans)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3527,6 +4231,10 @@ impl TxSendSequencer {
         if should_notify {
             self.notify_waiters();
         }
+    }
+
+    fn has_reservations(&self, key: TxSendKey) -> bool {
+        self.state.lock().pending.contains_key(&key)
     }
 
     fn ready_to_send(&self, key: TxSendKey, nonce: i64) -> bool {
@@ -3687,10 +4395,44 @@ struct FanoutDispatchContext {
     nonce_ready_connection_epoch: Arc<AtomicU64>,
     dispatch: WsDispatchState,
     nonce_recovery_inflight: Arc<AtomicBool>,
+    maker_key: Option<MakerKey>,
     pending_tasks: TaskSpawner,
 }
 
 impl FanoutDispatchContext {
+    /// The main key: account reads, account-wide cancellation, and non-post-only creates.
+    fn main_key(&self) -> SigningKey<'_> {
+        SigningKey {
+            credential: &self.credential,
+            submission_gate: &self.nonce_submission_gate,
+            ready_connection_epoch: &self.nonce_ready_connection_epoch,
+            recovery_inflight: &self.nonce_recovery_inflight,
+        }
+    }
+
+    /// The key for post-only creates, cancels, and modifies: the maker key when configured.
+    fn maker_signing_key(&self) -> SigningKey<'_> {
+        self.maker_key
+            .as_ref()
+            .map_or_else(|| self.main_key(), MakerKey::signing_key)
+    }
+
+    fn create_key(&self, plan: &CreateOrderPlan) -> SigningKey<'_> {
+        if plan.order.is_post_only() {
+            self.maker_signing_key()
+        } else {
+            self.main_key()
+        }
+    }
+
+    /// Returns the configured credential that signs with `api_key_index`.
+    fn signing_credential(&self, api_key_index: u8) -> &Credential {
+        match &self.maker_key {
+            Some(maker) if maker.credential.api_key_index() == api_key_index => &maker.credential,
+            _ => &self.credential,
+        }
+    }
+
     async fn refresh_scheduled_cancel(
         &self,
         timeout_secs: u64,
@@ -3726,21 +4468,55 @@ impl FanoutDispatchContext {
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
         let require_execution = renewal.is_some();
-        let permit = if self.tx_rate_limiter.separate_cancels() {
-            Some(tokio::select! {
-                biased;
-                () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
-                permit = reserve_tx_quota(&self.tx_rate_limiter, false) => permit,
-            })
-        } else {
-            None
-        };
         let credential = &self.credential;
         let signer = credential.tx_signer()?;
-        let ReservedTxContext {
-            context,
-            mut send_reservation,
-        } = self.build_tx_context()?;
+        // Place among the main key's cancels waiting for its window
+        let mut turn: Option<CancelTurn> = None;
+        let (
+            permit,
+            ReservedTxContext {
+                context,
+                mut send_reservation,
+            },
+        ) = loop {
+            let permit = if self.tx_rate_limiter.separate_cancels() {
+                Some(tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
+                    permit = reserve_tx_quota(&self.tx_rate_limiter, false) => permit,
+                })
+            } else {
+                None
+            };
+
+            // Registered before the attempt so a release during it is not missed
+            let released = self.dispatch.nonce_manager.released();
+            tokio::pin!(released);
+            released.as_mut().enable();
+
+            match self.build_cancel_tx_context(self.main_key(), turn.as_ref()) {
+                Ok(reserved) => break (permit, reserved),
+                // Flow control: a cancellation waits for the key's window like any cancel,
+                // without holding a send request meanwhile
+                Err(e) if is_nonce_window_full(&e) => {
+                    drop(permit);
+                    turn.get_or_insert_with(|| {
+                        self.dispatch
+                            .nonce_manager
+                            .queue_cancel(credential.account_index(), credential.api_key_index())
+                    });
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
+                        () = released => {}
+                        () = tokio::time::sleep(BATCH_ACK_TIMEOUT) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // Its nonce is below any later transaction of the key
+        drop(turn);
 
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
@@ -3963,21 +4739,56 @@ impl FanoutDispatchContext {
 
     async fn dispatch_batch_plans(self, plans: Vec<BatchOrderPlan>) {
         let split = self.tx_rate_limiter.separate_cancels();
+        let stopped = self.pending_tasks.cancellation_token();
+        let is_cancel = |plan: &&BatchOrderPlan| matches!(plan, BatchOrderPlan::Cancel(..));
+        // Place among the cancels waiting for the cancel key's window, held while one of this
+        // task's cancels waits or retries
+        let mut turn: Option<CancelTurn> = None;
 
-        for chunk in plans.chunks(LIGHTER_MAX_BATCH_TX) {
-            let mut remaining = chunk;
+        for (index, chunk) in plans.chunks(LIGHTER_MAX_BATCH_TX).enumerate() {
+            let mut kept: Vec<&BatchOrderPlan> = chunk.iter().collect();
+            let mut remaining = kept.as_slice();
             let mut retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
+            // Work not yet signed when the session stops is denied, never dropped
+            let deny_unsent = |remaining: &[&BatchOrderPlan]| {
+                self.reject_batch_plans(remaining, SESSION_STOPPED);
+                for plan in plans.iter().skip((index + 1) * LIGHTER_MAX_BATCH_TX) {
+                    self.reject_batch_plan(plan, SESSION_STOPPED);
+                }
+            };
 
             while !remaining.is_empty() {
+                if stopped.is_cancelled() {
+                    deny_unsent(remaining);
+                    return;
+                }
+
+                // Only a pack joins cancels with other transactions in one chunk
+                let mixed = remaining.iter().any(is_cancel) && !remaining.iter().all(is_cancel);
                 let permit = if split {
-                    let cancel = remaining
-                        .iter()
-                        .all(|p| matches!(p, BatchOrderPlan::Cancel(..)));
+                    let cancel = remaining.iter().all(is_cancel);
                     let permit = if cancel {
-                        reserve_tx_quota(&self.tx_rate_limiter, true).await
+                        tokio::select! {
+                            biased;
+                            () = stopped.cancelled() => {
+                                deny_unsent(remaining);
+                                return;
+                            }
+                            permit = reserve_tx_quota(&self.tx_rate_limiter, true) => permit,
+                        }
                     } else if let Some(permit) = try_reserve_tx_quota(&self.tx_rate_limiter, false)
                     {
                         permit
+                    } else if mixed {
+                        // A full send bucket refuses the pack's other transactions only.
+                        // Its cancels still go out, on the cancel-only bucket.
+                        for plan in remaining.iter().filter(|plan| !is_cancel(plan)) {
+                            self.reject_batch_plan(plan, TX_CAPACITY);
+                        }
+                        let cancels = remaining.iter().copied().filter(is_cancel).collect();
+                        kept = cancels;
+                        remaining = kept.as_slice();
+                        continue;
                     } else {
                         for plan in remaining {
                             self.reject_batch_plan(plan, TX_CAPACITY);
@@ -3989,15 +4800,32 @@ impl FanoutDispatchContext {
                     None
                 };
 
+                // Registered before signing so a release after a full window is not missed
+                let released = self.dispatch.nonce_manager.released();
+                tokio::pin!(released);
+                released.as_mut().enable();
+
                 let mut batch = Vec::with_capacity(remaining.len());
+                let mut window_full = false;
                 {
-                    let _allocation = split.then(|| self.tx_send_sequencer.allocation.lock());
+                    // Keep a pack's nonces contiguous so it travels as one request
+                    let _allocation =
+                        (split || mixed).then(|| self.tx_send_sequencer.allocation.lock());
 
                     while let Some(plan) = remaining.first() {
-                        match self.sign_batch_plan(plan) {
+                        match self.sign_batch_plan(plan, turn.as_ref()) {
                             Ok(prepared) => {
                                 batch.push(prepared);
                                 retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
+                            }
+                            // Flow control: a cancel waits for the key's window in arrival order
+                            Err(e) if is_nonce_window_full(&e) && is_cancel(plan) => {
+                                window_full = true;
+                                break;
+                            }
+                            // A create or modify is never sent late at an old price
+                            Err(e) if is_nonce_window_full(&e) => {
+                                self.reject_batch_plan(plan, NONCE_WINDOW);
                             }
                             Err(e)
                                 if should_retry_batch_signing(&e)
@@ -4013,13 +4841,64 @@ impl FanoutDispatchContext {
                     }
                 }
 
+                if window_full {
+                    // Waiting cancels keep their place; creates behind them cannot wait
+                    for plan in remaining.iter().filter(|plan| !is_cancel(plan)) {
+                        self.reject_batch_plan(plan, NONCE_WINDOW);
+                    }
+                    let cancels = remaining.iter().copied().filter(is_cancel).collect();
+                    kept = cancels;
+                    remaining = kept.as_slice();
+
+                    if turn.is_none() {
+                        let key = self.maker_signing_key().credential;
+                        turn = Some(
+                            self.dispatch
+                                .nonce_manager
+                                .queue_cancel(key.account_index(), key.api_key_index()),
+                        );
+                    }
+                } else if !remaining.iter().any(is_cancel) {
+                    // Signed cancels hold nonces below any later create of the key
+                    turn = None;
+                }
+
                 self.send_batch(batch, permit).await;
 
-                if !remaining.is_empty() {
-                    tokio::time::sleep(retry_delay).await;
+                if remaining.is_empty() {
+                    continue;
+                }
+
+                let resumed = if window_full {
+                    tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => false,
+                        () = released => true,
+                        () = tokio::time::sleep(BATCH_ACK_TIMEOUT) => true,
+                    }
+                } else {
+                    // A nonce refresh can wake a waiting cancel before its key is ready again:
+                    // it then retries on this backoff, keeping its turn
+                    let resumed = tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => false,
+                        () = tokio::time::sleep(retry_delay) => true,
+                    };
                     retry_delay = (retry_delay * 2).min(NONCE_REFRESH_RETRY_MAX_DELAY);
+                    resumed
+                };
+
+                if !resumed {
+                    deny_unsent(remaining);
+                    return;
                 }
             }
+        }
+    }
+
+    fn reject_batch_plans(&self, plans: &[&BatchOrderPlan], error: &str) {
+        for plan in plans {
+            self.reject_batch_plan(plan, error);
         }
     }
 
@@ -4038,18 +4917,23 @@ impl FanoutDispatchContext {
         }
     }
 
-    fn sign_batch_plan(&self, plan: &BatchOrderPlan) -> anyhow::Result<PreparedBatchTx> {
+    fn sign_batch_plan(
+        &self,
+        plan: &BatchOrderPlan,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<PreparedBatchTx> {
         match plan {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
             BatchOrderPlan::Modify(plan) => {
-                let signer = self.credential.tx_signer()?;
-                let reserved = self.build_tx_context()?;
+                let key = self.maker_signing_key();
+                let signer = key.credential.tx_signer()?;
+                let reserved = self.build_key_tx_context(key)?;
                 self.sign_modify_order(plan, reserved, signer)
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
-                .sign_cancel_order(plan)
+                .sign_cancel_order(plan, turn)
                 .map(|prepared| PreparedBatchTx::from((prepared, *emit))),
         }
     }
@@ -4125,35 +5009,77 @@ impl FanoutDispatchContext {
     }
 
     fn build_tx_context(&self) -> anyhow::Result<ReservedTxContext> {
+        self.build_key_tx_context(self.main_key())
+    }
+
+    /// Reserves a nonce of `key` for a transaction other than a cancel.
+    fn build_key_tx_context(&self, key: SigningKey<'_>) -> anyhow::Result<ReservedTxContext> {
+        self.build_cancel_tx_context(key, None)
+    }
+
+    /// Reserves a nonce of `key`. While cancels wait for the key's window, only the first of
+    /// them, by its `turn`, may take a slot: a create freed a slot never lands before them.
+    fn build_cancel_tx_context(
+        &self,
+        key: SigningKey<'_>,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<ReservedTxContext> {
+        let credential = key.credential;
         let connection_epoch = self.ws_client.connection_epoch();
         anyhow::ensure!(
-            self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+            key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::NonceRefreshPending(connection_epoch),
         );
-        let nonce_guard = Arc::clone(&self.nonce_submission_gate)
+        let nonce_guard = Arc::clone(key.submission_gate)
             .try_read_owned()
             .context("Lighter nonce refresh is in progress")?;
         anyhow::ensure!(
             self.expected_epoch
                 .is_none_or(|epoch| epoch == connection_epoch)
                 && self.ws_client.connection_epoch() == connection_epoch
-                && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+                && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
 
+        if self.dispatch.nonce_manager.yields_to_waiting_cancels(
+            credential.account_index(),
+            credential.api_key_index(),
+            turn,
+        ) {
+            return Err(NonceWindowFull::CancelsWaiting {
+                api_key_index: credential.api_key_index(),
+            }
+            .into());
+        }
+
         let send_reservation = match self.tx_send_sequencer.reserve(
-            self.credential.account_index(),
-            self.credential.api_key_index(),
+            credential.account_index(),
+            credential.api_key_index(),
             || {
-                self.dispatch.nonce_manager.allocate(
-                    self.credential.account_index(),
-                    self.credential.api_key_index(),
-                )
+                self.dispatch
+                    .nonce_manager
+                    .allocate(credential.account_index(), credential.api_key_index())
             },
         ) {
             Ok(reservation) => reservation,
+            Err(NonceError::SkipWindowExhausted { outstanding, .. })
+                if nonce_window_in_flight(
+                    &self.tx_send_sequencer,
+                    &self.dispatch,
+                    credential.account_index(),
+                    credential.api_key_index(),
+                    connection_epoch,
+                    self.clock.get_time_ns(),
+                ) =>
+            {
+                return Err(NonceWindowFull::InFlight {
+                    api_key_index: credential.api_key_index(),
+                    outstanding,
+                }
+                .into());
+            }
             Err(e @ NonceError::SkipWindowExhausted { .. }) => {
-                self.spawn_nonce_window_recovery();
+                self.spawn_nonce_window_recovery(key);
                 let reason = format!("failed to allocate Lighter nonce: {e}");
                 return Err(anyhow::Error::new(e).context(reason));
             }
@@ -4169,8 +5095,8 @@ impl FanoutDispatchContext {
 
         Ok(ReservedTxContext {
             context: TxContext {
-                account_index: self.credential.account_index(),
-                api_key_index: self.credential.api_key_index(),
+                account_index: credential.account_index(),
+                api_key_index: credential.api_key_index(),
                 nonce,
                 expired_at,
             },
@@ -4178,36 +5104,37 @@ impl FanoutDispatchContext {
         })
     }
 
-    fn spawn_nonce_window_recovery(&self) {
-        if self.nonce_recovery_inflight.swap(true, Ordering::AcqRel) {
+    fn spawn_nonce_window_recovery(&self, key: SigningKey<'_>) {
+        if key.recovery_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
 
         let recovery = recover_nonce_window(
             self.http_client.clone(),
             Arc::clone(&self.dispatch.nonce_manager),
-            Arc::clone(&self.nonce_submission_gate),
-            Arc::clone(&self.nonce_recovery_inflight),
-            self.credential.account_index(),
-            self.credential.api_key_index(),
+            Arc::clone(key.submission_gate),
+            Arc::clone(key.recovery_inflight),
+            key.credential.account_index(),
+            key.credential.api_key_index(),
         );
 
         if let Err(e) = self.pending_tasks.spawn(recovery) {
-            self.nonce_recovery_inflight.store(false, Ordering::Release);
+            key.recovery_inflight.store(false, Ordering::Release);
             log::warn!("Skipping Lighter nonce recovery after shutdown began: {e}");
         }
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
         self.validate_day_expiry(plan)?;
-        let signer = self.credential.tx_signer()?;
+        let key = self.create_key(plan);
+        let signer = key.credential.tx_signer()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
 
         let ReservedTxContext {
             context,
             send_reservation,
-        } = match self.build_tx_context() {
+        } = match self.build_key_tx_context(key) {
             Ok(context) => context,
             Err(e) => {
                 self.dispatch.forget_cloid(client_order_index);
@@ -4220,7 +5147,7 @@ impl FanoutDispatchContext {
         let api_key_index = context.api_key_index;
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
-            &self.credential,
+            key.credential,
             Some(send_reservation.allocation),
         )
         .with_order_identity(cloid, client_order_index);
@@ -4408,7 +5335,7 @@ impl FanoutDispatchContext {
                     .remove_pending_sendtx_by_hash(connection_epoch, &tx_hash);
                 rollback_tx_dispatch_create(
                     &self.dispatch,
-                    &self.credential,
+                    self.signing_credential(api_key_index),
                     client_order_index,
                     &client_order_id,
                     send_reservation.allocation,
@@ -4448,7 +5375,7 @@ impl FanoutDispatchContext {
 
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
-            &self.credential,
+            self.signing_credential(captured_api_key_index),
             Some(send_reservation.allocation),
         );
 
@@ -4492,8 +5419,14 @@ impl FanoutDispatchContext {
         })
     }
 
-    fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
-        let signer = self.credential.tx_signer()?;
+    /// Signs a cancel; `turn` is its place among cancels waiting for the key's window, if any.
+    fn sign_cancel_order(
+        &self,
+        plan: &CancelOrderPlan,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<PreparedCancelOrder> {
+        let key = self.maker_signing_key();
+        let signer = key.credential.tx_signer()?;
         let split = self.tx_rate_limiter.separate_cancels();
         let _allocation = split.then(|| self.tx_send_sequencer.allocation.lock());
         if split {
@@ -4506,14 +5439,14 @@ impl FanoutDispatchContext {
         let ReservedTxContext {
             context,
             send_reservation,
-        } = self.build_tx_context()?;
+        } = self.build_cancel_tx_context(key, turn)?;
 
         let nonce = context.nonce;
         let api_key_index = context.api_key_index;
 
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
-            &self.credential,
+            key.credential,
             Some(send_reservation.allocation),
         );
 
@@ -4605,11 +5538,12 @@ impl FanoutDispatchContext {
 
         while !batch.is_empty() {
             // Other commands can allocate nonces concurrently. Only consecutive
-            // nonces from one connection can share a venue batch.
+            // nonces of one key from one connection can share a venue batch.
             let count = batch
                 .windows(2)
                 .position(|pair| {
-                    pair[1].pending.nonce != pair[0].pending.nonce + 1
+                    pair[1].pending.api_key_index != pair[0].pending.api_key_index
+                        || pair[1].pending.nonce != pair[0].pending.nonce + 1
                         || pair[1].send_reservation.connection_epoch
                             != pair[0].send_reservation.connection_epoch
                 })
@@ -4634,8 +5568,16 @@ impl FanoutDispatchContext {
             }
         };
 
-        if tokio::time::timeout(BATCH_ACK_TIMEOUT, wait).await.is_err() {
-            log::warn!("Lighter batch acknowledgement timed out: ids={batch_ids:?}");
+        // Sent transactions stay pending for reconciliation when the session stops
+        let stopped = self.pending_tasks.cancellation_token();
+        tokio::select! {
+            biased;
+            () = stopped.cancelled() => {}
+            result = tokio::time::timeout(BATCH_ACK_TIMEOUT, wait) => {
+                if result.is_err() {
+                    log::warn!("Lighter batch acknowledgement timed out: ids={batch_ids:?}");
+                }
+            }
         }
     }
 
@@ -4828,7 +5770,7 @@ impl FanoutDispatchContext {
         );
         rollback_tx_dispatch(
             &self.dispatch,
-            &self.credential,
+            self.signing_credential(prepared.api_key_index),
             prepared.send_reservation.allocation,
         );
 
@@ -4897,8 +5839,10 @@ async fn refresh_nonce_baseline(
     // it on that connection, so reconnect reuses the venue's next nonce at once. An unapplied
     // create is settled by its nonce or expiry, and an IOC defers reports until its venue order
     // ID is known (xarb#753)
+    // Each key refreshes its own entries
     pending.retain_mut(|entry| {
-        let current = entry.connection_epoch >= connection_epoch;
+        let current =
+            entry.api_key_index != api_key_index || entry.connection_epoch >= connection_epoch;
         if !current {
             dispatch.release_nonce_hold(entry);
         }
@@ -4906,7 +5850,10 @@ async fn refresh_nonce_baseline(
     });
 
     // Keep current-connection entries for late replies and order receipt lookup
-    for entry in &mut *pending {
+    for entry in pending
+        .iter_mut()
+        .filter(|entry| entry.api_key_index == api_key_index)
+    {
         if entry
             .nonce_hold_until
             .is_some_and(|expiry| expiry < expiry_cutoff)
@@ -5262,7 +6209,7 @@ fn handle_send_tx_batch_result(
     message: &str,
     tx_hashes: &[String],
     metadata: &crate::websocket::messages::SendTxResponseMetadata,
-) -> (Vec<PendingSendTx>, bool) {
+) -> (Vec<PendingSendTx>, Option<NonceResync>) {
     let mut pending: Vec<_> = dispatch
         .pending_sendtx
         .lock()
@@ -5275,7 +6222,7 @@ fn handle_send_tx_batch_result(
 
     if pending.is_empty() {
         log::warn!("Ignoring unmatched Lighter batch response: id={id}");
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     }
 
     if code == 200 {
@@ -5305,15 +6252,16 @@ fn handle_send_tx_batch_result(
         if !acked.is_empty() {
             metadata.log_matched(connection_epoch, id);
         }
-        return (acked, false);
+        return (acked, None);
     }
 
     metadata.log_matched(connection_epoch, id);
     // Roll back newest first so a rejected contiguous batch releases every nonce
     pending.sort_unstable_by_key(|pending| std::cmp::Reverse(pending.nonce));
-    let mut resync = false;
+    let mut resync = None;
+
     for pending in pending {
-        resync |= handle_send_tx_rejection_for_connection(
+        let rejected = handle_send_tx_rejection_for_connection(
             dispatch,
             emitter,
             account_index,
@@ -5325,6 +6273,7 @@ fn handle_send_tx_batch_result(
             Some(&pending.tx_hash),
             None,
         );
+        resync = NonceResync::merge(resync, rejected);
     }
 
     (Vec::new(), resync)
@@ -6536,9 +7485,10 @@ async fn check_unapplied_create(
         return Ok(true);
     }
 
-    if let Some(applied) = context
-        .dispatch
-        .create_applied_at_nonce(probe.nonce, &probe.tx_hash)
+    if let Some(applied) =
+        context
+            .dispatch
+            .create_applied_at_nonce(probe.api_key_index, probe.nonce, &probe.tx_hash)
     {
         let reason = format!(
             "{LIGHTER_CREATE_NOT_APPLIED}: transaction {} superseded at nonce {} by applied order {applied}",
@@ -7143,8 +8093,8 @@ fn handle_send_tx_rejection_for_connection(
     message: &str,
     tx_hash: Option<&str>,
     metadata: Option<&crate::websocket::messages::SendTxResponseMetadata>,
-) -> bool {
-    let needs_nonce_resync = code == Some(LIGHTER_ERROR_CODE_INVALID_NONCE);
+) -> Option<NonceResync> {
+    let invalid_nonce = code == Some(LIGHTER_ERROR_CODE_INVALID_NONCE);
     let failure = venue_rejection_failure(code, message);
 
     let pending = match tx_hash {
@@ -7163,7 +8113,7 @@ fn handle_send_tx_rejection_for_connection(
         log::warn!(
             "Lighter sendTx rejection unattributed (source={source:?} code={code:?}): {message:?}",
         );
-        return needs_nonce_resync;
+        return invalid_nonce.then_some(NonceResync::Unattributed);
     };
 
     if let Some(metadata) = metadata {
@@ -7180,7 +8130,36 @@ fn handle_send_tx_rejection_for_connection(
         lighter_reason_indicates_post_only_rejection(message),
     );
 
-    needs_nonce_resync
+    invalid_nonce.then_some(NonceResync::Key(pending.api_key_index))
+}
+
+/// The API keys whose nonce baseline an invalid-nonce rejection invalidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonceResync {
+    /// The rejected transaction was signed by this key.
+    Key(u8),
+    /// No pending transaction matched the rejection, so every key resyncs.
+    Unattributed,
+}
+
+impl NonceResync {
+    fn covers(self, key: &NonceRefreshRetry) -> bool {
+        match self {
+            Self::Key(api_key_index) => key
+                .credential
+                .as_ref()
+                .is_some_and(|credential| credential.api_key_index() == api_key_index),
+            Self::Unattributed => true,
+        }
+    }
+
+    fn merge(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left, right) {
+            (None, resync) | (resync, None) => resync,
+            (Some(left), Some(right)) if left == right => Some(left),
+            _ => Some(Self::Unattributed),
+        }
+    }
 }
 
 fn reject_pending_sendtx(
@@ -7778,6 +8757,13 @@ impl ExecutionClient for LighterExecutionClient {
         self.http_client
             .verify_ecdsa_api_key(self.credential.as_ref())
             .await?;
+
+        if let Some(maker) = &self.maker_key {
+            self.http_client
+                .verify_ecdsa_api_key(Some(&maker.credential))
+                .await
+                .context("failed to verify the Lighter maker API key")?;
+        }
         self.ensure_instruments_initialized_async().await?;
         self.refresh_nonce().await?;
 
@@ -7844,6 +8830,12 @@ impl ExecutionClient for LighterExecutionClient {
         self.nonce_ready_connection_epoch
             .store(self.ws_client.connection_epoch(), Ordering::Release);
 
+        if let Some(maker) = &self.maker_key {
+            maker
+                .nonce_ready_connection_epoch
+                .store(self.ws_client.connection_epoch(), Ordering::Release);
+        }
+
         let ready = async {
             self.await_account_streams_ready(30.0).await?;
             self.start_scheduled_cancel().await
@@ -7889,6 +8881,7 @@ impl ExecutionClient for LighterExecutionClient {
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let trace = CreateSendTrace::begin(cmd.ts_init.as_u64());
+        self.release_held_pack();
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Lighter execution client cannot submit without credentials")
         })?;
@@ -7937,6 +8930,7 @@ impl ExecutionClient for LighterExecutionClient {
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Lighter execution client cannot submit without credentials")
         })?;
+        self.release_held_pack();
 
         if cmd.order_list.client_order_ids.is_empty() {
             log::debug!("submit_order_list called with empty order list");
@@ -7944,6 +8938,26 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        let pack = match list_pack_tag(cmd.params.as_ref()).and_then(|tag| {
+            if let Some(tag) = &tag {
+                validate_pack(tag, &orders)?;
+            }
+            Ok(tag)
+        }) {
+            Ok(pack) => pack,
+            Err(e) => {
+                let reason = OrderDeniedReason::ValidationFailed {
+                    detail: format!("Lighter submit_order_list failed: {e:#}"),
+                }
+                .to_string();
+
+                for order in orders.iter().filter(|order| !order.is_closed()) {
+                    self.emitter.emit_order_denied(order, &reason);
+                }
+                return Ok(());
+            }
+        };
+
         if orders.iter().any(is_grouped_order) {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
@@ -7966,6 +8980,26 @@ impl ExecutionClient for LighterExecutionClient {
                 }
             }
 
+            return Ok(());
+        }
+
+        // One request is signed by one key: a list must not need both
+        let open = || orders.iter().filter(|order| !order.is_closed());
+
+        if self.maker_key.is_some()
+            && open().any(OrderAny::is_post_only)
+            && open().any(|order| !order.is_post_only())
+        {
+            let reason = OrderDeniedReason::ValidationFailed {
+                detail: "Lighter submit_order_list failed: with a maker key, a list must not mix \
+                         post-only orders with other orders"
+                    .to_string(),
+            }
+            .to_string();
+
+            for order in open() {
+                self.emitter.emit_order_denied(order, &reason);
+            }
             return Ok(());
         }
 
@@ -8009,15 +9043,18 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         let context = self.order_dispatch_context(credential)?;
+        let plans = plans
+            .into_iter()
+            .map(|plan| BatchOrderPlan::Create(Box::new(plan)))
+            .collect();
+
+        if let Some(tag) = pack {
+            self.hold_pack(tag, plans, context);
+            return Ok(());
+        }
+
         self.spawn_task("submit_order_list", async move {
-            context
-                .dispatch_batch_plans(
-                    plans
-                        .into_iter()
-                        .map(|plan| BatchOrderPlan::Create(Box::new(plan)))
-                        .collect(),
-                )
-                .await;
+            context.dispatch_batch_plans(plans).await;
             Ok(())
         });
 
@@ -8025,6 +9062,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.release_held_pack();
         let credential = self
             .credential
             .as_ref()
@@ -8038,6 +9076,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.release_held_pack();
         let credential = self
             .credential
             .as_ref()
@@ -8101,6 +9140,18 @@ impl ExecutionClient for LighterExecutionClient {
                 anyhow::anyhow!("Lighter execution client cannot cancel without credentials")
             })
             .inspect_err(|e| self.deny_cancel_commands(std::slice::from_ref(&cmd), e))?;
+
+        let pack_id = cancel_pack_id(cmd.params.as_ref());
+        if pack_id.is_some_and(|id| self.join_pack(id, &cmd)) {
+            return Ok(());
+        }
+        self.release_held_pack();
+
+        if let Some(id) = pack_id {
+            // Its list has not arrived: this cancel goes alone, and so will the list
+            self.packs.note_released(id);
+        }
+
         if let Some(plans) = self.prepare_oco_cancel_plans(&cmd) {
             let context = self.fanout_dispatch_context(credential).inspect_err(|e| {
                 self.deny_cancel_commands(std::slice::from_ref(&cmd), e);
@@ -8134,6 +9185,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.release_held_pack();
         // Native cancel-all has no side filter, and the local signing schema
         // carries no market restriction, so batch explicit per-order cancellations.
         let cancels: Vec<_> = self
@@ -8160,6 +9212,7 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.release_held_pack();
         self.dispatch_cancel_orders(&cmd.cancels)
     }
 
@@ -13811,6 +14864,7 @@ mod tests {
             tx_hash,
             None,
         )
+        .is_some()
     }
 
     fn trader_id() -> TraderId {
@@ -13843,6 +14897,8 @@ mod tests {
             account_index: Some(TEST_ACCOUNT_INDEX),
             api_key_index: Some(TEST_API_KEY_INDEX),
             private_key: Some(TEST_PRIVATE_KEY.into()),
+            maker_api_key_index: None,
+            maker_private_key: None,
             base_url_http: Some("http://127.0.0.1:1".to_string()),
             base_url_ws: Some("ws://127.0.0.1:1/stream".to_string()),
             proxy_url: None,
@@ -14291,15 +15347,18 @@ mod tests {
                 .register_cancel_command(id, command_id, true)
         );
         let cancel = context
-            .sign_cancel_order(&CancelOrderPlan {
-                command_id: Some(command_id),
-                client_order_id: id,
-                strategy_id: strategy_id(),
-                instrument_id,
-                venue_order_id: Some(VenueOrderId::from("123")),
-                market_index: TEST_MARKET_INDEX,
-                venue_index: 123,
-            })
+            .sign_cancel_order(
+                &CancelOrderPlan {
+                    command_id: Some(command_id),
+                    client_order_id: id,
+                    strategy_id: strategy_id(),
+                    instrument_id,
+                    venue_order_id: Some(VenueOrderId::from("123")),
+                    market_index: TEST_MARKET_INDEX,
+                    venue_index: 123,
+                },
+                None,
+            )
             .unwrap();
         assert_eq!(cancel.nonce, TEST_NEXT_NONCE);
         assert_eq!(client.dispatch.pending_sendtx_len(), 0);
@@ -18297,6 +19356,7 @@ mod tests {
         if !acknowledged {
             client.dispatch.mark_order_submission(
                 &orders[2].client_order_id(),
+                TEST_API_KEY_INDEX,
                 signed.pending.nonce + 1,
                 "tx-test",
             );
@@ -19318,9 +20378,9 @@ mod tests {
             venue_index: 123,
         };
 
-        let first = context.sign_cancel_order(&plan).unwrap();
+        let first = context.sign_cancel_order(&plan, None).unwrap();
         let interleaved = context.build_tx_context().unwrap();
-        let second = context.sign_cancel_order(&plan).unwrap();
+        let second = context.sign_cancel_order(&plan, None).unwrap();
         let first_nonce = first.nonce;
         let second_nonce = second.nonce;
         drop(interleaved);
@@ -19768,7 +20828,7 @@ mod tests {
             &hashes,
             &SendTxResponseMetadata::default(),
         );
-        assert_eq!(resync, resync_expected);
+        assert_eq!(resync.is_some(), resync_expected);
         assert_eq!(acked.len(), acked_count);
         let remaining = client.dispatch.pending_sendtx_len();
         let (repeated, _) = handle_send_tx_batch_result(
@@ -21940,8 +23000,12 @@ mod tests {
                 client_order_index,
             ),
         );
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
     }
 
     fn register_unowned_identity(rig: &DispatcherRig) {
@@ -22323,8 +23387,12 @@ mod tests {
                 .parent_order_id(ClientOrderId::new("TRIGGER-PARENT"))
                 .build();
             rig.dispatch.register_create_identity(&child).unwrap();
-            rig.dispatch
-                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+            rig.dispatch.mark_order_submission(
+                &rig.cloid,
+                TEST_API_KEY_INDEX,
+                TEST_SUBMISSION_NONCE,
+                "tx-test",
+            );
         } else {
             register_identity_for(&rig, OrderType::StopLimit);
         }
@@ -22721,8 +23789,12 @@ mod tests {
         assert!(!rig.dispatch.accepted_was_emitted(&rig.cloid));
         assert!(!rig.dispatch.venue_id_map.contains_key(&rig.cloid));
 
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         dispatch_lighter_order(
             &order,
             &rig.dispatch,
@@ -22808,8 +23880,12 @@ mod tests {
             .price(Price::from("2352.74"))
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &frame,
@@ -23417,8 +24493,12 @@ mod tests {
             .price(Price::from("2352.74"))
             .build();
         rig.dispatch.register_create_identity(&cached).unwrap();
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut raw = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         dispatch_lighter_order(
             &raw,
@@ -25142,9 +26222,12 @@ mod tests {
             .dispatch
             .register_create_identity(&replacement)
             .unwrap();
-        client
-            .dispatch
-            .mark_order_submission(&replacement_id, nonce, &replacement_hash);
+        client.dispatch.mark_order_submission(
+            &replacement_id,
+            TEST_API_KEY_INDEX,
+            nonce,
+            &replacement_hash,
+        );
         assert!(client.dispatch.observe_create_submission(
             &replacement_id,
             replacement_index,
@@ -26395,18 +27478,21 @@ mod tests {
             assert_eq!(queue[0].nonce, 20);
         }
 
-        assert!(!handle_send_tx_rejection_for_connection(
-            &client.dispatch,
-            &client.emitter,
-            None,
-            4,
-            UnixNanos::from(1_000_000_100),
-            SendTxRejectionSource::Ack,
-            Some(21702),
-            "invalid price",
-            Some("same-hash"),
-            None,
-        ));
+        assert!(
+            handle_send_tx_rejection_for_connection(
+                &client.dispatch,
+                &client.emitter,
+                None,
+                4,
+                UnixNanos::from(1_000_000_100),
+                SendTxRejectionSource::Ack,
+                Some(21702),
+                "invalid price",
+                Some("same-hash"),
+                None,
+            )
+            .is_none()
+        );
         assert_eq!(client.dispatch.pending_sendtx_len(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -27796,8 +28882,8 @@ mod tests {
             venue_index: 123,
         };
 
-        let first = context.sign_cancel_order(&plan).unwrap();
-        let second = context.sign_cancel_order(&plan).unwrap();
+        let first = context.sign_cancel_order(&plan, None).unwrap();
+        let second = context.sign_cancel_order(&plan, None).unwrap();
         let (explicit, batch) = if explicit_enqueued {
             (first, second)
         } else {
@@ -28661,8 +29747,12 @@ mod tests {
             .reduce_only(true)
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Pending);
         frame.initial_base_amount = Decimal::ZERO;
         frame.remaining_base_amount = Decimal::ZERO;
@@ -28803,8 +29893,12 @@ mod tests {
             .price(Price::from("100.00"))
             .build();
         rig.dispatch.register_create_identity(&parent).unwrap();
-        rig.dispatch
-            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &parent_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut parent_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         parent_frame.order_index = 562_947_905_631_053;
         parent_frame.order_id = parent_frame.order_index.to_string();
@@ -28853,8 +29947,12 @@ mod tests {
             .reduce_only(true)
             .build();
         rig.dispatch.register_create_identity(&child).unwrap();
-        rig.dispatch
-            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &child_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut child_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         child_frame.initial_base_amount = Decimal::from_str("0.0400").unwrap();
         child_frame.remaining_base_amount = child_frame.initial_base_amount;
@@ -28903,8 +30001,12 @@ mod tests {
             .time_in_force(TimeInForce::Ioc)
             .build();
         rig.dispatch.register_create_identity(&extra).unwrap();
-        rig.dispatch
-            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &extra_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE + 1,
+            "tx-test",
+        );
         let mut extra_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         extra_frame.order_index += 5;
         extra_frame.order_id = extra_frame.order_index.to_string();
@@ -29899,8 +31001,12 @@ mod tests {
             .price(Price::from("2352.74"))
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -32539,9 +33645,12 @@ mod tests {
         let mut factory = test_order_factory();
         let cached = test_limit_order(&mut factory, instrument, id.as_str());
         let index = client.dispatch.register_create_identity(&cached).unwrap();
-        client
-            .dispatch
-            .mark_order_submission(&id, TEST_SUBMISSION_NONCE, "tx-test");
+        client.dispatch.mark_order_submission(
+            &id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         cache_accepted_order(&cache, cached, venue, Some(client_id()));
         client.dispatch.mark_accepted_emitted(id);
         let mut order = reconciliation_raw_order(index, venue, LighterOrderStatus::Canceled);
@@ -33709,8 +34818,12 @@ mod tests {
             .price(Price::from("2352.74"))
             .build();
         let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap();
-        rig.dispatch
-            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1, "tx-test");
+        rig.dispatch.mark_order_submission(
+            &sell_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE + 1,
+            "tx-test",
+        );
         cache
             .borrow_mut()
             .add_order(sell_order, None, Some(client_id()), false)
@@ -34480,7 +35593,7 @@ mod tests {
             let index = client.dispatch.register_create_identity(&later).unwrap();
             client
                 .dispatch
-                .mark_order_submission(&later_id, 21, "tx-test");
+                .mark_order_submission(&later_id, TEST_API_KEY_INDEX, 21, "tx-test");
             assert_eq!(
                 client
                     .dispatch
@@ -35283,7 +36396,7 @@ mod tests {
         let index = client.dispatch.register_create_identity(&order).unwrap();
         client
             .dispatch
-            .mark_order_submission(&rig.cloid, 11, "tx-test");
+            .mark_order_submission(&rig.cloid, TEST_API_KEY_INDEX, 11, "tx-test");
         enqueue_modify(&client, rig.instrument_id, rig.cloid, target, 13);
         let pending = client.dispatch.pop_pending_sendtx_head().unwrap();
         frame.client_order_index = index;
@@ -35439,7 +36552,7 @@ mod tests {
         if first_live {
             client
                 .dispatch
-                .mark_order_submission(&rig.cloid, 11, "tx-test");
+                .mark_order_submission(&rig.cloid, TEST_API_KEY_INDEX, 11, "tx-test");
             dispatch_lighter_trade(
                 &trade,
                 &client.dispatch,
