@@ -29,8 +29,9 @@
 //!
 //! Each operation holds the key's map entry guard while accessing its issued nonce and baseline.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
+use ahash::AHashMap;
 use dashmap::{DashMap, mapref::one::RefMut};
 use thiserror::Error;
 
@@ -89,6 +90,7 @@ pub struct NonceManager {
     skip_window: u32,
     states: DashMap<(i64, u8), AccountNonce>,
     released: tokio::sync::Notify,
+    waiting_cancels: parking_lot::Mutex<WaitingCancels>,
 }
 
 impl NonceManager {
@@ -99,13 +101,60 @@ impl NonceManager {
             skip_window,
             states: DashMap::new(),
             released: tokio::sync::Notify::new(),
+            waiting_cancels: parking_lot::Mutex::new(WaitingCancels::default()),
         }
     }
 
     /// Completes after any key's window may have gained room: an acknowledgement, a rollback,
-    /// or a refresh. Enable it before checking the window so a release cannot be missed.
+    /// a refresh, or a waiting cancel leaving its queue. Enable it before checking the window so
+    /// a release cannot be missed.
     pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
         self.released.notified()
+    }
+
+    /// Queues a cancel that found its key's window full. Until the returned turn is dropped,
+    /// every allocation of the key yields to it except those of earlier waiting cancels.
+    pub(crate) fn queue_cancel(
+        self: &Arc<Self>,
+        account_index: i64,
+        api_key_index: u8,
+    ) -> CancelTurn {
+        let key = (account_index, api_key_index);
+        let mut waiting = self.waiting_cancels.lock();
+        let ticket = waiting.next_ticket;
+        waiting.next_ticket += 1;
+        waiting.queues.entry(key).or_default().push_back(ticket);
+        CancelTurn {
+            manager: Arc::clone(self),
+            key,
+            ticket,
+        }
+    }
+
+    /// Whether an allocation of the key must leave its slot to a waiting cancel: true while any
+    /// cancel waits, except for the first waiting cancel's own `turn`.
+    pub(crate) fn yields_to_waiting_cancels(
+        &self,
+        account_index: i64,
+        api_key_index: u8,
+        turn: Option<&CancelTurn>,
+    ) -> bool {
+        let key = (account_index, api_key_index);
+        self.waiting_cancels
+            .lock()
+            .queues
+            .get(&key)
+            .and_then(VecDeque::front)
+            .is_some_and(|&first| turn.is_none_or(|turn| turn.key != key || turn.ticket != first))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_cancel_count(&self, account_index: i64, api_key_index: u8) -> usize {
+        self.waiting_cancels
+            .lock()
+            .queues
+            .get(&(account_index, api_key_index))
+            .map_or(0, VecDeque::len)
     }
 
     /// Configured outstanding-allocation bound.
@@ -350,6 +399,38 @@ impl Default for NonceManager {
     }
 }
 
+/// Cancels waiting for their key's window, per key in arrival order.
+#[derive(Debug, Default)]
+struct WaitingCancels {
+    next_ticket: u64,
+    queues: AHashMap<(i64, u8), VecDeque<u64>>,
+}
+
+/// A cancel's place among the cancels waiting for its key's window. Dropping it leaves the queue
+/// and wakes the waiters, so the next cancel takes its turn.
+#[derive(Debug)]
+pub(crate) struct CancelTurn {
+    manager: Arc<NonceManager>,
+    key: (i64, u8),
+    ticket: u64,
+}
+
+impl Drop for CancelTurn {
+    fn drop(&mut self) {
+        {
+            let mut waiting = self.manager.waiting_cancels.lock();
+            if let Some(queue) = waiting.queues.get_mut(&self.key) {
+                queue.retain(|&ticket| ticket != self.ticket);
+
+                if queue.is_empty() {
+                    waiting.queues.remove(&self.key);
+                }
+            }
+        }
+        self.manager.released.notify_waiters();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NonceAllocation {
     pub(crate) nonce: i64,
@@ -526,6 +607,33 @@ mod tests {
             .await
             .expect("an acknowledgement releases waiters");
         assert_eq!(mgr.next_nonce(ACCOUNT, API_KEY), Ok(issued + 1));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn waiting_cancels_go_first_in_arrival_order() {
+        let mgr = Arc::new(NonceManager::new(1));
+        let first = mgr.queue_cancel(ACCOUNT, API_KEY);
+        let second = mgr.queue_cancel(ACCOUNT, API_KEY);
+
+        assert!(mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY, None));
+        assert!(!mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY, Some(&first)));
+        assert!(mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY, Some(&second)));
+        assert!(!mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY + 1, None));
+
+        let released = mgr.released();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(1), released)
+            .await
+            .expect("a cancel leaving the queue releases waiters");
+        assert!(!mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY, Some(&second)));
+        assert_eq!(mgr.waiting_cancel_count(ACCOUNT, API_KEY), 1);
+
+        drop(second);
+        assert!(!mgr.yields_to_waiting_cancels(ACCOUNT, API_KEY, None));
+        assert_eq!(mgr.waiting_cancel_count(ACCOUNT, API_KEY), 0);
     }
 
     #[rstest]

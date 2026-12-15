@@ -114,9 +114,9 @@ use ustr::Ustr;
 
 use super::{
     ACKED_ORDER_PROBE_ATTEMPTS, AckedOrderProbe, AckedOrderProbeContext, DEFAULT_TX_EXPIRY_MS,
-    NONCE_CONNECTION_EPOCH_UNAVAILABLE, NonceResync, PackTag, UNAPPLIED_CREATE_EXPIRY_MARGIN_MS,
-    check_unapplied_create, handle_send_tx_ack_for_connection, list_pack_tag,
-    run_acked_action_probe, run_order_probe, unapplied_create_deadline,
+    NONCE_CONNECTION_EPOCH_UNAVAILABLE, NonceResync, PackReleaseCounts, PackTag,
+    UNAPPLIED_CREATE_EXPIRY_MARGIN_MS, check_unapplied_create, handle_send_tx_ack_for_connection,
+    list_pack_tag, run_acked_action_probe, run_order_probe, unapplied_create_deadline,
 };
 use crate::{
     common::{
@@ -16433,10 +16433,17 @@ async fn test_invalid_pack_denies_its_list(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pack_cancel_before_its_list_goes_alone_and_list_is_not_held() {
     let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    let mut config = build_maker_config(addr);
+    config.sendtx_quota_per_min = Some(1);
+    config.cancel_quota_per_min = Some(1);
+    let (mut client, mut rx, cache) = build_client_with(config);
     client.connect().await.expect("connect");
+    let send_bucket =
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
+            .expect("free send request");
 
-    // A list denied or delayed by the RiskEngine has not reached the client: its cancel goes alone
+    // A list denied or delayed by the RiskEngine has not reached the client: its cancel goes
+    // alone at once, as a plain cancel in the cancel bucket, with the send bucket full
     let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510301");
     client
         .cancel_order(cancel_command_for(&old, old_venue, Some("P-LATE")))
@@ -16444,6 +16451,11 @@ async fn test_pack_cancel_before_its_list_goes_alone_and_list_is_not_held() {
     assert!(client.packs.held.lock().is_none());
     await_send_tx_count(&state, 1).await;
     assert_eq!(send_tx_type(&state.send_txs().await[0]), 15);
+    assert!(
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, true).is_none()
+    );
+    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
+    drop(send_bucket);
 
     // When the list arrives after its cancels went, it is sent at once
     let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
@@ -16751,25 +16763,38 @@ fn post_only_quotes(prefix: &str, count: usize) -> Vec<OrderAny> {
         .collect()
 }
 
-// Each API key counts its own nonces. A maker quote applied at nonce N says nothing about a
-// main-key IOC lost at the main key's nonce N.
+// Each API key counts its own nonces. A create applied at one key's nonce N says nothing about an
+// unanswered create at the other key's nonce N, in either direction.
 #[rstest]
+#[case::lost_main_take(false)]
+#[case::lost_maker_quote(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce() {
+async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce(
+    #[case] lost_on_maker: bool,
+) {
     // Both keys read the same venue nonce, so their numbers coincide
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
     client.connect().await.expect("connect");
     let first_epoch = client.ws_client.connection_epoch();
+    let (lost_key, applied_key) = if lost_on_maker {
+        (MAKER_API_KEY_INDEX, TEST_API_KEY_INDEX)
+    } else {
+        (TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX)
+    };
 
-    // The venue resets the connection before answering the IOC, and never finds it
+    // The venue resets the connection before answering the create, and never finds it
     state.tx_responses.lock().await.extend(std::iter::repeat_n(
         json!({"code":21500,"message":"transaction not found"}),
         ACKED_ORDER_PROBE_ATTEMPTS,
     ));
     *state.next_send_tx_ack.lock().await = Some(Value::Null);
     state.close_after_next_frame.store(true, Ordering::Release);
-    let lost = make_take("O-LOST-TAKE");
+    let lost = if lost_on_maker {
+        make_quote("O-LOST-QUOTE", eth_perp_id(), OrderSide::Buy, "2300.00")
+    } else {
+        make_take("O-LOST-TAKE")
+    };
     let lost_id = lost.client_order_id();
     cache_order(&cache, lost.clone());
     client.submit_order(submit_command(&lost)).unwrap();
@@ -16782,26 +16807,38 @@ async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce(
 
     let lost_info = send_tx_info(&state.send_txs().await[0]);
     let lost_index = lost_info["ClientOrderIndex"].as_i64().unwrap();
-    assert_eq!(lost_info["ApiKeyIndex"], TEST_API_KEY_INDEX);
+    assert_eq!(lost_info["ApiKeyIndex"], lost_key);
     assert_eq!(lost_info["Nonce"], TEST_NEXT_NONCE);
 
-    // The maker key applies a quote at the same nonce number
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2361.31");
-    let quote_id = quote.client_order_id();
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
+    // The other key applies a resting order at the same nonce number
+    let applied = if lost_on_maker {
+        make_limit_order(
+            "O-APPLIED-REST",
+            OrderSide::Sell,
+            Quantity::from("0.0050"),
+            Price::from("2400.00"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        )
+    } else {
+        make_quote("O-APPLIED-QUOTE", eth_perp_id(), OrderSide::Buy, "2361.31")
+    };
+    let applied_id = applied.client_order_id();
+    cache_order(&cache, applied.clone());
+    client.submit_order(submit_command(&applied)).unwrap();
     await_send_tx_count(&state, 2).await;
-    let quote_info = send_tx_info(&state.send_txs().await[1]);
-    assert_eq!(quote_info["ApiKeyIndex"], MAKER_API_KEY_INDEX);
-    assert_eq!(quote_info["Nonce"], TEST_NEXT_NONCE);
-    let quote_index = quote_info["ClientOrderIndex"].as_i64().unwrap();
+    let applied_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(applied_info["ApiKeyIndex"], applied_key);
+    assert_eq!(applied_info["Nonce"], TEST_NEXT_NONCE);
+    let applied_index = applied_info["ClientOrderIndex"].as_i64().unwrap();
     state.push_frame(&json!({
         "type": "update/account_all_orders",
         "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
         "orders": {"0": [account_all_orders_open_entry(
-            quote_index,
+            applied_index,
             "281476929510901",
-            &quote_index.to_string(),
+            &applied_index.to_string(),
             TEST_NEXT_NONCE,
         )]},
     }));
@@ -16809,13 +16846,13 @@ async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce(
         next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
             event,
             ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
-                if accepted.client_order_id == quote_id
+                if accepted.client_order_id == applied_id
         ))
         .await
         .is_some()
     );
 
-    // The settlement check runs every second; nothing proves the IOC was not applied
+    // The settlement check runs every second; nothing proves the lost create was not applied
     let rejected = next_event_matching(
         &mut rx,
         Duration::from_secs(3),
@@ -16924,32 +16961,80 @@ async fn test_second_pack_in_one_round_trip_denies_creates_and_waits_cancels() {
     client.disconnect().await.unwrap();
 }
 
-#[rstest]
-#[case::acknowledged(true)]
-#[case::session_stopped(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_lone_cancel_waits_for_a_full_nonce_window(#[case] acknowledged: bool) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let queries = state.next_nonce_queries.lock().await.len();
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511101");
-
-    // Sixteen maker transactions await acknowledgement
+/// Fills the maker key's nonce window with sixteen unanswered transactions: a list of fifteen
+/// quotes, then one quote.
+async fn fill_maker_nonce_window(
+    client: &LighterExecutionClient,
+    state: &TestServerState,
+    cache: &Rc<RefCell<Cache>>,
+) {
+    let sent = state.send_txs().await.len();
     let quotes = post_only_quotes("O-INFLIGHT", 15);
     for order in &quotes {
-        cache_order(&cache, order.clone());
+        cache_order(cache, order.clone());
     }
     *state.next_send_tx_ack.lock().await = Some(Value::Null);
     client
         .submit_order_list(submit_order_list_command(&quotes, "OL-INFLIGHT"))
         .unwrap();
-    await_send_tx_count(&state, 1).await;
+    await_send_tx_count(state, sent + 1).await;
     let last = make_quote("O-INFLIGHT-LAST", eth_perp_id(), OrderSide::Buy, "2300.00");
-    cache_order(&cache, last.clone());
+    cache_order(cache, last.clone());
     *state.next_send_tx_ack.lock().await = Some(Value::Null);
     client.submit_order(submit_command(&last)).unwrap();
-    await_send_tx_count(&state, 2).await;
+    await_send_tx_count(state, sent + 2).await;
+}
+
+/// The first transaction of a `sendTx` or `sendTxBatch` frame.
+fn first_tx_info(frame: &Value) -> Value {
+    if frame["type"] == "jsonapi/sendtxbatch" {
+        batch_tx_infos(frame).swap_remove(0)
+    } else {
+        send_tx_info(frame)
+    }
+}
+
+async fn await_nonce_window_denial(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &OrderAny,
+) {
+    assert!(
+        next_event_matching(rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Denied(denied))
+                if denied.client_order_id == order.client_order_id()
+                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
+        ))
+        .await
+        .is_some(),
+        "missing LIGHTER_NONCE_WINDOW denial for {}",
+        order.client_order_id(),
+    );
+}
+
+#[rstest]
+#[case::acknowledged(true, false)]
+#[case::session_stopped(false, false)]
+#[case::acknowledged_with_cancel_bucket(true, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lone_cancel_waits_for_a_full_nonce_window(
+    #[case] acknowledged: bool,
+    #[case] cancel_bucket: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    if cancel_bucket {
+        config.sendtx_quota_per_min = Some(60);
+        config.cancel_quota_per_min = Some(60);
+    }
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    assert_eq!(client.tx_rate_limiter.separate_cancels(), cancel_bucket);
+    let queries = state.next_nonce_queries.lock().await.len();
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511101");
+
+    // Sixteen maker transactions await acknowledgement
+    fill_maker_nonce_window(&client, &state, &cache).await;
 
     let cancel = cancel_command_for(&old, old_venue, None);
     let command_id = cancel.command_id;
@@ -17052,6 +17137,296 @@ async fn test_order_on_a_full_nonce_window_is_denied_at_once() {
         [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
     );
     assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+    client.disconnect().await.unwrap();
+}
+
+async fn await_waiting_cancels(client: &LighterExecutionClient, count: usize) {
+    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
+    wait_until_async(
+        || {
+            let nonce_manager = Arc::clone(&nonce_manager);
+            async move {
+                nonce_manager.waiting_cancel_count(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX)
+                    == count
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+// Replacing quote A: while A's cancel waits for the window, no later create of its key takes a
+// freed slot before it, so a new quote never rests beside A
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_waiting_cancel_takes_freed_slots_before_later_creates() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
+    let (quote_a, quote_a_venue) =
+        cache_working_quote(&cache, "O-QUOTE-A", eth_perp_id(), "281476929511301");
+    fill_maker_nonce_window(&client, &state, &cache).await;
+
+    // An earlier cancel of the key waits first; holding its turn here keeps the freed window
+    // observable before A's cancel runs
+    let earlier = nonce_manager.queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX);
+
+    // Pack P2 replaces quote A: its cancel waits and its create is denied
+    let quote_b = make_quote("O-QUOTE-B", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, quote_b.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_b), "P-2", 1))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&quote_a, quote_a_venue, Some("P-2")))
+        .unwrap();
+    await_nonce_window_denial(&mut rx, &quote_b).await;
+    await_waiting_cancels(&client, 2).await;
+
+    // An acknowledgement frees the window. Pack P3 has no cancel, quote A being pending cancel;
+    // its create is denied while cancels wait, and so is a single quote
+    nonce_manager
+        .ack_success(
+            TEST_ACCOUNT_INDEX as i64,
+            MAKER_API_KEY_INDEX,
+            MAKER_NEXT_NONCE + 14,
+        )
+        .unwrap();
+    let quote_c = make_quote("O-QUOTE-C", eth_perp_id(), OrderSide::Buy, "2302.00");
+    let quote_d = make_quote("O-QUOTE-D", eth_perp_id(), OrderSide::Buy, "2303.00");
+    cache_order(&cache, quote_c.clone());
+    cache_order(&cache, quote_d.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_c), "P-3", 0))
+        .unwrap();
+    await_nonce_window_denial(&mut rx, &quote_c).await;
+    client.submit_order(submit_command(&quote_d)).unwrap();
+    await_nonce_window_denial(&mut rx, &quote_d).await;
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    // A's cancel takes the first freed nonce, and the next quote follows it
+    drop(earlier);
+    await_send_tx_count(&state, 3).await;
+    let cancel_frame = state.send_txs().await[2].clone();
+    assert_eq!(
+        frame_transactions(&cancel_frame),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
+    );
+    assert_eq!(
+        first_tx_info(&cancel_frame)["Index"],
+        281_476_929_511_301_i64
+    );
+    await_waiting_cancels(&client, 0).await;
+
+    let quote_e = make_quote("O-QUOTE-E", eth_perp_id(), OrderSide::Buy, "2304.00");
+    cache_order(&cache, quote_e.clone());
+    client.submit_order(submit_command(&quote_e)).unwrap();
+    await_send_tx_count(&state, 4).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[3]),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_waiting_cancels_go_out_in_arrival_order() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let targets: Vec<_> = (0..3)
+        .map(|index| {
+            cache_working_quote(
+                &cache,
+                &format!("O-OLD-{index}"),
+                eth_perp_id(),
+                &format!("28147692951140{index}"),
+            )
+        })
+        .collect();
+    fill_maker_nonce_window(&client, &state, &cache).await;
+
+    for (index, (order, venue_order_id)) in targets.iter().enumerate() {
+        client
+            .cancel_order(cancel_command_for(order, *venue_order_id, None))
+            .unwrap();
+        await_waiting_cancels(&client, index + 1).await;
+    }
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    let inflight = state.send_txs().await[0].clone();
+    state.push_frame(&batch_ack(&state, &inflight));
+    await_send_tx_count(&state, 5).await;
+
+    let sent: Vec<_> = state.send_txs().await[2..]
+        .iter()
+        .map(|frame| {
+            (
+                frame_transactions(frame),
+                first_tx_info(frame)["Index"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)],
+                281_476_929_511_400
+            ),
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)],
+                281_476_929_511_401
+            ),
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 18)],
+                281_476_929_511_402
+            ),
+        ]
+    );
+    await_waiting_cancels(&client, 0).await;
+
+    let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
+    })
+    .await;
+    assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_cancel_waits_for_a_full_nonce_window_without_a_send_request() {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    config.sendtx_quota_per_min = Some(3);
+    config.cancel_quota_per_min = Some(3);
+    let (mut client, _rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    // Sixteen main-key transactions await acknowledgement, in two of the three send requests
+    let rests: Vec<_> = (0..15)
+        .map(|index| {
+            make_limit_order(
+                &format!("O-REST-{index}"),
+                OrderSide::Sell,
+                Quantity::from("0.0050"),
+                Price::from("2400.00"),
+                TimeInForce::Gtc,
+                false,
+                false,
+            )
+        })
+        .collect();
+
+    for order in &rests {
+        cache_order(&cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(submit_order_list_command(&rests, "OL-RESTS"))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+    let rest = make_limit_order(
+        "O-REST-LAST",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, rest.clone());
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client.submit_order(submit_command(&rest)).unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    {
+        let cancel_all = client.cancel_all_orders_account();
+        tokio::pin!(cancel_all);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut cancel_all)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.send_txs().await.len(), 2);
+
+        // It waits without holding the last send request
+        let free = crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
+            .expect("the waiting cancel-all holds no send request");
+        drop(free);
+
+        let inflight = state.send_txs().await[0].clone();
+        state.push_frame(&batch_ack(&state, &inflight));
+        cancel_all.await.unwrap();
+    }
+
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[2]),
+        [(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 16)]
+    );
+    assert!(
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false).is_none()
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::full_window(true)]
+#[case::cancel_waiting(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_without_a_nonce_slot_is_denied_at_once(#[case] full_window: bool) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let (quote, venue_order_id) =
+        cache_working_quote(&cache, "O-QUOTE", eth_perp_id(), "281476929511501");
+    let _waiting = if full_window {
+        fill_maker_nonce_window(&client, &state, &cache).await;
+        None
+    } else {
+        Some(
+            client
+                .dispatch
+                .nonce_manager
+                .queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX),
+        )
+    };
+    let sent = state.send_txs().await.len();
+
+    let command_id = UUID4::new();
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            quote.client_order_id(),
+            Some(venue_order_id),
+            Some(quote.quantity()),
+            Some(Price::from("2299.00")),
+            None,
+            command_id,
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))
+                if denied.client_order_id == quote.client_order_id()
+                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
+        ))
+        .await
+        .is_some()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.send_txs().await.len(), sent);
     client.disconnect().await.unwrap();
 }
 

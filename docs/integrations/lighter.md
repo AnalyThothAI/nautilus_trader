@@ -915,9 +915,11 @@ and runs the same commands.
 
 - **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in total, deny
   the list with `VALIDATION_FAILED`. A cancel naming an order the pack already cancels is denied.
-- **A lone cancel never waits.** A tagged cancel with no waiting list goes out at once, for example
-  when the RiskEngine denied or delayed the list. A list that arrives after its cancels went is sent
-  at once. The adapter remembers the last 64 such pack IDs, so IDs must not be reused.
+- **A cancel without its list goes alone.** A tagged cancel whose list is not waiting goes out at
+  once as a plain cancel, for example when the RiskEngine denied or delayed the list. Like any
+  cancel, it waits only when its key's [nonce window](#nonce-allocation-and-transaction-admission) is
+  full. A list that arrives after its cancels went is sent at once. The adapter remembers the last 64
+  such pack IDs, so IDs must not be reused.
 - **A pack's cancels wait for the pack.** A list waits only for its declared cancels, and cancels that
   joined it wait with it. One callback's commands enter the node's trading-command queue together and
   in order, but the node handles timer events and queued execution events before trading commands,
@@ -929,12 +931,13 @@ and runs the same commands.
   or a lone cancel signs in its own handler, so it can take a lower maker nonce and reach the venue
   before the released pack.
 - **Account-wide cancellation.** An immediate account-wide cancel-all (`cancel_all_orders_account`)
-  first denies a waiting pack's creates with `OrderDenied`, so no new quote lands after it; the pack's
-  cancels still go out. Arming or revoking scheduled cancellation leaves the pack waiting.
+  first denies a waiting pack's creates with `OrderDenied`, so the waiting pack adds no quote after
+  it; the pack's cancels still go out. A pack released earlier but not yet sent can still land after
+  the cancel-all. Arming or revoking scheduled cancellation leaves the pack waiting.
 - **Capacity.** With a separate cancel bucket and no free `sendTx` request, the creates are denied
   with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket. With the maker
   key's [nonce window](#nonce-allocation-and-transaction-admission) full, creates that do not fit are
-  denied with `LIGHTER_NONCE_WINDOW` and cancels wait for the next acknowledgement.
+  denied with `LIGHTER_NONCE_WINDOW` and cancels wait for the window.
 - **Shutdown.** A pack still waiting when the session stops is denied: `OrderDenied` for its creates,
   `OrderCancelDenied` for its cancels.
 
@@ -944,8 +947,9 @@ split a pack into more requests.
 
 The client logs pack releases by cause (`complete`, `deadline`, `other_command`, `account_cancel`,
 `session_stop`) at most once a minute and at session stop. The line is a warning when packs were
-released at the deadline since the previous line, which means a strategy declared more cancels than
-it sent.
+released at the deadline since the previous line: their declared cancels were not sent, or reached
+the adapter after the deadline, for example when the node handled other work between the list and
+its cancels.
 
 #### Nonce allocation and transaction admission
 
@@ -959,7 +963,15 @@ written on the current connection less than 10 seconds ago and awaiting a reply)
 
 - A create or modify that does not fit is denied at once with `LIGHTER_NONCE_WINDOW`, whether single,
   in a list, or in a pack. It is never sent later at an old price; the strategy decides again.
-- A cancel, including an account-wide cancel-all, waits for the key's next acknowledgement instead.
+- A cancel, including an account-wide cancel-all, waits instead, and waiting cancels take freed
+  slots first, in arrival order. While any cancel of a key waits, every other transaction signed by
+  that key (create, modify, or leverage update) is denied with `LIGHTER_NONCE_WINDOW`, so a new
+  quote never takes the slot of an earlier cancel. A cancel-all gives back its `sendTx` request while
+  it waits.
+- A nonce refresh after a reconnect or a resync wakes waiting cancels, possibly before their key is
+  ready again. A waiting cancel that finds its key not ready retries on the batch backoff (one second,
+  doubling up to 30 seconds) and keeps its place; the key's other transactions stay denied until it
+  is signed.
 
 A full window with nothing in flight means acknowledgements stopped: the adapter reads `nextNonce` under
 the key's submission gate, single commands are denied, and batch commands retry. Work still waiting when

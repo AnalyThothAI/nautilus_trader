@@ -150,7 +150,7 @@ use crate::{
     },
     signing::{
         auth_token::build_auth_token_for,
-        nonce::{NonceAllocation, NonceError, NonceManager},
+        nonce::{CancelTurn, NonceAllocation, NonceError, NonceManager},
         tx::{
             ApproveIntegratorTxInfo, CancelAllOrdersTxInfo, CancelOrderTxInfo,
             CreateGroupedOrdersTxInfo, CreateOrderTxInfo, L2TxAttributes, ModifyOrderTxInfo,
@@ -2037,7 +2037,8 @@ impl LighterExecutionClient {
         Ok(value)
     }
 
-    // Reserves a nonce of the configured key with the index of `credential`
+    // Reserves a nonce of the configured key with the index of `credential`, for a transaction
+    // other than a cancel
     fn build_tx_context(&self, credential: &Credential) -> anyhow::Result<ReservedTxContext> {
         let key = self.signing_key(credential);
         let credential = key.credential;
@@ -2054,6 +2055,17 @@ impl LighterExecutionClient {
                 && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
+
+        if self.dispatch.nonce_manager.yields_to_waiting_cancels(
+            credential.account_index(),
+            credential.api_key_index(),
+            None,
+        ) {
+            return Err(NonceWindowFull::CancelsWaiting {
+                api_key_index: credential.api_key_index(),
+            }
+            .into());
+        }
 
         let send_reservation = match self.tx_send_sequencer.reserve(
             credential.account_index(),
@@ -2075,7 +2087,7 @@ impl LighterExecutionClient {
                     self.clock.get_time_ns(),
                 ) =>
             {
-                return Err(NonceWindowFull {
+                return Err(NonceWindowFull::InFlight {
                     api_key_index: credential.api_key_index(),
                     outstanding,
                 }
@@ -2453,13 +2465,13 @@ impl LighterExecutionClient {
                     permit = reserve_tx_quota(&context.tx_rate_limiter, true) => permit,
                 };
 
-                match context.sign_cancel_order(&plan) {
+                match context.sign_cancel_order(&plan, None) {
                     Ok(prepared) => {
                         context
                             .send_cancel_order(prepared, emit_cancel_rejected, Some(permit))
                             .await;
                     }
-                    // Flow control: wait for the key's next acknowledgement, never deny
+                    // Flow control: wait for the key's window in arrival order, never deny
                     Err(e) if is_nonce_window_full(&e) => {
                         drop(permit);
                         context
@@ -2478,25 +2490,25 @@ impl LighterExecutionClient {
             });
             return;
         }
-        let prepared = match context.sign_cancel_order(&plan) {
+        let prepared = match context.sign_cancel_order(&plan, None) {
             Ok(prepared) => prepared,
-            // Flow control: wait for the key's next acknowledgement, never deny
+            // Flow control: wait for the key's window in arrival order, never deny. Registered
+            // and sent as on the immediate path below.
             Err(e) if is_nonce_window_full(&e) => {
-                if self.dispatch.register_cancel_command(
+                self.dispatch.register_cancel_command(
                     cmd.client_order_id,
                     cmd.command_id,
                     emit_cancel_rejected,
-                ) {
-                    self.spawn_task("cancel_order", async move {
-                        context
-                            .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
-                                plan,
-                                emit_cancel_rejected,
-                            )])
-                            .await;
-                        Ok(())
-                    });
-                }
+                );
+                self.spawn_task("cancel_order", async move {
+                    context
+                        .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
+                            plan,
+                            emit_cancel_rejected,
+                        )])
+                        .await;
+                    Ok(())
+                });
                 return;
             }
             Err(e) => {
@@ -3703,17 +3715,21 @@ const SESSION_STOPPED: &str = "Lighter execution session stopped";
 const ACCOUNT_CANCEL: &str = "Lighter account-wide cancellation withdrew the pack";
 
 /// Denial reason for a create or modify that finds its key's nonce window full of transactions
-/// awaiting acknowledgement. The strategy decides again; nothing is sent later on its behalf.
+/// awaiting acknowledgement, or cancels waiting for it. The strategy decides again; nothing is
+/// sent later on its behalf.
 const NONCE_WINDOW: &str = "LIGHTER_NONCE_WINDOW";
 
-/// A key's nonce window is full of transactions still in flight: flow control, not a fault.
+/// A key's nonce window has no slot for this transaction: flow control, not a fault.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "{NONCE_WINDOW}: API key {api_key_index} has {outstanding} transactions awaiting acknowledgement"
-)]
-struct NonceWindowFull {
-    api_key_index: u8,
-    outstanding: u32,
+enum NonceWindowFull {
+    /// Every slot holds a transaction still in flight.
+    #[error(
+        "{NONCE_WINDOW}: API key {api_key_index} has {outstanding} transactions awaiting acknowledgement"
+    )]
+    InFlight { api_key_index: u8, outstanding: u32 },
+    /// Cancels wait for the window, and freed slots go to them first, in arrival order.
+    #[error("{NONCE_WINDOW}: API key {api_key_index} has cancels waiting for its nonce window")]
+    CancelsWaiting { api_key_index: u8 },
 }
 
 fn is_nonce_window_full(error: &anyhow::Error) -> bool {
@@ -4052,7 +4068,10 @@ impl PackReleases {
         );
 
         if short {
-            log::warn!("{message}; packs declared more cancels than their strategy sent");
+            log::warn!(
+                "{message}; packs reached their deadline short of their declared cancels, \
+                 because cancels were not sent or arrived later than the deadline"
+            );
         } else {
             log::info!("{message}");
         }
@@ -4449,38 +4468,55 @@ impl FanoutDispatchContext {
         cancellation: CancellationToken,
     ) -> anyhow::Result<String> {
         let require_execution = renewal.is_some();
-        let permit = if self.tx_rate_limiter.separate_cancels() {
-            Some(tokio::select! {
-                biased;
-                () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
-                permit = reserve_tx_quota(&self.tx_rate_limiter, false) => permit,
-            })
-        } else {
-            None
-        };
         let credential = &self.credential;
         let signer = credential.tx_signer()?;
-        let ReservedTxContext {
-            context,
-            mut send_reservation,
-        } = loop {
+        // Place among the main key's cancels waiting for its window
+        let mut turn: Option<CancelTurn> = None;
+        let (
+            permit,
+            ReservedTxContext {
+                context,
+                mut send_reservation,
+            },
+        ) = loop {
+            let permit = if self.tx_rate_limiter.separate_cancels() {
+                Some(tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
+                    permit = reserve_tx_quota(&self.tx_rate_limiter, false) => permit,
+                })
+            } else {
+                None
+            };
+
             // Registered before the attempt so a release during it is not missed
             let released = self.dispatch.nonce_manager.released();
             tokio::pin!(released);
             released.as_mut().enable();
 
-            match self.build_tx_context() {
-                Ok(reserved) => break reserved,
-                // Flow control: a cancellation waits for the key's next acknowledgement
-                Err(e) if is_nonce_window_full(&e) => tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
-                    () = released => {}
-                    () = tokio::time::sleep(BATCH_ACK_TIMEOUT) => return Err(e),
-                },
+            match self.build_cancel_tx_context(self.main_key(), turn.as_ref()) {
+                Ok(reserved) => break (permit, reserved),
+                // Flow control: a cancellation waits for the key's window like any cancel,
+                // without holding a send request meanwhile
+                Err(e) if is_nonce_window_full(&e) => {
+                    drop(permit);
+                    turn.get_or_insert_with(|| {
+                        self.dispatch
+                            .nonce_manager
+                            .queue_cancel(credential.account_index(), credential.api_key_index())
+                    });
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => anyhow::bail!("Lighter cancellation stopped"),
+                        () = released => {}
+                        () = tokio::time::sleep(BATCH_ACK_TIMEOUT) => return Err(e),
+                    }
+                }
                 Err(e) => return Err(e),
             }
         };
+        // Its nonce is below any later transaction of the key
+        drop(turn);
 
         let mut rollback_guard = TxDispatchGuard::new(
             self.dispatch.clone(),
@@ -4705,6 +4741,9 @@ impl FanoutDispatchContext {
         let split = self.tx_rate_limiter.separate_cancels();
         let stopped = self.pending_tasks.cancellation_token();
         let is_cancel = |plan: &&BatchOrderPlan| matches!(plan, BatchOrderPlan::Cancel(..));
+        // Place among the cancels waiting for the cancel key's window, held while one of this
+        // task's cancels waits or retries
+        let mut turn: Option<CancelTurn> = None;
 
         for (index, chunk) in plans.chunks(LIGHTER_MAX_BATCH_TX).enumerate() {
             let mut kept: Vec<&BatchOrderPlan> = chunk.iter().collect();
@@ -4774,12 +4813,12 @@ impl FanoutDispatchContext {
                         (split || mixed).then(|| self.tx_send_sequencer.allocation.lock());
 
                     while let Some(plan) = remaining.first() {
-                        match self.sign_batch_plan(plan) {
+                        match self.sign_batch_plan(plan, turn.as_ref()) {
                             Ok(prepared) => {
                                 batch.push(prepared);
                                 retry_delay = NONCE_REFRESH_RETRY_INITIAL_DELAY;
                             }
-                            // Flow control: a cancel waits for the key's next acknowledgement
+                            // Flow control: a cancel waits for the key's window in arrival order
                             Err(e) if is_nonce_window_full(&e) && is_cancel(plan) => {
                                 window_full = true;
                                 break;
@@ -4810,6 +4849,18 @@ impl FanoutDispatchContext {
                     let cancels = remaining.iter().copied().filter(is_cancel).collect();
                     kept = cancels;
                     remaining = kept.as_slice();
+
+                    if turn.is_none() {
+                        let key = self.maker_signing_key().credential;
+                        turn = Some(
+                            self.dispatch
+                                .nonce_manager
+                                .queue_cancel(key.account_index(), key.api_key_index()),
+                        );
+                    }
+                } else if !remaining.iter().any(is_cancel) {
+                    // Signed cancels hold nonces below any later create of the key
+                    turn = None;
                 }
 
                 self.send_batch(batch, permit).await;
@@ -4826,6 +4877,8 @@ impl FanoutDispatchContext {
                         () = tokio::time::sleep(BATCH_ACK_TIMEOUT) => true,
                     }
                 } else {
+                    // A nonce refresh can wake a waiting cancel before its key is ready again:
+                    // it then retries on this backoff, keeping its turn
                     let resumed = tokio::select! {
                         biased;
                         () = stopped.cancelled() => false,
@@ -4864,7 +4917,11 @@ impl FanoutDispatchContext {
         }
     }
 
-    fn sign_batch_plan(&self, plan: &BatchOrderPlan) -> anyhow::Result<PreparedBatchTx> {
+    fn sign_batch_plan(
+        &self,
+        plan: &BatchOrderPlan,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<PreparedBatchTx> {
         match plan {
             BatchOrderPlan::Create(plan) => self.sign_create_order(plan).map(PreparedBatchTx::from),
             BatchOrderPlan::CreateGroup(plan) => self.sign_create_group(plan),
@@ -4876,7 +4933,7 @@ impl FanoutDispatchContext {
                     .map(PreparedBatchTx::from)
             }
             BatchOrderPlan::Cancel(plan, emit) => self
-                .sign_cancel_order(plan)
+                .sign_cancel_order(plan, turn)
                 .map(|prepared| PreparedBatchTx::from((prepared, *emit))),
         }
     }
@@ -4955,7 +5012,18 @@ impl FanoutDispatchContext {
         self.build_key_tx_context(self.main_key())
     }
 
+    /// Reserves a nonce of `key` for a transaction other than a cancel.
     fn build_key_tx_context(&self, key: SigningKey<'_>) -> anyhow::Result<ReservedTxContext> {
+        self.build_cancel_tx_context(key, None)
+    }
+
+    /// Reserves a nonce of `key`. While cancels wait for the key's window, only the first of
+    /// them, by its `turn`, may take a slot: a create freed a slot never lands before them.
+    fn build_cancel_tx_context(
+        &self,
+        key: SigningKey<'_>,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<ReservedTxContext> {
         let credential = key.credential;
         let connection_epoch = self.ws_client.connection_epoch();
         anyhow::ensure!(
@@ -4972,6 +5040,17 @@ impl FanoutDispatchContext {
                 && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
+
+        if self.dispatch.nonce_manager.yields_to_waiting_cancels(
+            credential.account_index(),
+            credential.api_key_index(),
+            turn,
+        ) {
+            return Err(NonceWindowFull::CancelsWaiting {
+                api_key_index: credential.api_key_index(),
+            }
+            .into());
+        }
 
         let send_reservation = match self.tx_send_sequencer.reserve(
             credential.account_index(),
@@ -4993,7 +5072,7 @@ impl FanoutDispatchContext {
                     self.clock.get_time_ns(),
                 ) =>
             {
-                return Err(NonceWindowFull {
+                return Err(NonceWindowFull::InFlight {
                     api_key_index: credential.api_key_index(),
                     outstanding,
                 }
@@ -5340,7 +5419,12 @@ impl FanoutDispatchContext {
         })
     }
 
-    fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
+    /// Signs a cancel; `turn` is its place among cancels waiting for the key's window, if any.
+    fn sign_cancel_order(
+        &self,
+        plan: &CancelOrderPlan,
+        turn: Option<&CancelTurn>,
+    ) -> anyhow::Result<PreparedCancelOrder> {
         let key = self.maker_signing_key();
         let signer = key.credential.tx_signer()?;
         let split = self.tx_rate_limiter.separate_cancels();
@@ -5355,7 +5439,7 @@ impl FanoutDispatchContext {
         let ReservedTxContext {
             context,
             send_reservation,
-        } = self.build_key_tx_context(key)?;
+        } = self.build_cancel_tx_context(key, turn)?;
 
         let nonce = context.nonce;
         let api_key_index = context.api_key_index;
@@ -5454,12 +5538,12 @@ impl FanoutDispatchContext {
 
         while !batch.is_empty() {
             // Other commands can allocate nonces concurrently. Only consecutive
-            // nonces from one connection can share a venue batch. Every batch is
-            // signed by one key: lists needing both keys are denied up front.
+            // nonces of one key from one connection can share a venue batch.
             let count = batch
                 .windows(2)
                 .position(|pair| {
-                    pair[1].pending.nonce != pair[0].pending.nonce + 1
+                    pair[1].pending.api_key_index != pair[0].pending.api_key_index
+                        || pair[1].pending.nonce != pair[0].pending.nonce + 1
                         || pair[1].send_reservation.connection_epoch
                             != pair[0].send_reservation.connection_epoch
                 })
@@ -15263,15 +15347,18 @@ mod tests {
                 .register_cancel_command(id, command_id, true)
         );
         let cancel = context
-            .sign_cancel_order(&CancelOrderPlan {
-                command_id: Some(command_id),
-                client_order_id: id,
-                strategy_id: strategy_id(),
-                instrument_id,
-                venue_order_id: Some(VenueOrderId::from("123")),
-                market_index: TEST_MARKET_INDEX,
-                venue_index: 123,
-            })
+            .sign_cancel_order(
+                &CancelOrderPlan {
+                    command_id: Some(command_id),
+                    client_order_id: id,
+                    strategy_id: strategy_id(),
+                    instrument_id,
+                    venue_order_id: Some(VenueOrderId::from("123")),
+                    market_index: TEST_MARKET_INDEX,
+                    venue_index: 123,
+                },
+                None,
+            )
             .unwrap();
         assert_eq!(cancel.nonce, TEST_NEXT_NONCE);
         assert_eq!(client.dispatch.pending_sendtx_len(), 0);
@@ -20291,9 +20378,9 @@ mod tests {
             venue_index: 123,
         };
 
-        let first = context.sign_cancel_order(&plan).unwrap();
+        let first = context.sign_cancel_order(&plan, None).unwrap();
         let interleaved = context.build_tx_context().unwrap();
-        let second = context.sign_cancel_order(&plan).unwrap();
+        let second = context.sign_cancel_order(&plan, None).unwrap();
         let first_nonce = first.nonce;
         let second_nonce = second.nonce;
         drop(interleaved);
@@ -28795,8 +28882,8 @@ mod tests {
             venue_index: 123,
         };
 
-        let first = context.sign_cancel_order(&plan).unwrap();
-        let second = context.sign_cancel_order(&plan).unwrap();
+        let first = context.sign_cancel_order(&plan, None).unwrap();
+        let second = context.sign_cancel_order(&plan, None).unwrap();
         let (explicit, batch) = if explicit_enqueued {
             (first, second)
         } else {
