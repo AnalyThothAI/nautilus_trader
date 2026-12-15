@@ -157,10 +157,6 @@ async fn send_book_gap_frames(
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Test Server State
-// ------------------------------------------------------------------------------------------------
-
 #[derive(Clone, Default)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
@@ -199,10 +195,6 @@ impl TestServerState {
         self.subscription_events.lock().await.clear();
     }
 }
-
-// ------------------------------------------------------------------------------------------------
-// Mock WebSocket Handler
-// ------------------------------------------------------------------------------------------------
 
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
@@ -276,7 +268,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
                             for channel in channels {
                                 if let Some(channel_str) = channel.as_str() {
-                                    let should_fail = fail_list.contains(&channel_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == channel_str);
 
                                     state
                                         .subscription_events
@@ -600,7 +593,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
                             for channel in channels {
                                 if let Some(channel_str) = channel.as_str() {
-                                    let should_fail = fail_list.contains(&channel_str.to_string());
+                                    let should_fail =
+                                        fail_list.iter().any(|i: &String| i == channel_str);
 
                                     state
                                         .subscription_events

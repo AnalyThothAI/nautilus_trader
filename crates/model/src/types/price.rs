@@ -83,10 +83,6 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// PriceRaw
-// -----------------------------------------------------------------------------
-
 // Use 128-bit integers when either `high-precision` or `defi` features are enabled. This is
 // required for the extended 18-decimal wei precision used in DeFi contexts.
 
@@ -95,8 +91,6 @@ pub type PriceRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type PriceRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw price integer value.
 ///
@@ -128,10 +122,6 @@ pub const PRICE_UNDEF: PriceRaw = PriceRaw::MAX;
 /// The sentinel value for an error or invalid price.
 pub const PRICE_ERROR: PriceRaw = PriceRaw::MIN;
 
-// -----------------------------------------------------------------------------
-// PRICE_MAX
-// -----------------------------------------------------------------------------
-
 /// The maximum valid price value that can be represented.
 #[cfg(feature = "high-precision")]
 pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
@@ -140,10 +130,6 @@ pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
 /// The maximum valid price value that can be represented.
 pub const PRICE_MAX: f64 = 9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-// PRICE_MIN
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
@@ -151,8 +137,6 @@ pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
 
 /// The sentinel `Price` representing an error, returned by C FFI functions that
 /// cannot signal errors through `Option` or `Result`.
@@ -2227,8 +2211,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with Add when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_add` agrees with `Add` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_add_matches_spec(
             a in price_value_strategy(),
@@ -2245,8 +2229,8 @@ mod property_tests {
             prop_assert_eq!(p_a.checked_add(p_b), expected);
         }
 
-        /// Property: checked_sub agrees with Sub when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_sub` agrees with `Sub` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_sub_matches_spec(
             a in price_value_strategy(),
@@ -2265,7 +2249,7 @@ mod property_tests {
     }
 
     proptest! {
-        /// Property: as_decimal scale always matches precision
+        /// Property: `as_decimal` scale always matches precision
         #[rstest]
         fn prop_price_as_decimal_preserves_precision(
             (precision, raw) in valid_precision_raw_strategy()
@@ -2276,7 +2260,7 @@ mod property_tests {
             prop_assert_eq!(decimal.scale(), u32::from(precision));
         }
 
-        /// Property: as_decimal and Display produce the same string
+        /// Property: `as_decimal` and `Display` produce the same string
         #[rstest]
         fn prop_price_as_decimal_matches_display(
             value in price_value_strategy().prop_filter("Reasonable values", |&x| x.abs() < 1e6),
@@ -2289,7 +2273,7 @@ mod property_tests {
             prop_assert_eq!(display_str, decimal_str);
         }
 
-        /// Property: from_decimal roundtrip preserves exact value
+        /// Property: `from_decimal` roundtrip preserves exact value
         #[rstest]
         fn prop_price_from_decimal_roundtrip(
             (precision, raw) in valid_precision_raw_strategy()
