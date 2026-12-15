@@ -108,8 +108,8 @@ use crate::{
     common::{
         consts::{
             DISCONNECT_TIMEOUT, LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE,
-            LIGHTER_MAX_BATCH_TX, LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_PARAM,
-            SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
+            LIGHTER_MAX_BATCH_TX, LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_LISTS_PARAM,
+            LIGHTER_PACK_PARAM, SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::{Credential, resolve_maker_credential, scrub_auth},
@@ -2669,13 +2669,49 @@ impl LighterExecutionClient {
     fn release_held_pack(&self) {
         let pack = self.packs.held.lock().take();
         if let Some(pack) = pack {
-            self.packs.releases.record(PackRelease::Command);
+            self.packs.record_release(&pack, PackRelease::Command);
             log::debug!(
-                "Releasing Lighter pack {} with {} of {} declared cancels before another command",
+                "Releasing Lighter pack {} with {} of {} declared lists and {} of {} declared \
+                 cancels before another command",
                 pack.id,
+                pack.lists_received,
+                pack.lists_expected,
                 pack.cancels_received,
                 pack.cancels_expected,
             );
+            self.spawn_pack(pack);
+        }
+    }
+
+    /// Whether a list may join or open a pack: a list joining the held pack with its ID must
+    /// match the pack's declared counts and fit its batch with the lists already held.
+    fn check_pack_list(&self, tag: &PackTag, orders: usize) -> anyhow::Result<()> {
+        self.packs
+            .held
+            .lock()
+            .as_ref()
+            .filter(|pack| pack.id == tag.id)
+            .map_or(Ok(()), |pack| pack.check_join(tag, orders))
+    }
+
+    /// Counts a denied list of a pack as arrived, so the pack does not wait for it: the held
+    /// pack sends once its other lists and cancels are in, and a pack already released forgets
+    /// one late list.
+    fn count_denied_pack_list(&self, tag: &PackTag) {
+        let mut held = self.packs.held.lock();
+        let Some(pack) = held.as_mut().filter(|pack| pack.id == tag.id) else {
+            drop(held);
+            let _ = self.packs.take_released(tag);
+            return;
+        };
+
+        pack.lists_received = (pack.lists_received + 1).min(pack.lists_expected);
+
+        if pack.is_complete()
+            && let Some(pack) = held.take()
+        {
+            drop(held);
+            self.packs.record_release(&pack, PackRelease::Complete);
             self.spawn_pack(pack);
         }
     }
@@ -2688,18 +2724,55 @@ impl LighterExecutionClient {
         });
     }
 
-    /// Holds a tagged list until its declared cancels arrive, or dispatches it at once.
+    /// Adds a tagged list to the held pack with its ID, or holds it as a new pack until its
+    /// declared lists and cancels arrive, or dispatches it at once. A list of the held pack was
+    /// checked by [`Self::check_pack_list`].
     fn hold_pack(
         &self,
         tag: PackTag,
+        orders: usize,
         creates: Vec<BatchOrderPlan>,
         context: FanoutDispatchContext,
     ) {
-        let late = self.packs.take_released(&tag.id);
+        {
+            let mut held = self.packs.held.lock();
+            if let Some(pack) = held.as_mut().filter(|pack| pack.id == tag.id) {
+                pack.lists_received += 1;
+                pack.orders += orders;
+                pack.creates.extend(creates);
+
+                if pack.is_complete()
+                    && let Some(pack) = held.take()
+                {
+                    drop(held);
+                    self.packs.record_release(&pack, PackRelease::Complete);
+                    self.spawn_pack(pack);
+                }
+                return;
+            }
+        }
+
+        // Its pack went out without it, at the deadline or before another command
+        let late = self.packs.take_released(&tag);
+        if late == Some(LateList::Withdraw) {
+            log::warn!(
+                "Lighter pack {} list arrived after an account-wide cancellation withdrew the pack",
+                tag.id
+            );
+
+            for plan in &creates {
+                context.reject_batch_plan(plan, ACCOUNT_CANCEL);
+            }
+            return;
+        }
+
         let generation = self.packs.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let pack = HeldPack {
             id: tag.id,
             generation,
+            lists_expected: tag.lists,
+            lists_received: 1,
+            orders,
             cancels_expected: tag.cancels,
             cancels_received: 0,
             cancels: Vec::new(),
@@ -2707,14 +2780,14 @@ impl LighterExecutionClient {
             context,
         };
 
-        if late {
+        if late.is_some() {
             log::warn!(
-                "Lighter pack {} arrived after its cancels; sending its orders alone",
+                "Lighter pack {} list arrived after the pack went out; sending its orders alone",
                 pack.id
             );
         }
 
-        if late || pack.cancels_expected == 0 {
+        if late.is_some() || pack.is_complete() {
             self.spawn_pack(pack);
             return;
         }
@@ -2722,6 +2795,7 @@ impl LighterExecutionClient {
         *self.packs.held.lock() = Some(pack);
 
         let held = Arc::clone(&self.packs.held);
+        let released = Arc::clone(&self.packs.released);
         let releases = Arc::clone(&self.packs.releases);
         self.spawn_task("release_pack", async move {
             tokio::time::sleep(PACK_RELEASE_TIMEOUT).await;
@@ -2738,11 +2812,14 @@ impl LighterExecutionClient {
             };
 
             if let Some(pack) = pack {
-                releases.record(PackRelease::Deadline);
+                record_pack_release(&releases, &released, &pack, PackRelease::Deadline);
                 log::debug!(
-                    "Lighter pack {} released after {}ms with {} of {} declared cancels",
+                    "Lighter pack {} released after {}ms with {} of {} declared lists and {} of \
+                     {} declared cancels",
                     pack.id,
                     PACK_RELEASE_TIMEOUT.as_millis(),
+                    pack.lists_received,
+                    pack.lists_expected,
                     pack.cancels_received,
                     pack.cancels_expected,
                 );
@@ -2755,11 +2832,15 @@ impl LighterExecutionClient {
 
     /// Adds a tagged cancel to the held pack with its ID.
     ///
-    /// Returns `false` when no such pack is held, or for an OCO cancel, which also cancels its
-    /// peer and keeps its own path.
+    /// Returns `false` when no such pack is held, for a cancel beyond the pack's declared
+    /// cancels, or for an OCO cancel, which also cancels its peer and keeps its own path.
+    /// Within its declared cancels a pack fits one batch: every list was checked with them.
     fn join_pack(&self, pack_id: &str, cmd: &CancelOrder) -> bool {
         let mut held = self.packs.held.lock();
-        let Some(pack) = held.as_mut().filter(|pack| pack.id == pack_id) else {
+        let Some(pack) = held
+            .as_mut()
+            .filter(|pack| pack.id == pack_id && pack.cancels_received < pack.cancels_expected)
+        else {
             return false;
         };
 
@@ -2794,25 +2875,25 @@ impl LighterExecutionClient {
             }
         }
 
-        if pack.cancels_received >= pack.cancels_expected
+        if pack.is_complete()
             && let Some(pack) = held.take()
         {
             drop(held);
-            self.packs.releases.record(PackRelease::Complete);
+            self.packs.record_release(&pack, PackRelease::Complete);
             self.spawn_pack(pack);
         }
         true
     }
 
-    /// Keeps a held pack's quotes from landing after an account-wide cancellation: its creates
-    /// are denied, and its cancels go out on their own.
+    /// Keeps a held pack's quotes from landing after an account-wide cancellation: the creates
+    /// of every list held are denied, and its cancels go out on their own.
     fn withdraw_held_pack_creates(&self) {
         let pack = self.packs.held.lock().take();
         let Some(pack) = pack else {
             return;
         };
 
-        self.packs.releases.record(PackRelease::AccountCancel);
+        self.packs.record_release(&pack, PackRelease::AccountCancel);
         let (context, plans) = pack.into_dispatch();
         let (cancels, creates): (Vec<_>, Vec<_>) = plans
             .into_iter()
@@ -2830,11 +2911,12 @@ impl LighterExecutionClient {
         }
     }
 
-    /// Refuses a held pack's transactions when the session stops before they are signed.
+    /// Refuses a held pack's transactions, of every list held, when the session stops before
+    /// they are signed.
     fn deny_held_pack(&self) {
         let pack = self.packs.held.lock().take();
         if let Some(pack) = pack {
-            self.packs.releases.record(PackRelease::Stopped);
+            self.packs.record_release(&pack, PackRelease::Stopped);
             let (context, plans) = pack.into_dispatch();
             for plan in &plans {
                 context.reject_batch_plan(plan, SESSION_STOPPED);
@@ -3891,21 +3973,25 @@ struct SigningKey<'a> {
     recovery_inflight: &'a Arc<AtomicBool>,
 }
 
-/// A pack declared by a `SubmitOrderList`'s parameters.
+/// A pack declared by a `SubmitOrderList`'s parameters. Every list of the pack declares the
+/// same `lists` and `cancels`.
 #[derive(Debug, PartialEq, Eq)]
 struct PackTag {
     id: String,
     cancels: usize,
+    lists: usize,
 }
 
 /// Reads a list's pack tag. A malformed tag denies the list.
 fn list_pack_tag(params: Option<&Params>) -> anyhow::Result<Option<PackTag>> {
     let id = params.and_then(|params| params.get(LIGHTER_PACK_PARAM));
     let cancels = params.and_then(|params| params.get(LIGHTER_PACK_CANCELS_PARAM));
+    let lists = params.and_then(|params| params.get(LIGHTER_PACK_LISTS_PARAM));
     let Some(id) = id else {
         anyhow::ensure!(
-            cancels.is_none(),
-            "Lighter {LIGHTER_PACK_CANCELS_PARAM} requires {LIGHTER_PACK_PARAM}"
+            cancels.is_none() && lists.is_none(),
+            "Lighter {LIGHTER_PACK_CANCELS_PARAM} and {LIGHTER_PACK_LISTS_PARAM} require \
+             {LIGHTER_PACK_PARAM}"
         );
         return Ok(None);
     };
@@ -3914,19 +4000,32 @@ fn list_pack_tag(params: Option<&Params>) -> anyhow::Result<Option<PackTag>> {
         .as_str()
         .filter(|id| !id.is_empty())
         .with_context(|| format!("Lighter {LIGHTER_PACK_PARAM} must be a non-empty string"))?;
+    let count =
+        |value: &serde_json::Value| value.as_u64().and_then(|count| usize::try_from(count).ok());
     let cancels = match cancels {
-        Some(value) => value
-            .as_u64()
-            .and_then(|count| usize::try_from(count).ok())
-            .with_context(|| {
-                format!("Lighter {LIGHTER_PACK_CANCELS_PARAM} must be an unsigned integer")
-            })?,
+        Some(value) => count(value).with_context(|| {
+            format!("Lighter {LIGHTER_PACK_CANCELS_PARAM} must be an unsigned integer")
+        })?,
         None => 0,
     };
+    let lists = match lists {
+        Some(value) => count(value).filter(|&lists| lists > 0).with_context(|| {
+            format!("Lighter {LIGHTER_PACK_LISTS_PARAM} must be a positive integer")
+        })?,
+        None => 1,
+    };
+    // Every list has an order, so a pack of more lists could never complete. One list is
+    // checked with its orders.
+    anyhow::ensure!(
+        lists == 1 || lists.saturating_add(cancels) <= LIGHTER_MAX_BATCH_TX,
+        "Lighter pack {id} of {lists} lists and {cancels} cancels exceeds \
+         {LIGHTER_MAX_BATCH_TX} transactions",
+    );
 
     Ok(Some(PackTag {
         id: id.to_string(),
         cancels,
+        lists,
     }))
 }
 
@@ -3963,14 +4062,14 @@ fn cancel_pack_id(params: Option<&Params>) -> Option<&str> {
     id
 }
 
-/// How long a held pack waits for declared cancels that have not arrived.
+/// How long a held pack waits for declared lists and cancels that have not arrived.
 ///
-/// A strategy callback enqueues the cancels right behind their list, and the node delivers them
-/// in the same burst, well inside this bound. It only releases a pack that declared more cancels
-/// than its strategy sent.
+/// A strategy callback enqueues a pack's lists and cancels together, and the node delivers them
+/// in the same burst, well inside this bound. It only releases a pack missing a list the
+/// risk engine denied or delayed, or a cancel its strategy did not send.
 const PACK_RELEASE_TIMEOUT: Duration = Duration::from_millis(20);
 
-/// Pack IDs remembered after their cancels went out before the list arrived.
+/// Pack IDs remembered after the pack went out without some of its lists.
 const RELEASED_PACK_IDS: usize = 64;
 
 /// Packs of cancels and post-only creates that travel as one `sendTxBatch`.
@@ -3978,8 +4077,27 @@ const RELEASED_PACK_IDS: usize = 64;
 struct PackState {
     held: Arc<Mutex<Option<HeldPack>>>,
     generation: AtomicU64,
-    released: Mutex<VecDeque<String>>,
+    released: Arc<Mutex<VecDeque<ReleasedPack>>>,
     releases: Arc<PackReleases>,
+}
+
+/// A pack that went out, or whose cancels went out, before all its lists arrived.
+#[derive(Debug)]
+struct ReleasedPack {
+    id: String,
+    /// Lists still to arrive, unknown when a cancel went out before any list.
+    lists: Option<usize>,
+    /// An account-wide cancellation withdrew the pack's creates.
+    withdrawn: bool,
+}
+
+/// What becomes of a list that arrives after its pack went out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateList {
+    /// Its orders go out alone, at once.
+    Send,
+    /// An account-wide cancellation withdrew its pack: its orders are denied too.
+    Withdraw,
 }
 
 impl Debug for PackState {
@@ -3995,9 +4113,9 @@ impl Debug for PackState {
 /// Why a held pack stopped waiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackRelease {
-    /// All declared cancels arrived.
+    /// All declared lists and cancels arrived.
     Complete,
-    /// The deadline passed with declared cancels missing.
+    /// The deadline passed with declared lists or cancels missing.
     Deadline,
     /// Another command that sends a transaction arrived first.
     Command,
@@ -4034,7 +4152,7 @@ struct PackReleaseLog {
 
 impl PackReleases {
     /// Counts a release and logs the totals at most once per interval. The line is a warning
-    /// when packs were released short of their declared cancels since the previous line.
+    /// when packs were released at their deadline since the previous line.
     fn record(&self, release: PackRelease) {
         let mut log = self.inner.lock();
         let counts = &mut log.counts;
@@ -4069,8 +4187,8 @@ impl PackReleases {
 
         if short {
             log::warn!(
-                "{message}; packs reached their deadline short of their declared cancels, \
-                 because cancels were not sent or arrived later than the deadline"
+                "{message}; packs reached their deadline short of their declared lists or \
+                 cancels, because those were denied, not sent, or arrived after the deadline"
             );
         } else {
             log::info!("{message}");
@@ -4083,32 +4201,91 @@ impl PackReleases {
 }
 
 impl PackState {
-    /// Remembers a pack whose cancel went out without its list.
+    /// Remembers a pack whose cancel went out without its lists.
     fn note_released(&self, id: &str) {
-        let mut released = self.released.lock();
-        if !released.iter().any(|known| known == id) {
-            if released.len() == RELEASED_PACK_IDS {
-                released.pop_front();
-            }
-            released.push_back(id.to_string());
-        }
+        remember_released(&self.released, id, None, false);
     }
 
-    /// Returns `true` once for a pack whose cancels already went out.
-    fn take_released(&self, id: &str) -> bool {
+    /// Returns what becomes of a list of a pack that already went out without it, or `None` for
+    /// a list of no such pack. The pack is forgotten once its last list has arrived.
+    fn take_released(&self, tag: &PackTag) -> Option<LateList> {
         let mut released = self.released.lock();
-        let Some(index) = released.iter().position(|known| known == id) else {
-            return false;
-        };
-        released.remove(index);
-        true
+        let index = released.iter().position(|pack| pack.id == tag.id)?;
+        let withdrawn = released[index].withdrawn;
+        let remaining = released[index].lists.unwrap_or(tag.lists).saturating_sub(1);
+
+        if remaining == 0 {
+            released.remove(index);
+        } else {
+            released[index].lists = Some(remaining);
+        }
+
+        Some(if withdrawn {
+            LateList::Withdraw
+        } else {
+            LateList::Send
+        })
+    }
+
+    /// Counts why a held pack stopped waiting, and remembers lists still to arrive so they go
+    /// out alone.
+    fn record_release(&self, pack: &HeldPack, release: PackRelease) {
+        record_pack_release(&self.releases, &self.released, pack, release);
     }
 }
 
-/// A list waiting for the cancels its strategy sent right behind it.
+fn record_pack_release(
+    releases: &PackReleases,
+    released: &Mutex<VecDeque<ReleasedPack>>,
+    pack: &HeldPack,
+    release: PackRelease,
+) {
+    releases.record(release);
+    let missing = pack.lists_expected.saturating_sub(pack.lists_received);
+    if missing > 0 {
+        remember_released(
+            released,
+            &pack.id,
+            Some(missing),
+            release == PackRelease::AccountCancel,
+        );
+    }
+}
+
+/// Remembers a pack that went out before all its lists arrived. An entry already present keeps
+/// a known count of lists still to arrive, and stays withdrawn once withdrawn.
+fn remember_released(
+    released: &Mutex<VecDeque<ReleasedPack>>,
+    id: &str,
+    lists: Option<usize>,
+    withdrawn: bool,
+) {
+    let mut released = released.lock();
+    if let Some(known) = released.iter_mut().find(|pack| pack.id == id) {
+        known.lists = known.lists.or(lists);
+        known.withdrawn |= withdrawn;
+        return;
+    }
+
+    if released.len() == RELEASED_PACK_IDS {
+        released.pop_front();
+    }
+    released.push_back(ReleasedPack {
+        id: id.to_string(),
+        lists,
+        withdrawn,
+    });
+}
+
+/// A pack's lists waiting for the rest of its lists and the cancels its strategy sent right
+/// behind them.
 struct HeldPack {
     id: String,
     generation: u64,
+    lists_expected: usize,
+    lists_received: usize,
+    /// Orders of the lists received, counted against the batch size with the declared cancels.
+    orders: usize,
     cancels_expected: usize,
     cancels_received: usize,
     cancels: Vec<BatchOrderPlan>,
@@ -4117,6 +4294,37 @@ struct HeldPack {
 }
 
 impl HeldPack {
+    fn is_complete(&self) -> bool {
+        self.lists_received >= self.lists_expected && self.cancels_received >= self.cancels_expected
+    }
+
+    /// Whether a list with `tag` and `orders` orders may join this pack.
+    fn check_join(&self, tag: &PackTag, orders: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            tag.lists == self.lists_expected && tag.cancels == self.cancels_expected,
+            "Lighter pack {} list declares {} lists and {} cancels, the held pack {} lists and {} cancels",
+            self.id,
+            tag.lists,
+            tag.cancels,
+            self.lists_expected,
+            self.cancels_expected,
+        );
+        anyhow::ensure!(
+            self.lists_received < self.lists_expected,
+            "Lighter pack {} already has its {} declared lists",
+            self.id,
+            self.lists_expected,
+        );
+        let total = self.orders.saturating_add(orders);
+        anyhow::ensure!(
+            total.saturating_add(self.cancels_expected) <= LIGHTER_MAX_BATCH_TX,
+            "Lighter pack {} of {total} orders and {} cancels exceeds {LIGHTER_MAX_BATCH_TX} transactions",
+            self.id,
+            self.cancels_expected,
+        );
+        Ok(())
+    }
+
     /// Cancels go first, so an old quote leaves before its replacement arrives.
     fn into_dispatch(self) -> (FanoutDispatchContext, Vec<BatchOrderPlan>) {
         let mut plans = self.cancels;
@@ -8930,7 +9138,19 @@ impl ExecutionClient for LighterExecutionClient {
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Lighter execution client cannot submit without credentials")
         })?;
-        self.release_held_pack();
+        let tag = list_pack_tag(cmd.params.as_ref());
+
+        // A list of the held pack joins it; any other list releases it first
+        let joins_held = matches!(&tag, Ok(Some(tag)) if self
+            .packs
+            .held
+            .lock()
+            .as_ref()
+            .is_some_and(|pack| pack.id == tag.id));
+
+        if !joins_held {
+            self.release_held_pack();
+        }
 
         if cmd.order_list.client_order_ids.is_empty() {
             log::debug!("submit_order_list called with empty order list");
@@ -8938,25 +9158,34 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
-        let pack = match list_pack_tag(cmd.params.as_ref()).and_then(|tag| {
-            if let Some(tag) = &tag {
-                validate_pack(tag, &orders)?;
+        let order_count = orders.len();
+        let deny_list = |e: &anyhow::Error| {
+            let reason = OrderDeniedReason::ValidationFailed {
+                detail: format!("Lighter submit_order_list failed: {e:#}"),
             }
-            Ok(tag)
-        }) {
+            .to_string();
+
+            for order in orders.iter().filter(|order| !order.is_closed()) {
+                self.emitter.emit_order_denied(order, &reason);
+            }
+        };
+        let pack = match tag {
             Ok(pack) => pack,
             Err(e) => {
-                let reason = OrderDeniedReason::ValidationFailed {
-                    detail: format!("Lighter submit_order_list failed: {e:#}"),
-                }
-                .to_string();
-
-                for order in orders.iter().filter(|order| !order.is_closed()) {
-                    self.emitter.emit_order_denied(order, &reason);
-                }
+                deny_list(&e);
                 return Ok(());
             }
         };
+
+        if let Some(tag) = &pack
+            && let Err(e) =
+                validate_pack(tag, &orders).and_then(|()| self.check_pack_list(tag, order_count))
+        {
+            deny_list(&e);
+            // A denied list of the pack still arrived: the pack does not wait for it
+            self.count_denied_pack_list(tag);
+            return Ok(());
+        }
 
         if orders.iter().any(is_grouped_order) {
             let result = self
@@ -9034,7 +9263,8 @@ impl ExecutionClient for LighterExecutionClient {
             }
         }
 
-        if plans.is_empty() {
+        // A list of a pack of several lists still arrives, so the pack does not wait for it
+        if plans.is_empty() && pack.as_ref().is_none_or(|tag| tag.lists == 1) {
             log::warn!(
                 "Lighter submit_order_list: no supported orders to dispatch for {}",
                 cmd.order_list.id,
@@ -9049,7 +9279,7 @@ impl ExecutionClient for LighterExecutionClient {
             .collect();
 
         if let Some(tag) = pack {
-            self.hold_pack(tag, plans, context);
+            self.hold_pack(tag, order_count, plans, context);
             return Ok(());
         }
 
@@ -9148,7 +9378,8 @@ impl ExecutionClient for LighterExecutionClient {
         self.release_held_pack();
 
         if let Some(id) = pack_id {
-            // Its list has not arrived: this cancel goes alone, and so will the list
+            // Its lists have not arrived, or its pack has all its declared cancels: this cancel
+            // goes alone, and so will lists still to come
             self.packs.note_released(id);
         }
 

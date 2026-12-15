@@ -102,15 +102,22 @@ pub const LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL: &str =
 /// Maximum batch size for `sendTxBatch` on the WebSocket transport.
 pub const LIGHTER_MAX_BATCH_TX: usize = 15;
 
-/// Command parameter that joins a `SubmitOrderList` and `CancelOrder` commands into one pack.
+/// Command parameter that joins `SubmitOrderList` and `CancelOrder` commands into one pack.
 ///
 /// A pack's cancels and creates travel as one `sendTxBatch`, cancels first. The value is a
 /// non-empty string unique to the pack.
 pub const LIGHTER_PACK_PARAM: &str = "lighter_pack";
 
 /// `SubmitOrderList` parameter: how many `CancelOrder` commands with the same
-/// [`LIGHTER_PACK_PARAM`] the strategy sends right after the list.
+/// [`LIGHTER_PACK_PARAM`] the strategy sends right after the pack's lists.
 pub const LIGHTER_PACK_CANCELS_PARAM: &str = "lighter_pack_cancels";
+
+/// `SubmitOrderList` parameter: how many lists with the same [`LIGHTER_PACK_PARAM`] form the
+/// pack, at least one; absent means one.
+///
+/// Every list of a pack carries the same value and the same [`LIGHTER_PACK_CANCELS_PARAM`]. One
+/// list per instrument keeps the risk engine's cumulative list check exact.
+pub const LIGHTER_PACK_LISTS_PARAM: &str = "lighter_pack_lists";
 
 /// Maximum auth-token expiry permitted by the venue (8 hours).
 pub const LIGHTER_AUTH_TOKEN_MAX_TTL: Duration = Duration::from_secs(8 * 60 * 60);
