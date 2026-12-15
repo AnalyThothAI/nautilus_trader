@@ -1353,7 +1353,6 @@ impl LighterExecutionClient {
             credential: self.credential.clone(),
             submission_gate: Arc::clone(&self.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
-            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
             ws_client: ws_client.clone(),
             cancellation_token: self.cancellation_token.clone(),
             pending_tasks: pending_tasks_for_loop.clone(),
@@ -3134,7 +3133,6 @@ struct NonceRefreshRetry {
     credential: Option<Credential>,
     submission_gate: Arc<tokio::sync::RwLock<()>>,
     ready_connection_epoch: Arc<AtomicU64>,
-    scheduled_cancel_notify: Arc<tokio::sync::Notify>,
     ws_client: LighterWebSocketClient,
     cancellation_token: CancellationToken,
     pending_tasks: TaskSpawner,
@@ -3190,7 +3188,6 @@ impl NonceRefreshRetry {
 
                         self.ready_connection_epoch
                             .store(connection_epoch, Ordering::Release);
-                        self.scheduled_cancel_notify.notify_one();
                         log::info!(
                             "Recovered Lighter nonce refresh: account_index={}, \
                              connection_epoch={connection_epoch}, next_nonce={next_nonce}",
@@ -27058,7 +27055,6 @@ mod tests {
             credential: Some(credential.clone()),
             submission_gate: Arc::clone(&client.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&client.nonce_ready_connection_epoch),
-            scheduled_cancel_notify: Arc::clone(&client.scheduled_cancel_notify),
             ws_client: client.ws_client.clone(),
             cancellation_token: client.cancellation_token.clone(),
             pending_tasks: client.pending_tasks.spawner().expect("task spawner"),
