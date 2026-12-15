@@ -4883,7 +4883,8 @@ async fn refresh_nonce_baseline(
     let mut pending = dispatch.pending_sendtx.lock();
     anyhow::ensure!(
         !pending.iter().any(|pending| {
-            pending.api_key_index == api_key_index
+            pending.connection_epoch >= connection_epoch
+                && pending.api_key_index == api_key_index
                 && pending.nonce >= next_nonce
                 && pending
                     .nonce_hold_until
@@ -4891,7 +4892,18 @@ async fn refresh_nonce_baseline(
         }),
         "Lighter nonce recovery is waiting for unresolved transactions at or above {next_nonce}",
     );
-    pending.retain(|pending| pending.connection_epoch >= connection_epoch);
+
+    // CEX fork: a transaction written to a closed connection holds no nonce. No reply can reach
+    // it on that connection, so reconnect reuses the venue's next nonce at once. An unapplied
+    // create is settled by its nonce or expiry, and an IOC defers reports until its venue order
+    // ID is known (xarb#753)
+    pending.retain_mut(|entry| {
+        let current = entry.connection_epoch >= connection_epoch;
+        if !current {
+            dispatch.release_nonce_hold(entry);
+        }
+        current
+    });
 
     // Keep current-connection entries for late replies and order receipt lookup
     for entry in &mut *pending {
@@ -27490,6 +27502,94 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].nonce_hold_until, None);
         assert_eq!(pending[0].nonce_allocation_id, original.id);
+    }
+
+    // CEX fork (xarb#753): only a transaction on the live connection holds its nonce
+    #[rstest]
+    #[case::closed_connection(0, true)]
+    #[case::live_connection(1, false)]
+    #[tokio::test]
+    async fn nonce_refresh_holds_only_live_connection_transactions(
+        #[case] entry_epoch: u64,
+        #[case] reusable: bool,
+    ) {
+        let nonce = TEST_NEXT_NONCE;
+        let (base_url_http, requests) = spawn_counting_next_nonce_server(nonce).await;
+        let mut config = test_config();
+        config.base_url_http = Some(base_url_http);
+        let (client, cache, _rx) = create_execution_client_with_config(config);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order_with(
+            &mut factory,
+            instrument_id,
+            "O-RESET-IOC",
+            OrderSide::Buy,
+            TimeInForce::Ioc,
+            None,
+            false,
+        );
+        let cloid = order.client_order_id();
+        let index = enqueue_create(&client, &order, nonce);
+        client
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .front_mut()
+            .unwrap()
+            .connection_epoch = entry_epoch;
+
+        let result = refresh_nonce_baseline(
+            &client.dispatch,
+            &client.http_client,
+            &test_credential(),
+            1,
+            UnixNanos::from(7_000_000_000),
+        )
+        .await;
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        if reusable {
+            assert_eq!(result.unwrap(), nonce);
+            assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+            let replacement = client
+                .dispatch
+                .nonce_manager
+                .allocate(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                .unwrap();
+            assert_eq!(replacement.nonce, nonce);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Lighter nonce recovery is waiting for unresolved transactions at or above {nonce}"
+                ),
+            );
+            let pending = client.dispatch.pending_sendtx.lock();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].nonce_hold_until, Some(i64::MAX));
+        }
+
+        // The create stays unresolved for its nonce or expiry proof either way
+        assert!(
+            client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, nonce)
+        );
+        let lookup = OrderReportLookup::new(
+            &client.registry,
+            &client.dispatch,
+            Some(instrument_id),
+            Some(&cloid),
+            None,
+        );
+        assert_eq!(
+            lookup
+                .err()
+                .expect("report must defer without a venue order ID")
+                .to_string(),
+            "Lighter order report deferred pending the unanswered IOC receipt",
+        );
     }
 
     #[tokio::test]

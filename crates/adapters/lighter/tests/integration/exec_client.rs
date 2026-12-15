@@ -3984,8 +3984,7 @@ async fn test_reconnect_checks_unanswered_create_receipt(
 async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    let epoch = client.ws_client.connection_epoch();
+    client.connect().await.unwrap();
 
     let original = make_limit_order(
         "O-UNANSWERED",
@@ -4006,14 +4005,7 @@ async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
         next_order_event(&mut rx, Duration::from_secs(2)).await,
         Some(OrderEventAny::Submitted(event)) if event.client_order_id == original_id,
     ));
-    wait_until_async(
-        || async {
-            client.ws_client.connection_epoch() > epoch
-                && state.tx_calls.load(Ordering::Acquire) > 0
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    await_tx_calls(&state, 3).await;
 
     let replacement = make_limit_order(
         "O-REPLACEMENT",
@@ -4030,25 +4022,6 @@ async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
     client.submit_order(submit_command(&replacement)).unwrap();
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Denied(event)) if event.client_order_id == replacement_id,
-    ));
-    assert_eq!(state.send_txs().await.len(), 1);
-
-    state
-        .next_nonce
-        .store(TEST_NEXT_NONCE + 1, Ordering::Release);
-    wait_until_async(
-        || async {
-            client.nonce_ready_connection_epoch.load(Ordering::Acquire)
-                == client.ws_client.connection_epoch()
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    client.submit_order(submit_command(&replacement)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
         Some(OrderEventAny::Submitted(event)) if event.client_order_id == replacement_id,
     ));
     await_send_tx_count(&state, 2).await;
@@ -4057,12 +4030,10 @@ async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
     let original_info = send_tx_info(&frames[0]);
     let replacement_info = send_tx_info(&frames[1]);
     let nonce = original_info["Nonce"].as_i64().unwrap();
-    assert_eq!(replacement_info["Nonce"], nonce + 1);
+    assert_eq!(replacement_info["Nonce"], nonce);
     let original_hash = order_tx_hash(send_tx_type(&frames[0]), &original_info, chain_id);
-    let mut competing_info = replacement_info.clone();
-    competing_info["Nonce"] = json!(nonce);
-    let competing_hash = order_tx_hash(send_tx_type(&frames[1]), &competing_info, chain_id);
-    assert_ne!(original_hash, competing_hash);
+    let replacement_hash = order_tx_hash(send_tx_type(&frames[1]), &replacement_info, chain_id);
+    assert_ne!(original_hash, replacement_hash);
 
     let proof = json!({
         "type": "update/account_tx",
@@ -4070,7 +4041,7 @@ async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
         "txs": [{
             "type": send_tx_type(&frames[1]),
             "status": 2,
-            "hash": competing_hash,
+            "hash": replacement_hash,
             "account_index": TEST_ACCOUNT_INDEX,
             "api_key_index": TEST_API_KEY_INDEX,
             "nonce": nonce,
@@ -4128,7 +4099,7 @@ async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
             .create_submission_is_pending(&original_id, original_index, nonce)
     );
     assert_eq!(state.send_txs().await.len(), 2);
-    client.disconnect().await.expect("disconnect");
+    client.disconnect().await.unwrap();
 }
 
 /// Applies the next create, which reports its venue order as an IOC that found no liquidity.
@@ -15320,7 +15291,7 @@ async fn test_scheduled_cancel_startup_waits_for_execution(#[case] status: i64) 
 #[case::immediate(false, false)]
 #[case::executed_with_application_error(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_account_cancel_after_reconnect_uses_venue_nonce(
+async fn test_account_cancel_receipt_settles_unanswered_create(
     #[case] scheduled: bool,
     #[case] application_error: bool,
 ) {
@@ -15336,20 +15307,9 @@ async fn test_account_cancel_after_reconnect_uses_venue_nonce(
             .create_submission_is_pending(&cloid, index, nonce)
     );
 
-    let cancel_nonce = nonce + 1;
-    state.next_nonce.store(cancel_nonce, Ordering::Release);
-    wait_until_async(
-        || async {
-            client.nonce_ready_connection_epoch.load(Ordering::Acquire)
-                == client.ws_client.connection_epoch()
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
     if application_error {
         state.tx_responses_by_nonce.lock().await.insert(
-            cancel_nonce,
+            nonce,
             json!({
                 "type": LighterTxType::CancelAllOrders as u8,
                 "status": 2,
@@ -15383,10 +15343,16 @@ async fn test_account_cancel_after_reconnect_uses_venue_nonce(
     let info = send_tx_info(&frames[1]);
     let kind = send_tx_type(&frames[1]);
     assert_eq!(kind, LighterTxType::CancelAllOrders as u8);
-    assert_eq!(info["Nonce"], cancel_nonce);
+    assert_eq!(info["Nonce"], nonce);
     assert_eq!(info["TimeInForce"], u8::from(scheduled));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event))
+            if event.client_order_id == cloid
+                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+    ));
     assert!(
-        client
+        !client
             .dispatch
             .create_submission_is_pending(&cloid, index, nonce)
     );
