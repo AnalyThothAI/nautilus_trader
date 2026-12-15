@@ -901,45 +901,62 @@ The adapter uses the lower documented limit.
 #### Packs of cancels and creates
 
 A pack sends post-only creates and cancels, across instruments, as one `sendTxBatch`, which costs
-one request of the `sendTx` bucket:
+one request of the `sendTx` bucket. A pack is one or more order lists and the cancels that follow
+them:
 
-1. Submit a `SubmitOrderList` of independent post-only orders with the params `lighter_pack`, a
-   non-empty string unique to the pack, and `lighter_pack_cancels`, the number of cancels that follow.
-1. In the same callback, right after the list, send that many `CancelOrder` commands with the same
+1. Submit each list of the pack as a `SubmitOrderList` of independent post-only orders with the
+   params `lighter_pack`, a non-empty string unique to the pack; `lighter_pack_lists`, the number of
+   lists in the pack (at least 1, default 1); and `lighter_pack_cancels`, the number of cancels in
+   the whole pack. Every list of the pack carries the same three values.
+1. In the same callback, right after the lists, send that many `CancelOrder` commands with the same
    `lighter_pack`.
 
-The adapter signs the cancels first, then the creates, with the [maker key](#maker-api-key) when it
-is configured. All commands stay official: the strategy marks orders pending cancel, and each order
-receives its usual submitted, accepted, rejected, or canceled events. A backtest ignores the params
-and runs the same commands.
+Send one list per instrument when the RiskEngine's checks matter. Its cumulative check of a list
+applies the list's representative instrument (its first order's) to every order: size and notional
+limits, margin, and position reduction. It can therefore deny a valid order of another instrument,
+and with it the whole list; see the mixed-instrument caveats of
+[order lists](../concepts/orders/advanced.md#order-lists). A pack of single-instrument lists still
+travels as one request.
 
-- **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in total, deny
-  the list with `VALIDATION_FAILED`. A cancel naming an order the pack already cancels is denied.
-- **A cancel without its list goes alone.** A tagged cancel whose list is not waiting goes out at
-  once as a plain cancel, for example when the RiskEngine denied or delayed the list. Like any
-  cancel, it waits only when its key's [nonce window](#nonce-allocation-and-transaction-admission) is
-  full. A list that arrives after its cancels went is sent at once. The adapter remembers the last 64
-  such pack IDs, so IDs must not be reused.
-- **A pack's cancels wait for the pack.** A list waits only for its declared cancels, and cancels that
-  joined it wait with it. One callback's commands enter the node's trading-command queue together and
-  in order, but the node handles timer events and queued execution events before trading commands,
-  so other callbacks can run between a list and its cancels. The wait is bounded: a pack still short
-  of its declared cancels after 20 ms is released with the cancels it has.
-- **Other commands.** A command that sends a transaction and does not join the pack (an order, a list,
-  a modify, an untagged cancel, a batch cancel, or an instrument cancel-all) first releases a waiting
-  pack with the cancels it has. Queries do not. Release only dispatches the pack: an order, a modify,
-  or a lone cancel signs in its own handler, so it can take a lower maker nonce and reach the venue
-  before the released pack.
+The adapter signs the cancels first, then the creates in the order their lists arrived, with the
+[maker key](#maker-api-key) when it is configured. All commands stay official: the strategy marks
+orders pending cancel, and each order receives its usual submitted, accepted, rejected, denied, or
+canceled events from its own list's command. A backtest ignores the params and runs the same
+commands.
+
+- **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in the whole
+  pack, deny the list with `VALIDATION_FAILED`. So does a list whose `lighter_pack_lists` or
+  `lighter_pack_cancels` differs from the waiting pack's, or one beyond the declared lists; the
+  pack's other lists still wait and go out. A cancel naming an order the pack already cancels is
+  denied.
+- **A cancel without its list goes alone.** A tagged cancel whose lists are not waiting goes out at
+  once as a plain cancel, for example when the RiskEngine denied or delayed them. Like any cancel,
+  it waits only when its key's [nonce window](#nonce-allocation-and-transaction-admission) is full.
+  A list that arrives after its pack or its cancels went is sent at once. The adapter remembers the
+  last 64 such pack IDs, so IDs must not be reused.
+- **A pack waits for its lists and cancels.** The first list opens the pack, later lists and then
+  the cancels join it, and it goes out when all declared lists and cancels have arrived. One
+  callback's commands enter the node's trading-command queue together and in order, but the node
+  handles timer events and queued execution events before trading commands, so other callbacks can
+  run between them. The wait is bounded: a pack still short of its declared lists or cancels after
+  20 ms is released with what it has. A list the RiskEngine denied therefore delays the rest of its
+  pack by at most 20 ms.
+- **Other commands.** A command that sends a transaction and does not join the pack (an order, a list
+  of another pack or none, a modify, an untagged cancel, a batch cancel, or an instrument cancel-all)
+  first releases a waiting pack with what it has. Queries do not. Release only dispatches the pack:
+  an order, a modify, or a lone cancel signs in its own handler, so it can take a lower maker nonce
+  and reach the venue before the released pack.
 - **Account-wide cancellation.** An immediate account-wide cancel-all (`cancel_all_orders_account`)
-  first denies a waiting pack's creates with `OrderDenied`, so the waiting pack adds no quote after
-  it; the pack's cancels still go out. A pack released earlier but not yet sent can still land after
-  the cancel-all. Arming or revoking scheduled cancellation leaves the pack waiting.
+  first denies the creates of every waiting list of the pack with `OrderDenied`, so the waiting pack
+  adds no quote after it; the pack's cancels still go out. A pack released earlier but not yet sent,
+  or a list of the pack that arrives after it, can still land after the cancel-all. Arming or
+  revoking scheduled cancellation leaves the pack waiting.
 - **Capacity.** With a separate cancel bucket and no free `sendTx` request, the creates are denied
   with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket. With the maker
   key's [nonce window](#nonce-allocation-and-transaction-admission) full, creates that do not fit are
   denied with `LIGHTER_NONCE_WINDOW` and cancels wait for the window.
-- **Shutdown.** A pack still waiting when the session stops is denied: `OrderDenied` for its creates,
-  `OrderCancelDenied` for its cancels.
+- **Shutdown.** A pack still waiting when the session stops is denied: `OrderDenied` for the creates
+  of every waiting list, `OrderCancelDenied` for its cancels.
 
 `BatchCancelOrders`, cancels of OCO orders, and malformed `lighter_pack` values on a cancel do not
 join a pack; they release any waiting pack and proceed as usual. A nonce refresh during signing can
@@ -947,9 +964,9 @@ split a pack into more requests.
 
 The client logs pack releases by cause (`complete`, `deadline`, `other_command`, `account_cancel`,
 `session_stop`) at most once a minute and at session stop. The line is a warning when packs were
-released at the deadline since the previous line: their declared cancels were not sent, or reached
-the adapter after the deadline, for example when the node handled other work between the list and
-its cancels.
+released at the deadline since the previous line: their declared lists or cancels were denied, not
+sent, or reached the adapter after the deadline, for example when the node handled other work
+between them.
 
 #### Nonce allocation and transaction admission
 

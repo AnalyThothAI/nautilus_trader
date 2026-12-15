@@ -16669,6 +16669,470 @@ async fn test_held_pack_is_denied_when_session_stops() {
     client.disconnect().await.unwrap();
 }
 
+fn pack_lists_command(
+    orders: &[OrderAny],
+    pack: &str,
+    list: usize,
+    lists: usize,
+    cancels: usize,
+) -> SubmitOrderList {
+    let mut command = submit_order_list_command(orders, &format!("OL-{pack}-{list}"));
+    command.params = Some(
+        serde_json::from_value(json!({
+            "lighter_pack": pack,
+            "lighter_pack_lists": lists,
+            "lighter_pack_cancels": cancels,
+        }))
+        .unwrap(),
+    );
+    command
+}
+
+/// Waits for one event per order matching `event_for`, in any order.
+async fn await_order_events<F>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    orders: &[&OrderAny],
+    mut event_for: F,
+) where
+    F: FnMut(&OrderEventAny) -> Option<ClientOrderId>,
+{
+    let mut waiting: AHashSet<_> = orders.iter().map(|order| order.client_order_id()).collect();
+    while !waiting.is_empty() {
+        let event = next_event_matching(
+            rx,
+            Duration::from_secs(2),
+            |event| matches!(event, ExecutionEvent::Order(order) if event_for(order).is_some()),
+        )
+        .await;
+        let Some(ExecutionEvent::Order(order)) = event else {
+            panic!("missing events for {waiting:?}");
+        };
+        let id = event_for(&order).unwrap();
+        assert!(waiting.remove(&id), "unexpected event for {id}");
+    }
+}
+
+// One list per instrument keeps the RiskEngine's cumulative list check exact; the lists of one
+// pack still travel as one request, cancels first
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_of_several_lists_sends_cancels_then_creates_as_one_request() {
+    let (addr, state) = start_maker_server().await;
+    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
+    let mut config = build_maker_config(addr);
+    config.tx_activity = Some(activity.clone());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+    let _ = activity.take();
+
+    let (old_eth, old_eth_venue) =
+        cache_working_quote(&cache, "O-OLD-ETH", eth_perp_id(), "281476929511601");
+    let (old_btc, old_btc_venue) = cache_working_quote(&cache, "O-OLD-BTC", btc, "281476929511602");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc_bid = make_quote("O-NEW-BTC-BID", btc, OrderSide::Buy, "90010.0");
+    let new_btc_ask = make_quote("O-NEW-BTC-ASK", btc, OrderSide::Sell, "90090.0");
+    for order in [&new_eth, &new_btc_bid, &new_btc_ask] {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-1",
+            1,
+            2,
+            2,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            &[new_btc_bid.clone(), new_btc_ask.clone()],
+            "P-1",
+            2,
+            2,
+            2,
+        ))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old_eth, old_eth_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+    assert!(state.send_txs().await.is_empty());
+
+    client
+        .cancel_order(cancel_command_for(&old_btc, old_btc_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            complete: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 1).await;
+
+    let frames = state.send_txs().await;
+    assert_eq!(
+        frame_transactions(&frames[0]),
+        [
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 3),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 4),
+        ]
+    );
+    assert_eq!(
+        batch_tx_infos(&frames[0])
+            .iter()
+            .map(|info| info["MarketIndex"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+        ]
+    );
+
+    // Every order gets its own events, as in a single list
+    await_order_events(
+        &mut rx,
+        &[&new_eth, &new_btc_bid, &new_btc_ask],
+        |event| match event {
+            OrderEventAny::Submitted(submitted) => Some(submitted.client_order_id),
+            _ => None,
+        },
+    )
+    .await;
+    client.disconnect().await.unwrap();
+    let counts = activity.take();
+    assert_eq!(
+        (counts.ordinary, counts.cancels, counts.transactions),
+        (1, 0, 5)
+    );
+}
+
+// A list the RiskEngine denied never arrives: the rest of its pack waits at most the deadline,
+// and a list that arrives after its pack went out is sent alone
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_missing_a_list_goes_out_at_its_deadline_and_a_late_list_alone() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511611");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-SHORT",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
+        .unwrap();
+
+    await_send_tx_count(&state, 1).await;
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            deadline: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_btc),
+            "P-SHORT",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 2).await;
+    let late = state.send_txs().await[1].clone();
+    assert_eq!(
+        frame_transactions(&late),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)]
+    );
+    assert_eq!(first_tx_info(&late)["MarketIndex"], BTC_MARKET_INDEX);
+    assert_eq!(client.packs.releases.counts().deadline, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_of_another_pack_releases_the_held_pack_first() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let first = make_quote("O-A-1", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let other = make_quote("O-B-1", eth_perp_id(), OrderSide::Buy, "2302.00");
+    let late = make_quote("O-A-2", eth_perp_id(), OrderSide::Buy, "2303.00");
+    for order in [&first, &other, &late] {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&first),
+            "P-A",
+            1,
+            2,
+            0,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&other),
+            "P-B",
+            1,
+            1,
+            0,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            command: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 2).await;
+
+    // P-A's second list arrives after P-A went out: it goes alone
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&late),
+            "P-A",
+            2,
+            2,
+            0,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 3).await;
+
+    let mut signed = signed_transactions(&state).await;
+    signed.sort();
+    assert_eq!(
+        signed,
+        [
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
+        ]
+    );
+    assert_eq!(client.packs.releases.counts().command, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::over_one_batch(5, 2, 1, false, "exceeds 15 transactions")]
+#[case::different_list_count(1, 3, 1, false, "declares 3 lists and 1 cancels")]
+#[case::different_cancel_count(1, 2, 2, false, "declares 2 lists and 2 cancels")]
+#[case::extra_list(1, 2, 1, true, "already has its 2 declared lists")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_list_that_cannot_join_is_denied_alone(
+    #[case] joiner_orders: usize,
+    #[case] joiner_lists: usize,
+    #[case] joiner_cancels: usize,
+    #[case] second_list_first: bool,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511621");
+    let first = post_only_quotes("O-FIRST", 10);
+    let second = make_quote("O-SECOND", eth_perp_id(), OrderSide::Sell, "2400.00");
+    let joiner = post_only_quotes("O-JOINER", joiner_orders);
+    for order in first.iter().chain(&joiner).chain([&second]) {
+        cache_order(&cache, order.clone());
+    }
+    let submit_second = |client: &LighterExecutionClient| {
+        client
+            .submit_order_list(pack_lists_command(
+                std::slice::from_ref(&second),
+                "P-J",
+                2,
+                2,
+                1,
+            ))
+            .unwrap();
+    };
+
+    client
+        .submit_order_list(pack_lists_command(&first, "P-J", 1, 2, 1))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    if second_list_first {
+        submit_second(&client);
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            &joiner,
+            "P-J",
+            3,
+            joiner_lists,
+            joiner_cancels,
+        ))
+        .unwrap();
+    await_order_events(
+        &mut rx,
+        &joiner.iter().collect::<Vec<_>>(),
+        |event| match event {
+            OrderEventAny::Denied(denied)
+                if denied.reason.starts_with("VALIDATION_FAILED:")
+                    && denied.reason.contains(reason) =>
+            {
+                Some(denied.client_order_id)
+            }
+            _ => None,
+        },
+    )
+    .await;
+
+    // The pack's other lists are unaffected
+    {
+        let held = client.packs.held.lock();
+        let pack = held.as_ref().expect("the pack is still held");
+        assert_eq!(pack.lists_received, 1 + usize::from(second_list_first));
+        assert_eq!(pack.creates.len(), 10 + usize::from(second_list_first));
+    }
+
+    if !second_list_first {
+        submit_second(&client);
+    }
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-J")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 1).await;
+
+    let sent = frame_transactions(&state.send_txs().await[0]);
+    assert_eq!(sent.len(), 12);
+    assert_eq!(sent[0], (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE));
+    assert!(sent[1..].iter().all(|(kind, _, _)| *kind == 14));
+    client.disconnect().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PackDenial {
+    SessionStop,
+    NonceWindow,
+    AccountCancel,
+}
+
+#[rstest]
+#[case::session_stop(PackDenial::SessionStop, "session stopped")]
+#[case::nonce_window(PackDenial::NonceWindow, "LIGHTER_NONCE_WINDOW")]
+#[case::account_cancel(PackDenial::AccountCancel, "account-wide cancellation")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_denials_reach_the_orders_of_every_list(
+    #[case] denial: PackDenial,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511631");
+    if matches!(denial, PackDenial::NonceWindow) {
+        fill_maker_nonce_window(&client, &state, &cache).await;
+    }
+
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-D",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_btc),
+            "P-D",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+
+    match denial {
+        PackDenial::SessionStop => client.stop().unwrap(),
+        // The pack completes; its cancel waits for the window and its creates cannot
+        PackDenial::NonceWindow => client
+            .cancel_order(cancel_command_for(&old, old_venue, Some("P-D")))
+            .unwrap(),
+        PackDenial::AccountCancel => {
+            client.cancel_all_orders_account().await.unwrap();
+        }
+    }
+
+    await_order_events(&mut rx, &[&new_eth, &new_btc], |event| match event {
+        OrderEventAny::Denied(denied) if denied.reason.contains(reason) => {
+            Some(denied.client_order_id)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(client.packs.held.lock().is_none());
+    let creates = signed_transactions(&state)
+        .await
+        .concat()
+        .into_iter()
+        .filter(|(kind, key, _)| *kind == 14 && *key == MAKER_API_KEY_INDEX)
+        .count();
+    // Only the window's sixteen earlier quotes were sent
+    assert_eq!(
+        creates,
+        if matches!(denial, PackDenial::NonceWindow) {
+            16
+        } else {
+            0
+        }
+    );
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[case::untagged(json!({}), None)]
 #[case::list(json!({"lighter_pack": "P", "lighter_pack_cancels": 3}), Some(("P", 3)))]
@@ -16680,8 +17144,17 @@ fn test_list_pack_tag_reads_params(#[case] params: Value, #[case] expected: Opti
         expected.map(|(id, cancels)| PackTag {
             id: id.to_string(),
             cancels,
+            lists: 1,
         })
     );
+}
+
+#[rstest]
+#[case::one(json!({"lighter_pack": "P", "lighter_pack_lists": 1}), 1)]
+#[case::several(json!({"lighter_pack": "P", "lighter_pack_lists": 3, "lighter_pack_cancels": 2}), 3)]
+fn test_list_pack_tag_reads_list_count(#[case] params: Value, #[case] lists: usize) {
+    let params: Params = serde_json::from_value(params).unwrap();
+    assert_eq!(list_pack_tag(Some(&params)).unwrap().unwrap().lists, lists);
 }
 
 #[rstest]
@@ -16689,6 +17162,9 @@ fn test_list_pack_tag_reads_params(#[case] params: Value, #[case] expected: Opti
 #[case::numeric_id(json!({"lighter_pack": 7}))]
 #[case::negative_count(json!({"lighter_pack": "P", "lighter_pack_cancels": -1}))]
 #[case::count_without_id(json!({"lighter_pack_cancels": 1}))]
+#[case::zero_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 0}))]
+#[case::fractional_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 1.5}))]
+#[case::lists_without_id(json!({"lighter_pack_lists": 2}))]
 fn test_list_pack_tag_rejects_malformed_params(#[case] params: Value) {
     let params: Params = serde_json::from_value(params).unwrap();
     assert!(list_pack_tag(Some(&params)).is_err());
