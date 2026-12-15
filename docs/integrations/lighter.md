@@ -907,16 +907,17 @@ them:
 1. Submit each list of the pack as a `SubmitOrderList` of independent post-only orders with the
    params `lighter_pack`, a non-empty string unique to the pack; `lighter_pack_lists`, the number of
    lists in the pack (at least 1, default 1); and `lighter_pack_cancels`, the number of cancels in
-   the whole pack. Every list of the pack carries the same three values.
+   the whole pack. Every list of the pack carries the same three values. Every list has an order, so
+   a pack of more than one list declares at most 15 lists and cancels together.
 1. In the same callback, right after the lists, send that many `CancelOrder` commands with the same
    `lighter_pack`.
 
-Send one list per instrument when the RiskEngine's checks matter. Its cumulative check of a list
-applies the list's representative instrument (its first order's) to every order: size and notional
-limits, margin, and position reduction. It can therefore deny a valid order of another instrument,
-and with it the whole list; see the mixed-instrument caveats of
-[order lists](../concepts/orders/advanced.md#order-lists). A pack of single-instrument lists still
-travels as one request.
+Send one list per instrument when the RiskEngine's checks matter. Price and quantity precision use
+each order's own instrument, but the cumulative check (free balance and margin, quantity and
+notional bounds, position-reducing exposure, and market data) uses the list's first instrument for
+every order. It can therefore deny a valid order of another instrument, and with it the whole list;
+see the mixed-instrument caveats of [order lists](../concepts/orders/advanced.md#order-lists). A
+pack of single-instrument lists still travels as one request.
 
 The adapter signs the cancels first, then the creates in the order their lists arrived, with the
 [maker key](#maker-api-key) when it is configured. All commands stay official: the strategy marks
@@ -926,9 +927,11 @@ commands.
 
 - **Shape.** Contingent or non-post-only orders, or more than 15 orders and cancels in the whole
   pack, deny the list with `VALIDATION_FAILED`. So does a list whose `lighter_pack_lists` or
-  `lighter_pack_cancels` differs from the waiting pack's, or one beyond the declared lists; the
-  pack's other lists still wait and go out. A cancel naming an order the pack already cancels is
-  denied.
+  `lighter_pack_cancels` differs from the waiting pack's, or one beyond the declared lists. A denied
+  list of the waiting pack, or one whose orders were all denied, still counts as arrived: the pack's
+  other lists go out without waiting for it. A cancel naming an order the pack already cancels is
+  denied, and a cancel beyond the declared cancels does not join: like any other command it releases
+  the pack and goes alone.
 - **A cancel without its list goes alone.** A tagged cancel whose lists are not waiting goes out at
   once as a plain cancel, for example when the RiskEngine denied or delayed them. Like any cancel,
   it waits only when its key's [nonce window](#nonce-allocation-and-transaction-admission) is full.
@@ -940,17 +943,18 @@ commands.
   handles timer events and queued execution events before trading commands, so other callbacks can
   run between them. The wait is bounded: a pack still short of its declared lists or cancels after
   20 ms is released with what it has. A list the RiskEngine denied therefore delays the rest of its
-  pack by at most 20 ms.
+  pack by at most 20 ms, and so does a first list the adapter denied before the pack opened.
 - **Other commands.** A command that sends a transaction and does not join the pack (an order, a list
   of another pack or none, a modify, an untagged cancel, a batch cancel, or an instrument cancel-all)
   first releases a waiting pack with what it has. Queries do not. Release only dispatches the pack:
   an order, a modify, or a lone cancel signs in its own handler, so it can take a lower maker nonce
   and reach the venue before the released pack.
 - **Account-wide cancellation.** An immediate account-wide cancel-all (`cancel_all_orders_account`)
-  first denies the creates of every waiting list of the pack with `OrderDenied`, so the waiting pack
-  adds no quote after it; the pack's cancels still go out. A pack released earlier but not yet sent,
-  or a list of the pack that arrives after it, can still land after the cancel-all. Arming or
-  revoking scheduled cancellation leaves the pack waiting.
+  first denies the creates of every waiting list of the pack with `OrderDenied` ("Lighter
+  account-wide cancellation withdrew the pack"), so the waiting pack adds no quote after it; the
+  pack's cancels still go out. A list of that pack arriving later is denied the same way. A pack
+  released earlier but not yet sent can still land after the cancel-all. Arming or revoking scheduled
+  cancellation leaves the pack waiting.
 - **Capacity.** With a separate cancel bucket and no free `sendTx` request, the creates are denied
   with `LIGHTER_TX_CAPACITY` and the cancels still go out, on the cancel-only bucket. With the maker
   key's [nonce window](#nonce-allocation-and-transaction-admission) full, creates that do not fit are

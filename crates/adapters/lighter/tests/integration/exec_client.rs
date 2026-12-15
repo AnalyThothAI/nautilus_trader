@@ -16954,16 +16954,20 @@ async fn test_list_of_another_pack_releases_the_held_pack_first() {
     client.disconnect().await.unwrap();
 }
 
+// A list of the pack that the adapter denies still arrived: it is denied alone, and the pack
+// goes out once its other lists and cancels are in, without waiting for the deadline
 #[rstest]
-#[case::over_one_batch(5, 2, 1, false, "exceeds 15 transactions")]
-#[case::different_list_count(1, 3, 1, false, "declares 3 lists and 1 cancels")]
-#[case::different_cancel_count(1, 2, 2, false, "declares 2 lists and 2 cancels")]
-#[case::extra_list(1, 2, 1, true, "already has its 2 declared lists")]
+#[case::over_one_batch(5, 2, 1, true, false, "exceeds 15 transactions")]
+#[case::different_list_count(1, 3, 1, true, false, "declares 3 lists and 1 cancels")]
+#[case::different_cancel_count(1, 2, 2, true, false, "declares 2 lists and 2 cancels")]
+#[case::not_post_only(1, 2, 1, false, false, "orders must be post-only")]
+#[case::extra_list(1, 2, 1, true, true, "already has its 2 declared lists")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_pack_list_that_cannot_join_is_denied_alone(
+async fn test_pack_list_that_cannot_join_is_denied_alone_and_counts_as_arrived(
     #[case] joiner_orders: usize,
     #[case] joiner_lists: usize,
     #[case] joiner_cancels: usize,
+    #[case] joiner_post_only: bool,
     #[case] second_list_first: bool,
     #[case] reason: &str,
 ) {
@@ -16974,11 +16978,21 @@ async fn test_pack_list_that_cannot_join_is_denied_alone(
     let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511621");
     let first = post_only_quotes("O-FIRST", 10);
     let second = make_quote("O-SECOND", eth_perp_id(), OrderSide::Sell, "2400.00");
-    let joiner = post_only_quotes("O-JOINER", joiner_orders);
+    let joiner = if joiner_post_only {
+        post_only_quotes("O-JOINER", joiner_orders)
+    } else {
+        vec![make_take("O-JOINER-TAKE")]
+    };
+
     for order in first.iter().chain(&joiner).chain([&second]) {
         cache_order(&cache, order.clone());
     }
-    let submit_second = |client: &LighterExecutionClient| {
+
+    client
+        .submit_order_list(pack_lists_command(&first, "P-J", 1, 2, 1))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    if second_list_first {
         client
             .submit_order_list(pack_lists_command(
                 std::slice::from_ref(&second),
@@ -16988,14 +17002,6 @@ async fn test_pack_list_that_cannot_join_is_denied_alone(
                 1,
             ))
             .unwrap();
-    };
-
-    client
-        .submit_order_list(pack_lists_command(&first, "P-J", 1, 2, 1))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    if second_list_first {
-        submit_second(&client);
     }
 
     client
@@ -17022,27 +17028,278 @@ async fn test_pack_list_that_cannot_join_is_denied_alone(
     )
     .await;
 
-    // The pack's other lists are unaffected
+    // The pack's other lists are unaffected, and it has all its lists
     {
         let held = client.packs.held.lock();
-        let pack = held.as_ref().expect("the pack is still held");
-        assert_eq!(pack.lists_received, 1 + usize::from(second_list_first));
+        let pack = held.as_ref().expect("the pack still waits for its cancel");
+        assert_eq!(pack.lists_received, 2);
         assert_eq!(pack.creates.len(), 10 + usize::from(second_list_first));
     }
 
-    if !second_list_first {
-        submit_second(&client);
-    }
     client
         .cancel_order(cancel_command_for(&old, old_venue, Some("P-J")))
         .unwrap();
     assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            complete: 1,
+            ..Default::default()
+        }
+    );
+    assert!(client.packs.released.lock().is_empty());
     await_send_tx_count(&state, 1).await;
 
     let sent = frame_transactions(&state.send_txs().await[0]);
-    assert_eq!(sent.len(), 12);
+    assert_eq!(sent.len(), 11 + usize::from(second_list_first));
     assert_eq!(sent[0], (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE));
     assert!(sent[1..].iter().all(|(kind, _, _)| *kind == 14));
+    client.disconnect().await.unwrap();
+}
+
+// A list the adapter denies once its pack went out at the deadline is one of the lists still to
+// come; one whose orders the adapter all denies still arrives, so the pack does not wait for it
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_list_with_every_order_denied_counts_as_arrived() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511641");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    // No instrument in the cache: the adapter denies the order before signing
+    let unknown = make_quote(
+        "O-UNKNOWN",
+        InstrumentId::from("SOL-PERP.LIGHTER"),
+        OrderSide::Buy,
+        "150.00",
+    );
+    cache_order(&cache, new.clone());
+    cache_order(&cache, unknown.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new),
+            "P-E",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&unknown),
+            "P-E",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+    await_order_events(&mut rx, &[&unknown], |event| match event {
+        OrderEventAny::Denied(denied) => Some(denied.client_order_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        client
+            .packs
+            .held
+            .lock()
+            .as_ref()
+            .expect("the pack waits for its cancel")
+            .lists_received,
+        2
+    );
+
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-E")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().complete, 1);
+    await_send_tx_count(&state, 1).await;
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+// The strategy's stop path: an account-wide cancellation withdrew the pack, so a list of it that
+// arrives later is denied like the lists held, never sent after the cancellation
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_cancel_denies_a_withdrawn_packs_late_list() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let late = make_quote("O-LATE", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, held.clone());
+    cache_order(&cache, late.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&held),
+            "P-W",
+            1,
+            2,
+            0,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client.cancel_all_orders_account().await.unwrap();
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&late),
+            "P-W",
+            2,
+            2,
+            0,
+        ))
+        .unwrap();
+
+    await_order_events(&mut rx, &[&held, &late], |event| match event {
+        OrderEventAny::Denied(denied)
+            if denied
+                .reason
+                .contains("Lighter account-wide cancellation withdrew the pack") =>
+        {
+            Some(denied.client_order_id)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(client.packs.held.lock().is_none());
+    assert!(client.packs.released.lock().is_empty());
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+// Within its declared cancels a pack fits one batch; a further cancel does not join while lists
+// are missing: it releases the pack and goes alone
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_beyond_the_declared_cancels_releases_the_pack_and_goes_alone() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (declared, declared_venue) =
+        cache_working_quote(&cache, "O-DECLARED", eth_perp_id(), "281476929511651");
+    let (extra, extra_venue) =
+        cache_working_quote(&cache, "O-EXTRA", eth_perp_id(), "281476929511652");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new),
+            "P-X",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&declared, declared_venue, Some("P-X")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+
+    client
+        .cancel_order(cancel_command_for(&extra, extra_venue, Some("P-X")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            command: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 2).await;
+
+    // The pack and the lone cancel are sent by separate tasks, in either order
+    let frames = state.send_txs().await;
+    let mut sent: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            let kinds: Vec<_> = frame_transactions(frame)
+                .into_iter()
+                .map(|(kind, key, _)| (kind, key))
+                .collect();
+            (kinds, first_tx_info(frame)["Index"].as_i64().unwrap())
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            (vec![(15, MAKER_API_KEY_INDEX)], 281_476_929_511_652),
+            (
+                vec![(15, MAKER_API_KEY_INDEX), (14, MAKER_API_KEY_INDEX)],
+                281_476_929_511_651
+            ),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+// A tagged cancel that arrives before any of its pack's lists goes alone, and so does each of
+// the lists after it
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_cancel_before_any_of_its_lists_goes_alone_and_so_do_the_lists() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511661");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-C")))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    for (index, order) in [&new_eth, &new_btc].into_iter().enumerate() {
+        client
+            .submit_order_list(pack_lists_command(
+                std::slice::from_ref(order),
+                "P-C",
+                index + 1,
+                2,
+                1,
+            ))
+            .unwrap();
+        assert!(client.packs.held.lock().is_none());
+        await_send_tx_count(&state, index + 2).await;
+    }
+
+    assert_eq!(
+        signed_transactions(&state).await,
+        [
+            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
+        ]
+    );
+    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
+    assert!(client.packs.released.lock().is_empty());
     client.disconnect().await.unwrap();
 }
 
@@ -17152,6 +17409,7 @@ fn test_list_pack_tag_reads_params(#[case] params: Value, #[case] expected: Opti
 #[rstest]
 #[case::one(json!({"lighter_pack": "P", "lighter_pack_lists": 1}), 1)]
 #[case::several(json!({"lighter_pack": "P", "lighter_pack_lists": 3, "lighter_pack_cancels": 2}), 3)]
+#[case::fills_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 14, "lighter_pack_cancels": 1}), 14)]
 fn test_list_pack_tag_reads_list_count(#[case] params: Value, #[case] lists: usize) {
     let params: Params = serde_json::from_value(params).unwrap();
     assert_eq!(list_pack_tag(Some(&params)).unwrap().unwrap().lists, lists);
@@ -17165,6 +17423,8 @@ fn test_list_pack_tag_reads_list_count(#[case] params: Value, #[case] lists: usi
 #[case::zero_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 0}))]
 #[case::fractional_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 1.5}))]
 #[case::lists_without_id(json!({"lighter_pack_lists": 2}))]
+#[case::lists_beyond_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 15, "lighter_pack_cancels": 1}))]
+#[case::lists_without_room(json!({"lighter_pack": "P", "lighter_pack_lists": 2, "lighter_pack_cancels": 15}))]
 fn test_list_pack_tag_rejects_malformed_params(#[case] params: Value) {
     let params: Params = serde_json::from_value(params).unwrap();
     assert!(list_pack_tag(Some(&params)).is_err());
