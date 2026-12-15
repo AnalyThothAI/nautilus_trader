@@ -96,17 +96,11 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// QuantityRaw
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 pub type QuantityRaw = u128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type QuantityRaw = u64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw quantity integer value.
 ///
@@ -122,10 +116,6 @@ pub static QUANTITY_RAW_MAX: QuantityRaw =
 /// The sentinel value for an unset or null quantity.
 pub const QUANTITY_UNDEF: QuantityRaw = QuantityRaw::MAX;
 
-// -----------------------------------------------------------------------------
-// QUANTITY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
@@ -133,8 +123,6 @@ pub const QUANTITY_MAX: f64 = 34_028_236_692_093.0;
 #[cfg(not(feature = "high-precision"))]
 /// The maximum valid quantity value that can be represented.
 pub const QUANTITY_MAX: f64 = 18_446_744_073.0;
-
-// -----------------------------------------------------------------------------
 
 /// The minimum valid quantity value that can be represented.
 pub const QUANTITY_MIN: f64 = 0.0;
@@ -2591,8 +2579,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// no operand is QUANTITY_UNDEF; returns None otherwise.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and neither operand is `QUANTITY_UNDEF`. It returns `None` otherwise.
         #[rstest]
         fn prop_quantity_checked_add_matches_spec(
             a in quantity_value_strategy(),
@@ -2609,8 +2597,8 @@ mod property_tests {
             prop_assert_eq!(q_a.checked_add(q_b), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when no operand is
-        /// QUANTITY_UNDEF; returns None otherwise.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when neither operand is
+        /// `QUANTITY_UNDEF`. It returns `None` otherwise.
         #[rstest]
         fn prop_quantity_checked_sub_matches_spec(
             a in quantity_value_strategy(),
@@ -2734,7 +2722,7 @@ mod property_tests {
     }
 
     proptest! {
-        /// Property: as_decimal scale always matches precision
+        /// Property: `as_decimal` scale always matches precision
         #[rstest]
         fn prop_quantity_as_decimal_preserves_precision(
             (raw, precision) in raw_for_precision_strategy()
@@ -2745,7 +2733,7 @@ mod property_tests {
             prop_assert_eq!(decimal.scale(), u32::from(precision));
         }
 
-        /// Property: as_decimal and Display produce the same string
+        /// Property: `as_decimal` and `Display` produce the same string
         #[rstest]
         fn prop_quantity_as_decimal_matches_display(
             (raw, precision) in raw_for_precision_strategy()
@@ -2757,7 +2745,7 @@ mod property_tests {
             prop_assert_eq!(display_str, decimal_str);
         }
 
-        /// Property: from_decimal roundtrip preserves exact value
+        /// Property: `from_decimal` roundtrip preserves exact value
         #[rstest]
         fn prop_quantity_from_decimal_roundtrip(
             (raw, precision) in raw_for_precision_strategy()

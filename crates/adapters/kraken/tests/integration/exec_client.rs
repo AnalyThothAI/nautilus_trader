@@ -4336,9 +4336,9 @@ async fn test_spot_restored_order_completes_with_each_offline_fill_applied_once(
     if matches!(offline, OfflineFill::Inferred) {
         assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
         assert!(
-            trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
-                && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
-                && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+            trade_ids.iter().any(|i| i == RESTORED_CACHED_TRADE_ID)
+                && trade_ids.iter().any(|i| i == RESTORED_TRADE_ID)
+                && !trade_ids.iter().any(|i| i == RESTORED_OFFLINE_TRADE_ID),
             "{trade_ids:?}"
         );
     } else {
@@ -4547,9 +4547,9 @@ async fn test_spot_restored_order_skipped_by_reconciliation_closes_at_its_cumula
     let trade_ids: Vec<String> = cached.trade_ids().iter().map(ToString::to_string).collect();
     assert_eq!(trade_ids.len(), 3, "{trade_ids:?}");
     assert!(
-        trade_ids.contains(&RESTORED_CACHED_TRADE_ID.to_string())
-            && trade_ids.contains(&RESTORED_TRADE_ID.to_string())
-            && !trade_ids.contains(&RESTORED_OFFLINE_TRADE_ID.to_string()),
+        trade_ids.iter().any(|i| i == RESTORED_CACHED_TRADE_ID)
+            && trade_ids.iter().any(|i| i == RESTORED_TRADE_ID)
+            && !trade_ids.iter().any(|i| i == RESTORED_OFFLINE_TRADE_ID),
         "{trade_ids:?}"
     );
 }
@@ -11409,6 +11409,115 @@ fn spot_sparse_order_frame(index: usize, venue_order_id: &str) -> String {
     })
 }
 
+/// An executions message carrying `frame`, then a frame of an external order, whose report shows the
+/// client dispatched `frame`.
+fn with_external_order_frame(frame: &str) -> String {
+    let mut message: Value = serde_json::from_str(frame).unwrap();
+    let external: Value = serde_json::from_str(&captured_restored_order_frame(0, |exec| {
+        exec["order_id"] = json!("O-EXTERNAL");
+        exec["symbol"] = json!("BTC/USDT");
+    }))
+    .unwrap();
+    let entries = message["data"].as_array_mut().unwrap();
+    entries.push(external["data"][0].clone());
+    message.to_string()
+}
+
+async fn recv_external_order_report(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    recv_until(rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+                if report.venue_order_id == VenueOrderId::from("O-EXTERNAL")
+        )
+    })
+    .await;
+}
+
+/// Asserts the next order events accept and cancel `client_order_id` under `venue_order_id`.
+async fn assert_accepted_then_canceled(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    client_order_id: ClientOrderId,
+    venue_order_id: &str,
+) {
+    for expected in [OrderEventType::Accepted, OrderEventType::Canceled] {
+        let event = recv_until(rx, |event| {
+            matches!(event, ExecutionEvent::Order(event) if event.client_order_id() == client_order_id)
+        })
+        .await;
+
+        let ExecutionEvent::Order(event) = event else {
+            unreachable!();
+        };
+
+        assert_eq!(event.event_type(), expected);
+        assert_eq!(
+            event.venue_order_id(),
+            Some(VenueOrderId::from(venue_order_id))
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_submit_takes_a_sparse_cancel_frame_that_precedes_its_reply() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::from("spot-rest-early-cancel");
+    let order = add_spot_limit_order_to_cache(&cache, client_order_id);
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrder",
+        with_external_order_frame(&spot_sparse_order_frame(4, "S-SUBMIT")),
+        released,
+    )
+    .await;
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+    recv_external_order_report(&mut rx).await;
+    release.send(()).expect("submit response was not held");
+
+    assert_accepted_then_canceled(&mut rx, client_order_id, "S-SUBMIT").await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_batch_takes_a_sparse_cancel_frame_that_precedes_its_reply() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Mixed,
+            ..Default::default()
+        })
+        .await;
+    let placed_id = ClientOrderId::from("spot-list-early-001");
+    let rejected_id = ClientOrderId::from("spot-list-early-002");
+    let orders = [
+        add_spot_limit_order_to_cache(&cache, placed_id),
+        add_spot_limit_order_to_cache(&cache, rejected_id),
+    ];
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrderBatch",
+        with_external_order_frame(&spot_sparse_order_frame(4, "S-BATCH-0")),
+        released,
+    )
+    .await;
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-LIST-EARLY",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+    recv_external_order_report(&mut rx).await;
+    release.send(()).expect("batch response was not held");
+
+    assert_accepted_then_canceled(&mut rx, placed_id, "S-BATCH-0").await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_spot_rest_submit_links_a_sparse_cancel_frame() {
@@ -16444,16 +16553,16 @@ async fn test_spot_cancel_all_includes_submitted_orders_within_instrument_scope(
 
     // A submitted order has no venue ID yet, so Kraken requires it under `cl_ord_ids`.
     assert!(
-        cl_ord_ids.contains(&"submitted-001".to_string()),
+        cl_ord_ids.iter().any(|i: &String| i == "submitted-001"),
         "a submitted order must be cancelled by client order ID: orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !orders.contains(&"submitted-001".to_string()),
+        !orders.iter().any(|i: &String| i == "submitted-001"),
         "a client order ID must not be sent as a transaction ID: orders={orders:?}"
     );
     assert!(
-        !orders.contains(&"submitted-other".to_string())
-            && !cl_ord_ids.contains(&"submitted-other".to_string()),
+        !orders.iter().any(|i: &String| i == "submitted-other")
+            && !cl_ord_ids.iter().any(|i: &String| i == "submitted-other"),
         "another instrument must stay untouched: orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
 }
@@ -16586,15 +16695,15 @@ async fn test_spot_cancel_all_unsided_scopes_to_requested_instrument() {
 
     // An accepted order carries a venue ID, which Kraken expects under `orders`.
     assert!(
-        orders.contains(&"V-TARGET".to_string()),
+        orders.iter().any(|i: &String| i == "V-TARGET"),
         "orders={orders:?} cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !cl_ord_ids.contains(&"V-TARGET".to_string()),
+        !cl_ord_ids.iter().any(|i: &String| i == "V-TARGET"),
         "a transaction ID must not be sent as a client order ID: cl_ord_ids={cl_ord_ids:?}"
     );
     assert!(
-        !orders.contains(&"V-OTHER".to_string()),
+        !orders.iter().any(|i: &String| i == "V-OTHER"),
         "an order on another instrument must be untouched: orders={orders:?}"
     );
     assert_eq!(

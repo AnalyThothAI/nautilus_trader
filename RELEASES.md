@@ -16,12 +16,16 @@ Released on TBD (UTC).
 - Added Derive configurable cancel-on-disconnect confirmation deadline
 - Added Derive `request_instruments` support for all listed instruments when `currencies` is empty
 - Added Hyperliquid `instrument_provider` filters by market type, base, quote, and symbol
+- Added Lighter Core ECDSA API key support for execution and private account streams
 
 ### Breaking Changes
 
 - Removed Architect AX `AxInstrument.state`; use `delisted_at` for delisting and `InstrumentStatus` for trading state
-- Changed backtest and live runs to queue actor, strategy, and execution algorithm callbacks; calls return before them
+- Changed backtest and live runs to deliver canonical actor, strategy, and execution algorithm event callbacks after the publishing operation completes
+- Changed fatal callback dispatch failures to stop strategies without a market exit. Check and manage venue exposure before restarting a live node
 - Changed handlers to read a cache that can hold later events; use the event payload for what the event did
+- Changed Rust accessors such as `PyDataActor::actor_id()` and `PyDataActor::set_actor_id()` to return `PyResult`. Propagate or handle access errors
+- Removed `Deref` from `PyDataActor`. Call `actor_id()` and `state()` directly on the facade
 - Changed `Trader::add_py_execution_algorithm_instance` to drop `wrapper`; call `set_python_instance` first
 - Changed `PyExecutionAlgorithm` actor and algorithm traits to `PyExecutionAlgorithmInner`; use it in trait bounds
 - Changed Python components to reject most direct Rust lifecycle, state, market exit, and order list calls; use `Trader`
@@ -73,6 +77,11 @@ Released on TBD (UTC).
 - Fixed duplicate Redis position writes when replaying legacy flip openings and ignored fills
 - Fixed Python `None` becoming `"None"` in instrument provider filters and plug-in configuration
 - Fixed Python execution clients dropping instrument updates during startup (#5716), thanks for reporting @wmysteel
+- Fixed Arrow display panics in `defi` builds for high-precision balances, margins, and order prices
+- Fixed Arrow display of sentinel prices in order status reports to emit `NaN`
+- Fixed `UnixNanos` parsing and date arithmetic reporting overflowing timestamps as negative
+- Fixed `UnixNanos` parsing of an empty string reporting out of range instead of an invalid format
+- Fixed `min_increment_precision_from_str` disagreeing with the plain decimal form for scientific notation
 - Fixed Aperiodic WebSocket Slippage row loss when `slippage_mean` cannot be represented exactly as a `Decimal`
 - Fixed Aperiodic WebSocket replay gaps caused by stopping after the first truncated page
 - Fixed Architect AX loading delisted instruments into the instrument catalog
@@ -113,6 +122,8 @@ Released on TBD (UTC).
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
 - Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
 - Fixed Lighter order creates stuck after another transaction consumes their nonce (#5867), thanks for reporting @aaurix
+- Fixed Lighter transaction nonce reuse during reconnect and invalid-nonce recovery
+- Fixed Lighter late IOC acknowledgements misidentifying orders after client order index reuse
 - Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
@@ -121,9 +132,11 @@ Released on TBD (UTC).
 
 - Reduced allocations in trading command dispatch, backtest queue draining, and initial order event lookup
 - Reduced allocations in queued callback dispatch
+- Reduced allocations in `InstrumentAny` and `TradeTick` Arrow encoding
 - Reduced stack use for empty callback drains
 - Refined live execution report collection, missing-order checks, and fill reconciliation
 - Refined message bus subscription lookup, endpoint dispatch, topic getters, and backing shutdown
+- Refined core time conversions, decimal deserialization, and FFI string conversions
 - Optimized backtest `LAST` and `MID` bar execution by skipping unused trade ID generation
 - Optimized backtest command settlement by skipping empty callback drains
 - Optimized in-order queued callback insertion

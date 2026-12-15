@@ -94,17 +94,11 @@ use crate::{
     },
 };
 
-// -----------------------------------------------------------------------------
-// MoneyRaw
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 pub type MoneyRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type MoneyRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw money integer value.
 ///
@@ -130,10 +124,6 @@ pub static MONEY_RAW_MAX: MoneyRaw = (MONEY_MAX as MoneyRaw) * (FIXED_SCALAR as 
 #[allow(unsafe_code)]
 pub static MONEY_RAW_MIN: MoneyRaw = (MONEY_MIN as MoneyRaw) * (FIXED_SCALAR as MoneyRaw);
 
-// -----------------------------------------------------------------------------
-// MONEY_MAX
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
@@ -142,10 +132,6 @@ pub const MONEY_MAX: f64 = 17_014_118_346_046.0;
 /// The maximum valid money amount that can be represented.
 pub const MONEY_MAX: f64 = 9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-// MONEY_MIN
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The minimum valid money amount that can be represented.
 pub const MONEY_MIN: f64 = -17_014_118_346_046.0;
@@ -153,8 +139,6 @@ pub const MONEY_MIN: f64 = -17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The minimum valid money amount that can be represented.
 pub const MONEY_MIN: f64 = -9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
 
 /// Represents an amount of money in a specified currency denomination.
 ///
@@ -2322,8 +2306,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with raw checked_add when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_add` agrees with raw `checked_add` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_add_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,
@@ -2339,8 +2323,8 @@ mod property_tests {
             prop_assert_eq!(m1.checked_add(m2), expected);
         }
 
-        /// Property: checked_sub agrees with raw checked_sub when result is in bounds and
-        /// currencies match; returns None when out of bounds.
+        /// Property: `checked_sub` agrees with raw `checked_sub` when the result is in bounds
+        /// and currencies match. It returns `None` when the result is out of bounds.
         #[rstest]
         fn prop_money_checked_sub_matches_spec(
             raw1 in MONEY_RAW_MIN..=MONEY_RAW_MAX,
