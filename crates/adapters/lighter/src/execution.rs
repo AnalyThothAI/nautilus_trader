@@ -28,6 +28,7 @@
 mod timing;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Debug,
     future::Future,
@@ -120,10 +121,7 @@ use crate::{
             LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTxStatus,
             LighterTxType,
         },
-        parse::{
-            parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
-            quantity_from_decimal,
-        },
+        parse::{parse_price_from_ticks, parse_quantity_from_ticks, quantity_from_decimal},
         rate_limit::{
             LighterTxRateLimiter, TxPermit, await_tx_quota, build_tx_rate_limiter_with_cancel,
             cancel_only, reserve_tx_quota, resolve_quota, try_reserve_tx_quota,
@@ -159,27 +157,28 @@ use crate::{
     },
     websocket::{
         LighterWsError, USER_STREAMS_ENDPOINT,
-        client::{LighterWebSocketClient, RetainedTaskSlot, TaskRetentionGuard},
+        client::{AccountSession, LighterWebSocketClient, RetainedTaskSlot, TaskRetentionGuard},
         dispatch::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
             ObservedChildFill, OrderIdentity, OrderReportLookup, OrderShapeSnapshot,
             PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal,
-            TradeDedupSource, WsDispatchState, cache_instruments_for_reports, collect_order,
-            collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
-            fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
-            nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
-            quantity_to_ticks, tx_hash_matches, validate_day_order_expiry,
+            TradeDedupSource, TxConnection, WsDispatchState, cache_instruments_for_reports,
+            collect_order, collect_order_while_pending, derive_market_order_price_ticks,
+            evict_terminal_mappings, fills_for_order, lookup_create_order_status_report,
+            nautilus_to_lighter_order_type, nautilus_to_lighter_tif, order_expiry_for,
+            parse_http_order_to_report, price_to_ticks, quantity_to_ticks, tx_hash_matches,
+            validate_day_order_expiry,
         },
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterWsChannel,
             LighterWsTx, NautilusWsMessage, SendTxRejectionSource, TX_BATCH_ID_PREFIX,
         },
         parse::{
-            LighterCommissionError, OpenFrameContext, ParsedOrderEvent, is_order_triggered,
-            lighter_order_shape, order_updated_from_shape, parse_lighter_order_event,
-            parse_lighter_order_filled, parse_lighter_order_updated, parse_lighter_trade_id,
-            parse_optional_order_timestamp, parse_ws_fill_report, parse_ws_order_status_report,
-            trade_venue_order_id,
+            LighterCommissionError, OpenFrameContext, ParsedOrderEvent, fill_execution_time,
+            is_order_triggered, lighter_order_shape, match_order, order_updated_from_shape,
+            parse_lighter_order_event, parse_lighter_order_filled, parse_lighter_order_updated,
+            parse_lighter_trade_id, parse_optional_order_timestamp, parse_ws_fill_report,
+            parse_ws_order_status_report, trade_venue_order_id,
         },
     },
 };
@@ -268,6 +267,10 @@ pub struct LighterExecutionClient {
     socket_factory: SocketControlFactory,
     pending_tasks: TaskGroup,
     ws_stream_handle: TaskSlot<()>,
+    maker_stream_handle: TaskSlot<()>,
+    maker_handler: TaskSlot<()>,
+    reconciled_account_epoch: Cell<Option<u64>>,
+    maker_handler_retained: Arc<RetainedTaskSlot>,
     terminal_recovery_handle: TaskSlot<()>,
     terminal_producers_stopped: CancellationToken,
     fills_applied: Option<AppliedFillSubscription>,
@@ -346,7 +349,7 @@ impl LighterExecutionClient {
             config.environment,
         )
         .context("failed to resolve Lighter credentials")?;
-        let maker_key = resolve_maker_credential(
+        let mut maker_key = resolve_maker_credential(
             credential.as_ref(),
             config.maker_api_key_index,
             config.maker_private_key.as_ref(),
@@ -385,7 +388,24 @@ impl LighterExecutionClient {
         let http_client =
             LighterHttpClient::from_raw_with_registry(raw_http, Arc::clone(&registry));
 
-        let ws_client = Self::create_ws_client(&config, Arc::clone(&registry), &socket_factory);
+        let ws_client = Self::create_ws_client(
+            &config,
+            Arc::clone(&registry),
+            &socket_factory,
+            USER_STREAMS_ENDPOINT,
+        );
+
+        if config.separate_maker_ws {
+            let maker = maker_key
+                .as_mut()
+                .context("separate_maker_ws requires a separate maker API key")?;
+            maker.socket = Some(Arc::new(Self::create_ws_client(
+                &config,
+                Arc::clone(&registry),
+                &socket_factory,
+                MAKER_TX_ENDPOINT,
+            )));
+        }
 
         let clock = get_atomic_clock_realtime();
 
@@ -421,6 +441,10 @@ impl LighterExecutionClient {
             cancellation_token: pending_tasks.cancellation_token(),
             pending_tasks,
             ws_stream_handle: TaskSlot::new(),
+            maker_stream_handle: TaskSlot::new(),
+            maker_handler: TaskSlot::new(),
+            reconciled_account_epoch: Cell::new(None),
+            maker_handler_retained: Arc::new(RetainedTaskSlot::new()),
             terminal_recovery_handle: TaskSlot::new(),
             terminal_producers_stopped: CancellationToken::new(),
             fills_applied: None,
@@ -610,6 +634,7 @@ impl LighterExecutionClient {
         config: &LighterExecutionClientConfig,
         registry: Arc<MarketRegistry>,
         socket_factory: &SocketControlFactory,
+        endpoint: &str,
     ) -> LighterWebSocketClient {
         let ws_client = LighterWebSocketClient::new(
             Some(config.ws_url()),
@@ -625,7 +650,7 @@ impl LighterExecutionClient {
                 .map(|value| value.expose_secret().to_owned()),
         );
 
-        ws_client.with_socket_control(socket_factory.control(USER_STREAMS_ENDPOINT))
+        ws_client.with_socket_control(socket_factory.control(endpoint))
     }
 
     fn take_ws_client(&mut self) -> LighterWebSocketClient {
@@ -638,6 +663,7 @@ impl LighterExecutionClient {
             &self.config,
             Arc::clone(&self.registry),
             &self.socket_factory,
+            USER_STREAMS_ENDPOINT,
         );
         replacement.cache_instruments(ws_cache);
 
@@ -720,23 +746,64 @@ impl LighterExecutionClient {
         self.recovery_exhausted = Some(RecoveryExhaustedSubscription(exhausted));
     }
 
+    fn maker_socket(&self) -> Option<&LighterWebSocketClient> {
+        self.maker_key.as_ref()?.socket.as_deref()
+    }
+
     fn begin_session_shutdown(&mut self) {
         self.deny_held_pack();
         self.pending_tasks.begin_shutdown();
         self.cancellation_token.cancel();
         self.ws_client.begin_shutdown();
+        if let Some(socket) = self.maker_socket() {
+            socket.begin_shutdown();
+        }
         self.core.set_disconnected();
 
         if self.ws_disconnect_handle.is_none()
-            && (self.ws_client.is_active() || self.ws_stream_handle.is_some())
+            && (self.ws_client.is_active()
+                || self.ws_stream_handle.is_some()
+                || self
+                    .maker_socket()
+                    .is_some_and(LighterWebSocketClient::is_active)
+                || self.maker_stream_handle.is_some())
         {
             let ws_client = self.take_ws_client();
             let retained = Arc::clone(&self.ws_handler_retained);
 
-            if let Err(e) = self
-                .ws_disconnect_handle
-                .spawn(ws_client.disconnect_with_task_retention(retained))
-            {
+            let maker = self
+                .maker_key
+                .as_mut()
+                .and_then(|key| key.socket.as_mut())
+                .map(|socket| {
+                    let replacement = Self::create_ws_client(
+                        &self.config,
+                        Arc::clone(&self.registry),
+                        &self.socket_factory,
+                        MAKER_TX_ENDPOINT,
+                    );
+                    let mut client =
+                        Arc::unwrap_or_clone(std::mem::replace(socket, Arc::new(replacement)));
+                    client.set_task_slot(std::mem::take(&mut self.maker_handler));
+                    client
+                });
+            let maker_retained = Arc::clone(&self.maker_handler_retained);
+
+            if let Err(e) = self.ws_disconnect_handle.spawn(async move {
+                let main = ws_client.disconnect_with_task_retention(retained);
+                let Some(maker) = maker else {
+                    return main.await;
+                };
+                let (first, second) =
+                    tokio::join!(main, maker.disconnect_with_task_retention(maker_retained));
+
+                match (first, second) {
+                    (Err(a), Err(b)) => Err(LighterWsError::Client(format!(
+                        "main disconnect: {a}, maker disconnect: {b}"
+                    ))),
+                    (a, b) => a.and(b),
+                }
+            }) {
                 log::error!("Failed to start Lighter WebSocket disconnect task: {e}");
             }
         }
@@ -744,6 +811,8 @@ impl LighterExecutionClient {
 
     fn session_tasks_finished(&self) -> bool {
         self.ws_stream_handle.is_none()
+            && self.maker_stream_handle.is_none()
+            && self.maker_handler_retained.is_empty()
             && self.terminal_recovery_handle.is_none()
             && self.ws_disconnect_handle.is_none()
             && self.ws_handler_retained.is_empty()
@@ -767,6 +836,15 @@ impl LighterExecutionClient {
             self.shutdown_errors.push(e.to_string());
         }
 
+        if let Err(e) = self.maker_handler_retained.finish().await {
+            self.shutdown_errors.push(e.to_string());
+        }
+        Self::finish_owned_task(
+            &mut self.maker_stream_handle,
+            "maker transaction consumer",
+            &mut self.shutdown_errors,
+        )
+        .await;
         Self::finish_owned_task(
             &mut self.ws_stream_handle,
             "execution consumer",
@@ -800,6 +878,8 @@ impl LighterExecutionClient {
         if self.ws_disconnect_handle.is_none()
             && self.ws_handler_retained.is_empty()
             && self.ws_stream_handle.is_none()
+            && self.maker_stream_handle.is_none()
+            && self.maker_handler_retained.is_empty()
             && self.pending_tasks.is_empty()
         {
             self.terminal_producers_stopped.cancel();
@@ -1366,22 +1446,6 @@ impl LighterExecutionClient {
 
         let mut ws_client = ws_guard.disarm();
         self.ws_client.set_task_slot(ws_client.take_task_slot());
-
-        let cancellation_token = self.cancellation_token.clone();
-        let emitter = self.emitter.clone();
-        let dispatch = self.dispatch.clone();
-        let credential_for_loop = self.credential.clone();
-        let http_client_for_loop = self.http_client.clone();
-        let registry_for_loop = Arc::clone(&self.registry);
-        let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
-        let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
-        let pending_tasks_for_loop = self
-            .pending_tasks
-            .spawner()
-            .context("Lighter task admission is closed")?;
-        let account_id_for_loop = self.core.account_id;
-        let clock_for_loop = self.clock;
-
         let orders_cached = {
             let cache = self.core.cache();
             cache
@@ -1397,7 +1461,59 @@ impl LighterExecutionClient {
                 .collect()
         };
 
-        dispatch.seed_order_restorations(orders_cached);
+        self.dispatch.seed_order_restorations(orders_cached);
+
+        // Initial reconciliation is owned by the node after connect.
+        self.reconciled_account_epoch
+            .set(Some(ws_client.connection_epoch()));
+        self.spawn_execution_reader(ws_client, false)?;
+
+        if let Some(socket) = self.maker_socket() {
+            let mut guard =
+                TaskRetentionGuard::new(socket.clone(), Arc::clone(&self.maker_handler_retained));
+            guard
+                .client_mut()
+                .connect_with_cancellation(self.cancellation_token.child_token())
+                .await
+                .context("failed to connect to Lighter maker WebSocket")?;
+            guard
+                .client_mut()
+                .wait_until_active()
+                .await
+                .context("Lighter maker WebSocket did not reach active state")?;
+            let mut maker = guard.disarm();
+            // Only the owner joins the handler. Dispatch contexts share its sender via Arc.
+            self.maker_handler = maker.take_task_slot();
+            self.spawn_execution_reader(maker, true)?;
+        }
+
+        if let Some(credential) = &self.credential {
+            self.spawn_auth_token_refresh(credential.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Only the main reader owns private account streams. A dedicated maker reader handles
+    /// replies and recovery independently, including during a slow nonce refresh.
+    fn spawn_execution_reader(
+        &mut self,
+        mut ws_client: LighterWebSocketClient,
+        maker_socket: bool,
+    ) -> anyhow::Result<()> {
+        let cancellation_token = self.cancellation_token.clone();
+        let emitter = self.emitter.clone();
+        let dispatch = self.dispatch.clone();
+        let credential_for_loop = self.credential.clone();
+        let http_client_for_loop = self.http_client.clone();
+        let registry_for_loop = Arc::clone(&self.registry);
+        let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
+        let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
+        let pending_tasks_for_loop = self
+            .pending_tasks
+            .spawner()
+            .context("Lighter task admission is closed")?;
+        let account_id_for_loop = self.core.account_id;
+        let clock_for_loop = self.clock;
 
         // One nonce recovery per signing key. The main key comes first and alone rearms
         // scheduled cancellation, which it signs.
@@ -1419,8 +1535,21 @@ impl LighterExecutionClient {
                         .maker_key
                         .as_ref()
                         .map(|maker| maker.nonce_refresh_retry(&main));
-                    std::iter::once(main).chain(maker).collect()
+                    if maker_socket {
+                        maker.into_iter().collect()
+                    } else if self.config.separate_maker_ws {
+                        vec![main]
+                    } else {
+                        std::iter::once(main).chain(maker).collect()
+                    }
                 });
+
+        // Publish the initial readiness before this reader can invalidate it. Opening a
+        // second socket must never overwrite a concurrent reconnect's nonce refresh.
+        for key in &key_refreshes {
+            key.ready_connection_epoch
+                .store(ws_client.connection_epoch(), Ordering::Release);
+        }
 
         let child_context = credential_for_loop
             .as_ref()
@@ -1437,7 +1566,7 @@ impl LighterExecutionClient {
                 pending_tasks: pending_tasks_for_loop.clone(),
             });
 
-        if let Some(context) = child_context.clone() {
+        if !maker_socket && let Some(context) = child_context.clone() {
             self.terminal_producers_stopped = CancellationToken::new();
 
             self.terminal_recovery_handle.spawn(run_terminal_recovery(
@@ -1446,7 +1575,26 @@ impl LighterExecutionClient {
             ))?;
         }
 
-        self.ws_stream_handle.spawn(async move {
+        let handle = if maker_socket {
+            &mut self.maker_stream_handle
+        } else {
+            &mut self.ws_stream_handle
+        };
+        let split = self.config.separate_maker_ws;
+        let key = if split {
+            Some(
+                key_refreshes
+                    .first()
+                    .and_then(|k| k.credential.as_ref())
+                    .context("missing Lighter execution socket credential")?
+                    .api_key_index(),
+            )
+        } else {
+            None
+        };
+        let connection = move |epoch| TxConnection { epoch, key };
+
+        handle.spawn(async move {
             log::debug!("Lighter execution WebSocket consumption loop started");
 
             loop {
@@ -1457,6 +1605,13 @@ impl LighterExecutionClient {
                         break;
                     }
                     msg_opt = ws_client.next_event() => {
+                        // A maker socket never owns an account stream, even if a peer sends one
+                        if maker_socket && !matches!(&msg_opt, None | Some(
+                            NautilusWsMessage::Reconnected { .. } | NautilusWsMessage::SendTxAck { .. }
+                            | NautilusWsMessage::SendTxBatchResult { .. } | NautilusWsMessage::SendTxRejected { .. }
+                        )) {
+                            continue;
+                        }
                         match msg_opt {
                             Some(NautilusWsMessage::ExecutionReports(reports)) => {
                                 let trace_enabled = CreateSendTrace::enabled();
@@ -1639,8 +1794,16 @@ impl LighterExecutionClient {
                             }
                             Some(NautilusWsMessage::Reconnected { connection_epoch }) => {
                                 dispatch.terminals_recover.notify_one();
-                                dispatch.invalidate_position_snapshot();
-                                dispatch.stop_cancel_probes_before(connection_epoch);
+                                if !maker_socket {
+                                    if split {
+                                        dispatch.account_streams_ready.reset();
+                                    }
+                                    dispatch.invalidate_position_snapshot();
+                                    auth_refresh_notify.notify_one();
+                                }
+                                if maker_socket || !split {
+                                    dispatch.stop_cancel_probes_before(connection_epoch);
+                                }
                                 for key in &key_refreshes {
                                     key.ready_connection_epoch.store(
                                         NONCE_CONNECTION_EPOCH_UNAVAILABLE,
@@ -1654,8 +1817,7 @@ impl LighterExecutionClient {
                                 // baseline since the venue's expected next
                                 // nonce may have advanced while we were
                                 // disconnected.
-                                log::debug!("Lighter WebSocket reconnected (execution stream)");
-                                auth_refresh_notify.notify_one();
+                                log::debug!("Lighter execution WebSocket reconnected: maker_socket={maker_socket}");
 
                                 // No cache touch here: the next venue
                                 // `account_all_positions` snapshot is
@@ -1675,7 +1837,7 @@ impl LighterExecutionClient {
                                 }
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
                                 let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
-                                    .filter(|pending| pending.connection_epoch == disconnected_epoch)
+                                    .filter(|pending| connection(disconnected_epoch).matches(pending))
                                     .cloned()
                                     .collect();
                                 warn_pending_sendtx_unknown(&stale, "reconnect");
@@ -1700,7 +1862,7 @@ impl LighterExecutionClient {
                                             let Some(credential) = &key.credential else {
                                                 return;
                                             };
-                                            let main = index == 0;
+                                            let main = !maker_socket && index == 0;
 
                                             match refresh_nonce_baseline(
                                                 dispatch, http_client, credential, connection_epoch,
@@ -1740,21 +1902,24 @@ impl LighterExecutionClient {
                             }
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
                                 let trace_enabled = CreateSendTrace::enabled();
+                                let ack_monotonic_ns = trace_enabled.then(timing::monotonic_ns);
                                 let ack_consumer_utc_ns = trace_enabled.then(CreateSendTrace::utc_ns).flatten();
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
                                 let acked = match message {
                                     NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, metadata } => {
                                         let pending = handle_send_tx_ack_for_connection(
-                                            &dispatch, account_index, connection_epoch, code, tx_hash.as_deref(),
+                                            &dispatch, account_index, connection(connection_epoch), code, tx_hash.as_deref(),
                                         );
                                         if let Some(pending) = &pending {
+                                            timing::log_tx_response(maker_socket, connection_epoch, Some(&pending.tx_hash), Some(code), ack_consumer_utc_ns, ack_monotonic_ns);
                                             metadata.log_matched(connection_epoch, &pending.tx_hash);
                                         }
                                         pending.into_iter().collect()
                                     }
                                     NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, metadata } => {
+                                        timing::log_tx_response(maker_socket, connection_epoch, Some(&id), Some(code), ack_consumer_utc_ns, ack_monotonic_ns);
                                         let (acked, resync) = handle_send_tx_batch_result(
-                                            &dispatch, &emitter, account_index, connection_epoch,
+                                            &dispatch, &emitter, account_index, connection(connection_epoch),
                                             clock_for_loop.get_time_ns(), &id, code, &message, &tx_hashes, &metadata,
                                         );
 
@@ -1809,6 +1974,7 @@ impl LighterExecutionClient {
                                                 "connection_epoch": pending.connection_epoch,
                                                 "nonce": pending.nonce,
                                                 "consumer_utc_ns": ack_consumer_utc_ns,
+                                                "request_id": pending.batch_id.as_deref().unwrap_or(&pending.tx_hash),
                                             })
                                         );
                                     }
@@ -1825,11 +1991,14 @@ impl LighterExecutionClient {
                                 let account_index = credential_for_loop
                                     .as_ref()
                                     .map(|c| c.account_index());
+                                let monotonic_ns = CreateSendTrace::enabled().then(timing::monotonic_ns);
+                                let received = monotonic_ns.and_then(|_| CreateSendTrace::utc_ns());
+                                timing::log_tx_response(maker_socket, connection_epoch, tx_hash.as_deref(), code, received, monotonic_ns);
                                 let needs_nonce_resync = handle_send_tx_rejection_for_connection(
                                     &dispatch,
                                     &emitter,
                                     account_index,
-                                    connection_epoch,
+                                    connection(connection_epoch),
                                     clock_for_loop.get_time_ns(),
                                     source,
                                     code,
@@ -1953,10 +2122,6 @@ impl LighterExecutionClient {
             log::debug!("Lighter execution WebSocket consumption loop finished");
         })?;
 
-        if let Some(credential) = &self.credential {
-            self.spawn_auth_token_refresh(credential.clone())?;
-        }
-
         Ok(())
     }
 
@@ -2042,7 +2207,12 @@ impl LighterExecutionClient {
     fn build_tx_context(&self, credential: &Credential) -> anyhow::Result<ReservedTxContext> {
         let key = self.signing_key(credential);
         let credential = key.credential;
-        let connection_epoch = self.ws_client.connection_epoch();
+        let socket = transaction_socket(
+            &self.ws_client,
+            self.maker_key.as_ref(),
+            credential.api_key_index(),
+        );
+        let connection_epoch = socket.connection_epoch();
         anyhow::ensure!(
             key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::NonceRefreshPending(connection_epoch),
@@ -2051,7 +2221,7 @@ impl LighterExecutionClient {
             .try_read_owned()
             .context("Lighter nonce refresh is in progress")?;
         anyhow::ensure!(
-            self.ws_client.connection_epoch() == connection_epoch
+            socket.connection_epoch() == connection_epoch
                 && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
@@ -2150,7 +2320,7 @@ impl LighterExecutionClient {
         if let Some(trace) = trace.as_mut() {
             trace.market_index = Some(plan.market_index);
         }
-        let context = self.order_dispatch_context(credential)?;
+        let context = self.order_dispatch_context(credential, plan.order.is_post_only())?;
 
         // The worker cannot revalidate the market or position from Cache after
         // waiting. Return even reduce-only orders to the strategy for a fresh decision.
@@ -2380,15 +2550,71 @@ impl LighterExecutionClient {
         })
     }
 
+    // Only a main-stream reconnect needs this comparison. The ordinary order path and
+    // independent maker reconnects never scan Cache. The engine owns all corrections.
+    fn verify_account_recovery(&self, epoch: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+                && self.dispatch.account_streams_ready.all_ready(),
+            "Lighter account streams are recovering"
+        );
+        let (reports, coverage) = self.dispatch.snapshot_positions_with_coverage();
+        anyhow::ensure!(
+            coverage.is_some_and(|skipped| skipped.is_empty())
+                && execution_instruments_pending(&self.core, &self.dispatch).is_empty(),
+            "Lighter account execution reconciliation pending"
+        );
+
+        let cache = self.core.cache();
+        let venue = Some(&self.core.venue);
+        let account = Some(&self.core.account_id);
+        anyhow::ensure!(
+            cache
+                .orders_inflight_refs(venue, None, None, account, None)
+                .is_empty(),
+            "Lighter order reconciliation pending"
+        );
+        let mut differences = AHashMap::<InstrumentId, Decimal>::new();
+        for report in reports {
+            differences.insert(report.instrument_id, report.signed_decimal_qty);
+        }
+
+        for position in cache.positions_open_refs(venue, None, None, account, None) {
+            *differences.entry(position.instrument_id).or_default() -=
+                position.signed_decimal_qty();
+        }
+        anyhow::ensure!(
+            differences.values().all(Decimal::is_zero),
+            "Lighter position reconciliation pending"
+        );
+        Ok(())
+    }
+
     // Bind create and modify intents before spawning. Protective cancels
     // and the long-lived renewal task can use a refreshed connection.
     fn order_dispatch_context(
         &self,
         credential: &Credential,
+        maker: bool,
     ) -> anyhow::Result<FanoutDispatchContext> {
         let mut context = self.fanout_dispatch_context(credential)?;
-        if self.tx_rate_limiter.separate_cancels() {
-            context.expected_epoch = Some(self.ws_client.connection_epoch());
+
+        if self.tx_rate_limiter.separate_cancels() || self.config.separate_maker_ws {
+            let epoch = self.ws_client.connection_epoch();
+            if maker && self.config.separate_maker_ws {
+                let session = self.ws_client.account_session(epoch);
+                anyhow::ensure!(session.is_current(), "Lighter account stream disconnected");
+
+                if self.reconciled_account_epoch.get() != Some(epoch) {
+                    self.verify_account_recovery(epoch)?;
+                    self.reconciled_account_epoch.set(Some(epoch));
+                }
+                context.account_session = Some(session);
+            }
+            context.expected_epoch = Some(epoch);
+            context.expected_maker_epoch = self
+                .maker_socket()
+                .map(LighterWebSocketClient::connection_epoch);
         }
         Ok(context)
     }
@@ -2403,6 +2629,8 @@ impl LighterExecutionClient {
             .context("Lighter task admission is closed")?;
         Ok(FanoutDispatchContext {
             expected_epoch: None,
+            expected_maker_epoch: None,
+            account_session: None,
             clock: self.clock,
             chain_id: self.config.chain_id(),
             integrator_account_index: self.integrator_account_index(),
@@ -3011,8 +3239,8 @@ impl LighterExecutionClient {
     }
 
     fn dispatch_signed_modify_order(&self, cmd: &ModifyOrder, credential: &Credential) {
-        let probe_context = match self.fanout_dispatch_context(credential) {
-            Ok(context) => context.probe_context(),
+        let context = match self.order_dispatch_context(credential, true) {
+            Ok(context) => context,
             Err(e) => {
                 log::warn!("Lighter modify probe unavailable: {e}");
                 self.deny_modify_commands(std::slice::from_ref(cmd), &e);
@@ -3032,7 +3260,7 @@ impl LighterExecutionClient {
             return;
         }
 
-        let prepared = match self.prepare_signed_modify_order(cmd, credential) {
+        let prepared = match self.prepare_signed_modify_order(cmd, &context) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let mut events = self.dispatch.order_events.lock();
@@ -3061,6 +3289,8 @@ impl LighterExecutionClient {
             }
         };
 
+        let probe_context = context.probe_context();
+        let account_session = context.account_session;
         let PreparedModifyOrder {
             command_id,
             client_order_id,
@@ -3075,8 +3305,10 @@ impl LighterExecutionClient {
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
 
-        let ws_client = self.ws_client.clone();
+        let ws_client =
+            transaction_socket(&self.ws_client, self.maker_key.as_ref(), api_key_index).clone();
         let dispatch = self.dispatch.clone();
+        let route = TxRoute::for_key(self.maker_key.as_ref(), api_key_index);
         let credential = self.maker_credential(credential).clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
@@ -3112,10 +3344,12 @@ impl LighterExecutionClient {
             spawn_order_probe(&pending, probe_context, false);
 
             let write = WsWrite {
+                started: CreateSendTrace::enabled().then(std::time::Instant::now),
                 epoch: connection_epoch,
                 id: &pending.tx_hash,
                 limiter: &tx_rate_limiter,
                 permit,
+                route,
                 types: &[LighterTxType::ModifyOrder as u8],
                 renewal: false,
             };
@@ -3125,6 +3359,7 @@ impl LighterExecutionClient {
                     tx_info,
                     Some(&pending.tx_hash),
                     connection_epoch,
+                    account_session,
                 )
                 .await;
             write.finish(&result);
@@ -3200,13 +3435,12 @@ impl LighterExecutionClient {
     fn prepare_signed_modify_order(
         &self,
         cmd: &ModifyOrder,
-        credential: &Credential,
+        context: &FanoutDispatchContext,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let plan = self.prepare_modify_order_plan(cmd)?;
-        let context = self.fanout_dispatch_context(credential)?;
-        let credential = self.maker_credential(credential);
-        let signer = credential.tx_signer()?;
-        let reserved = self.build_tx_context(credential)?;
+        let key = context.maker_signing_key();
+        let signer = key.credential.tx_signer()?;
+        let reserved = context.build_key_tx_context(key)?;
         context.sign_modify_order(&plan, reserved, signer)
     }
 
@@ -3481,10 +3715,12 @@ impl LighterExecutionClient {
             });
 
             let write = WsWrite {
+                started: CreateSendTrace::enabled().then(std::time::Instant::now),
                 epoch: connection_epoch,
                 id: &captured_tx_hash,
                 limiter: &tx_rate_limiter,
                 permit,
+                route: TxRoute::Main,
                 types: &[LighterTxType::UpdateLeverage as u8],
                 renewal: false,
             };
@@ -3494,6 +3730,7 @@ impl LighterExecutionClient {
                     tx_info,
                     Some(&captured_tx_hash),
                     connection_epoch,
+                    None,
                 )
                 .await;
             write.finish(&result);
@@ -3856,9 +4093,28 @@ fn ordinary_permit(limiter: &LighterTxRateLimiter) -> anyhow::Result<Option<TxPe
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+enum TxRoute {
+    Main,
+    MakerOnMain,
+    Maker,
+}
+
+impl TxRoute {
+    fn for_key(maker: Option<&MakerKey>, index: u8) -> Self {
+        match maker.filter(|key| key.credential.api_key_index() == index) {
+            Some(key) if key.socket.is_some() => Self::Maker,
+            Some(_) => Self::MakerOnMain,
+            None => Self::Main,
+        }
+    }
+}
+
 /// A permit is refundable until the writer starts. A dropped writer future or
 /// unknown write is counted conservatively and leaves order reconciliation intact.
 struct WsWrite<'a> {
+    route: TxRoute,
+    started: Option<std::time::Instant>,
     limiter: &'a LighterTxRateLimiter,
     permit: Option<TxPermit>,
     types: &'a [u8],
@@ -3869,6 +4125,27 @@ struct WsWrite<'a> {
 
 impl WsWrite<'_> {
     fn finish(mut self, result: &Result<(), LighterWsError>) {
+        if let Some(started) = self.started {
+            let monotonic_ns = timing::monotonic_ns();
+            let elapsed_ns = started.elapsed().as_nanos();
+            let utc_ns = CreateSendTrace::utc_ns();
+            log::info!(
+                target: "nautilus_lighter::latency",
+                "LIGHTER_TX_WRITE_TIMING_V1 {}",
+                serde_json::json!({
+                    "elapsed_ns": elapsed_ns,
+                    "utc_ns": utc_ns,
+                    "monotonic_ns": monotonic_ns,
+                    "maker_socket": matches!(self.route, TxRoute::Maker),
+                    "maker_key": !matches!(self.route, TxRoute::Main),
+                    "connection_epoch": self.epoch,
+                    "request_id": self.id,
+                    "tx_types": self.types,
+                    "ok": result.is_ok(),
+                })
+            );
+        }
+
         match result {
             Ok(()) => self.record(false),
             Err(e)
@@ -3920,6 +4197,8 @@ struct ReservedTxContext {
     send_reservation: TxSendReservation,
 }
 
+const MAKER_TX_ENDPOINT: &str = "lighter-maker-transactions";
+
 /// The account's second API key, which signs post-only creates, cancels, and modifies.
 ///
 /// Lighter queues a transaction behind slower ones on the same API key, so maker transactions
@@ -3928,6 +4207,7 @@ struct ReservedTxContext {
 #[derive(Clone, Debug)]
 struct MakerKey {
     credential: Credential,
+    socket: Option<Arc<LighterWebSocketClient>>,
     nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
     nonce_ready_connection_epoch: Arc<AtomicU64>,
     nonce_recovery_inflight: Arc<AtomicBool>,
@@ -3937,6 +4217,7 @@ impl MakerKey {
     fn new(credential: Credential) -> Self {
         Self {
             credential,
+            socket: None,
             nonce_submission_gate: Arc::new(tokio::sync::RwLock::new(())),
             nonce_ready_connection_epoch: Arc::new(AtomicU64::new(
                 NONCE_CONNECTION_EPOCH_UNAVAILABLE,
@@ -3959,6 +4240,11 @@ impl MakerKey {
             credential: Some(self.credential.clone()),
             submission_gate: Arc::clone(&self.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+            ws_client: self
+                .socket
+                .as_deref()
+                .unwrap_or(&template.ws_client)
+                .clone(),
             ..template.clone()
         }
     }
@@ -4589,6 +4875,8 @@ struct CancelOrderPlan {
 struct FanoutDispatchContext {
     /// A queued order cannot be silently signed on a replacement connection.
     expected_epoch: Option<u64>,
+    expected_maker_epoch: Option<u64>,
+    account_session: Option<AccountSession>,
     clock: &'static AtomicTime,
     chain_id: u32,
     integrator_account_index: Option<u64>,
@@ -4607,7 +4895,46 @@ struct FanoutDispatchContext {
     pending_tasks: TaskSpawner,
 }
 
+/// The signing key selects the socket for reservation, write and recovery alike.
+fn transaction_socket<'a>(
+    main: &'a LighterWebSocketClient,
+    maker: Option<&'a MakerKey>,
+    api_key_index: u8,
+) -> &'a LighterWebSocketClient {
+    maker
+        .filter(|key| key.credential.api_key_index() == api_key_index)
+        .and_then(|key| key.socket.as_deref())
+        .unwrap_or(main)
+}
+
 impl FanoutDispatchContext {
+    fn socket(&self, api_key_index: u8) -> &LighterWebSocketClient {
+        transaction_socket(&self.ws_client, self.maker_key.as_ref(), api_key_index)
+    }
+
+    fn original_epoch(&self, api_key_index: u8) -> Option<u64> {
+        if self
+            .maker_key
+            .as_ref()
+            .is_some_and(|m| m.credential.api_key_index() == api_key_index)
+        {
+            self.expected_maker_epoch.or(self.expected_epoch)
+        } else {
+            self.expected_epoch
+        }
+    }
+
+    fn batch_socket_unchanged(&self, plan: &BatchOrderPlan) -> bool {
+        let key = match plan {
+            BatchOrderPlan::Create(plan) => self.create_key(plan),
+            BatchOrderPlan::CreateGroup(_) => self.main_key(),
+            BatchOrderPlan::Modify(_) | BatchOrderPlan::Cancel(..) => self.maker_signing_key(),
+        };
+        let index = key.credential.api_key_index();
+        self.original_epoch(index)
+            .is_none_or(|epoch| epoch == self.socket(index).connection_epoch())
+    }
+
     /// The main key: account reads, account-wide cancellation, and non-post-only creates.
     fn main_key(&self) -> SigningKey<'_> {
         SigningKey {
@@ -4805,10 +5132,12 @@ impl FanoutDispatchContext {
                     );
                 }
                 let write = WsWrite {
+                    started: CreateSendTrace::enabled().then(std::time::Instant::now),
                     epoch: connection_epoch,
                     id: &dispatched_hash,
                     limiter: &tx_rate_limiter,
                     permit,
+                    route: TxRoute::Main,
                     types: &[LighterTxType::CancelAllOrders as u8],
                     renewal: require_execution,
                 };
@@ -4817,6 +5146,7 @@ impl FanoutDispatchContext {
                     tx_info,
                     Some(&dispatched_hash),
                     connection_epoch,
+                    None,
                 ).await;
                 write.finish(&response);
 
@@ -5037,9 +5367,7 @@ impl FanoutDispatchContext {
                             }
                             Err(e)
                                 if should_retry_batch_signing(&e)
-                                    && self.expected_epoch.is_none_or(|epoch| {
-                                        epoch == self.ws_client.connection_epoch()
-                                    }) =>
+                                    && self.batch_socket_unchanged(plan) =>
                             {
                                 break;
                             }
@@ -5119,7 +5447,9 @@ impl FanoutDispatchContext {
             account_id: self.emitter.account_id(),
             clock: self.clock,
             emitter: self.emitter.clone(),
-            connection_epoch: self.ws_client.connection_epoch_atomic(),
+            connection_epoch: self
+                .socket(self.maker_signing_key().credential.api_key_index())
+                .connection_epoch_atomic(),
             cancellation_token: self.pending_tasks.cancellation_token(),
             pending_tasks: self.pending_tasks.clone(),
         }
@@ -5222,6 +5552,9 @@ impl FanoutDispatchContext {
 
     /// Reserves a nonce of `key` for a transaction other than a cancel.
     fn build_key_tx_context(&self, key: SigningKey<'_>) -> anyhow::Result<ReservedTxContext> {
+        if let Some(session) = &self.account_session {
+            anyhow::ensure!(session.is_current(), "Lighter account connection changed");
+        }
         self.build_cancel_tx_context(key, None)
     }
 
@@ -5233,7 +5566,12 @@ impl FanoutDispatchContext {
         turn: Option<&CancelTurn>,
     ) -> anyhow::Result<ReservedTxContext> {
         let credential = key.credential;
-        let connection_epoch = self.ws_client.connection_epoch();
+        let socket = transaction_socket(
+            &self.ws_client,
+            self.maker_key.as_ref(),
+            credential.api_key_index(),
+        );
+        let connection_epoch = socket.connection_epoch();
         anyhow::ensure!(
             key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::NonceRefreshPending(connection_epoch),
@@ -5242,9 +5580,9 @@ impl FanoutDispatchContext {
             .try_read_owned()
             .context("Lighter nonce refresh is in progress")?;
         anyhow::ensure!(
-            self.expected_epoch
+            self.original_epoch(credential.api_key_index())
                 .is_none_or(|epoch| epoch == connection_epoch)
-                && self.ws_client.connection_epoch() == connection_epoch
+                && socket.connection_epoch() == connection_epoch
                 && key.ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
             TxPreparationError::StateChanged,
         );
@@ -5504,20 +5842,23 @@ impl FanoutDispatchContext {
 
         CreateSendTrace::mark(&mut trace, CreateSendMark::WsCall);
         let write = WsWrite {
+            started: CreateSendTrace::enabled().then(std::time::Instant::now),
             epoch: connection_epoch,
             id: &tx_hash,
             limiter: &self.tx_rate_limiter,
             permit,
+            route: TxRoute::for_key(self.maker_key.as_ref(), api_key_index),
             types: &[LighterTxType::CreateOrder as u8],
             renewal: false,
         };
         let ws_result = self
-            .ws_client
+            .socket(api_key_index)
             .send_tx_on_connection(
                 LighterTxType::CreateOrder as u8,
                 tx_info,
                 Some(&tx_hash),
                 connection_epoch,
+                self.account_session.clone(),
             )
             .await;
         write.finish(&ws_result);
@@ -5701,20 +6042,23 @@ impl FanoutDispatchContext {
         }
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
         let write = WsWrite {
+            started: CreateSendTrace::enabled().then(std::time::Instant::now),
             epoch: connection_epoch,
             id: &prepared.tx_hash,
             limiter: &self.tx_rate_limiter,
             permit,
+            route: TxRoute::for_key(self.maker_key.as_ref(), prepared.api_key_index),
             types: &[LighterTxType::CancelOrder as u8],
             renewal: false,
         };
         let result = self
-            .ws_client
+            .socket(prepared.api_key_index)
             .send_tx_on_connection(
                 LighterTxType::CancelOrder as u8,
                 prepared.tx_info.clone(),
                 Some(&prepared.tx_hash),
                 connection_epoch,
+                None,
             )
             .await;
         write.finish(&result);
@@ -5832,16 +6176,26 @@ impl FanoutDispatchContext {
         }
 
         let write = WsWrite {
+            started: CreateSendTrace::enabled().then(std::time::Instant::now),
             epoch: connection_epoch,
             id: &id,
             limiter: &self.tx_rate_limiter,
             permit,
+            route: TxRoute::for_key(self.maker_key.as_ref(), group[0].pending.api_key_index),
             types: &types,
             renewal: false,
         };
         let result = self
-            .ws_client
-            .send_tx_batch_on_connection(data, connection_epoch)
+            .socket(group[0].pending.api_key_index)
+            .send_tx_batch_on_connection(
+                data,
+                connection_epoch,
+                if cancel {
+                    None
+                } else {
+                    self.account_session.clone()
+                },
+            )
             .await;
         write.finish(&result);
 
@@ -6347,20 +6701,21 @@ impl Drop for TxDispatchGuard {
 fn handle_send_tx_ack_for_connection(
     dispatch: &WsDispatchState,
     account_index: Option<i64>,
-    connection_epoch: u64,
+    connection: impl Into<TxConnection>,
     code: i64,
     tx_hash: Option<&str>,
 ) -> Option<PendingSendTx> {
+    let connection = connection.into();
     let popped = match tx_hash {
         Some(hash) => {
-            let matched = dispatch.remove_pending_sendtx_by_hash(connection_epoch, hash);
+            let matched = dispatch.remove_pending_sendtx_by_hash(connection, hash);
             if matched.is_none() {
                 log::warn!("Lighter sendTx ack unmatched: tx_hash={hash} code={code}");
             }
 
             matched
         }
-        None => dispatch.pop_pending_sendtx_if_only(connection_epoch),
+        None => dispatch.pop_pending_sendtx_if_only(connection),
     };
 
     if let (Some(pending), Some(account_index)) = (&popped, account_index)
@@ -6410,7 +6765,7 @@ fn handle_send_tx_batch_result(
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
     account_index: Option<i64>,
-    connection_epoch: u64,
+    connection: impl Into<TxConnection>,
     now: UnixNanos,
     id: &str,
     code: i64,
@@ -6418,13 +6773,12 @@ fn handle_send_tx_batch_result(
     tx_hashes: &[String],
     metadata: &crate::websocket::messages::SendTxResponseMetadata,
 ) -> (Vec<PendingSendTx>, Option<NonceResync>) {
+    let connection = connection.into();
     let mut pending: Vec<_> = dispatch
         .pending_sendtx
         .lock()
         .iter()
-        .filter(|pending| {
-            pending.connection_epoch == connection_epoch && pending.batch_id.as_deref() == Some(id)
-        })
+        .filter(|pending| connection.matches(pending) && pending.batch_id.as_deref() == Some(id))
         .cloned()
         .collect();
 
@@ -6441,7 +6795,7 @@ fn handle_send_tx_batch_result(
                 handle_send_tx_ack_for_connection(
                     dispatch,
                     account_index,
-                    connection_epoch,
+                    connection,
                     code,
                     Some(&pending.tx_hash),
                 )
@@ -6458,12 +6812,12 @@ fn handle_send_tx_batch_result(
         }
 
         if !acked.is_empty() {
-            metadata.log_matched(connection_epoch, id);
+            metadata.log_matched(connection.epoch, id);
         }
         return (acked, None);
     }
 
-    metadata.log_matched(connection_epoch, id);
+    metadata.log_matched(connection.epoch, id);
     // Roll back newest first so a rejected contiguous batch releases every nonce
     pending.sort_unstable_by_key(|pending| std::cmp::Reverse(pending.nonce));
     let mut resync = None;
@@ -6473,7 +6827,7 @@ fn handle_send_tx_batch_result(
             dispatch,
             emitter,
             account_index,
-            connection_epoch,
+            connection,
             now,
             SendTxRejectionSource::Ack,
             Some(code),
@@ -8294,7 +8648,7 @@ fn handle_send_tx_rejection_for_connection(
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
     account_index: Option<i64>,
-    connection_epoch: u64,
+    connection: impl Into<TxConnection>,
     now: UnixNanos,
     source: SendTxRejectionSource,
     code: Option<i64>,
@@ -8302,15 +8656,16 @@ fn handle_send_tx_rejection_for_connection(
     tx_hash: Option<&str>,
     metadata: Option<&crate::websocket::messages::SendTxResponseMetadata>,
 ) -> Option<NonceResync> {
+    let connection = connection.into();
     let invalid_nonce = code == Some(LIGHTER_ERROR_CODE_INVALID_NONCE);
     let failure = venue_rejection_failure(code, message);
 
     let pending = match tx_hash {
-        Some(hash) => dispatch.remove_pending_sendtx_by_hash(connection_epoch, hash),
+        Some(hash) => dispatch.remove_pending_sendtx_by_hash(connection, hash),
         None => match source {
-            SendTxRejectionSource::Ack => dispatch.pop_pending_sendtx_if_only(connection_epoch),
+            SendTxRejectionSource::Ack => dispatch.pop_pending_sendtx_if_only(connection),
             SendTxRejectionSource::BareError => dispatch.pop_pending_sendtx_if_only_within(
-                connection_epoch,
+                connection,
                 now,
                 SENDTX_BARE_ERROR_WINDOW_MS,
             ),
@@ -8325,7 +8680,7 @@ fn handle_send_tx_rejection_for_connection(
     };
 
     if let Some(metadata) = metadata {
-        metadata.log_matched(connection_epoch, &pending.tx_hash);
+        metadata.log_matched(connection.epoch, &pending.tx_hash);
     }
 
     reject_pending_sendtx(
@@ -8946,8 +9301,12 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         let ws_client = self.ws_client.clone();
+        let maker_socket = self.maker_socket().cloned();
         let setup_guard = TaskGroupGuard::new(&[&self.pending_tasks], move || {
             ws_client.begin_shutdown();
+            if let Some(maker) = maker_socket {
+                maker.begin_shutdown();
+            }
         });
 
         self.auth_refresh_notify = Arc::new(tokio::sync::Notify::new());
@@ -9033,15 +9392,6 @@ impl ExecutionClient for LighterExecutionClient {
                     "{e}; failed to roll back partial Lighter connection: {shutdown_error}"
                 )),
             };
-        }
-
-        self.nonce_ready_connection_epoch
-            .store(self.ws_client.connection_epoch(), Ordering::Release);
-
-        if let Some(maker) = &self.maker_key {
-            maker
-                .nonce_ready_connection_epoch
-                .store(self.ws_client.connection_epoch(), Ordering::Release);
         }
 
         let ready = async {
@@ -9191,7 +9541,7 @@ impl ExecutionClient for LighterExecutionClient {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
                 .and_then(|plan| {
-                    let context = self.order_dispatch_context(credential)?;
+                    let context = self.order_dispatch_context(credential, false)?;
                     self.spawn_task("submit_grouped_orders", async move {
                         context
                             .dispatch_batch_plans(vec![BatchOrderPlan::CreateGroup(plan)])
@@ -9272,7 +9622,23 @@ impl ExecutionClient for LighterExecutionClient {
             return Ok(());
         }
 
-        let context = self.order_dispatch_context(credential)?;
+        let context = match self.order_dispatch_context(
+            credential,
+            pack.is_some() || plans.iter().any(|plan| plan.order.is_post_only()),
+        ) {
+            Ok(context) => context,
+            Err(e) => {
+                for plan in &plans {
+                    self.emitter
+                        .emit_order_denied(&plan.order, &format!("{e:#}"));
+                }
+
+                if let Some(tag) = &pack {
+                    self.count_denied_pack_list(tag);
+                }
+                return Ok(());
+            }
+        };
         let plans = plans
             .into_iter()
             .map(|plan| BatchOrderPlan::Create(Box::new(plan)))
@@ -9316,7 +9682,7 @@ impl ExecutionClient for LighterExecutionClient {
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
 
         let context = self
-            .order_dispatch_context(credential)
+            .order_dispatch_context(credential, true)
             .inspect_err(|e| self.deny_modify_commands(&cmd.modifies, e))?;
         let mut plans = Vec::with_capacity(cmd.modifies.len());
         for modify in &cmd.modifies {
@@ -11158,10 +11524,8 @@ async fn collect_fill_reports(
         };
 
         for trade in &response.trades {
-            let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
-                .ok()
-                .flatten()
-                .is_some_and(|ts| outside_report_window(ts, cmd.start, cmd.end));
+            let outside_window = fill_execution_time(trade)
+                .is_ok_and(|ts| outside_report_window(ts, cmd.start, cmd.end));
 
             let Some(report) = collect_scoped_fill_report(
                 trade,
@@ -11186,14 +11550,13 @@ async fn collect_fill_reports(
             }
 
             markets.insert(trade.market_id);
-            reports.push(report);
+            reports.push((match_order(trade), report));
         }
 
         let page_oldest = response
             .trades
             .iter()
-            .filter_map(|trade| u64::try_from(trade.timestamp).ok())
-            .map(|timestamp_ms| UnixNanos::from(timestamp_ms.saturating_mul(1_000_000)))
+            .filter_map(|trade| fill_execution_time(trade).ok())
             .min();
 
         if let Some(page_oldest) = page_oldest {
@@ -11237,8 +11600,10 @@ async fn collect_fill_reports(
         }
     }
 
+    // A block can span multiple descending pages.
+    reports.sort_by_key(|(key, _)| *key);
     Ok(FillSweep {
-        reports,
+        reports: reports.into_iter().map(|(_, report)| report).collect(),
         covers_window,
         withheld_instruments: AHashSet::new(),
     })
@@ -14706,7 +15071,7 @@ async fn collect_terminal_trades(
         }
     }
 
-    trades.sort_by_key(|trade| (trade.timestamp, trade.trade_id));
+    trades.sort_by_key(match_order);
     Ok(trades)
 }
 
@@ -15130,6 +15495,7 @@ mod tests {
             private_key: Some(TEST_PRIVATE_KEY.into()),
             maker_api_key_index: None,
             maker_private_key: None,
+            separate_maker_ws: false,
             base_url_http: Some("http://127.0.0.1:1".to_string()),
             base_url_ws: Some("ws://127.0.0.1:1/stream".to_string()),
             proxy_url: None,
@@ -15291,6 +15657,7 @@ mod tests {
         trade.bid_id = order.order_index;
         trade.bid_id_str = Some(order.order_id.clone());
         trade.timestamp = fill_millis;
+        trade.transaction_time = fill_millis * 1_000;
         trade.size = order.filled_base_amount;
         trade.usd_amount = order.filled_quote_amount;
         let venue_order_id = VenueOrderId::new(&order.order_id);
@@ -15389,6 +15756,19 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) {
         create_execution_client_with_config(test_config())
+    }
+
+    #[rstest]
+    fn separate_socket_requires_maker_credentials() {
+        let (client, _, _) = create_execution_client();
+        let mut config = test_config();
+        config.separate_maker_ws = true;
+        let error = LighterExecutionClient::new(client.core, config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a separate maker API key")
+        );
     }
 
     #[rstest]
@@ -15603,7 +15983,7 @@ mod tests {
         let order = test_limit_order(&mut test_order_factory(), id, "O-BEFORE-RECONNECT");
         let plan = client.prepare_create_order_plan(&order, None).unwrap();
         let context = client
-            .order_dispatch_context(client.credential.as_ref().unwrap())
+            .order_dispatch_context(client.credential.as_ref().unwrap(), false)
             .unwrap();
         let batch = context.dispatch_batch_plans(vec![BatchOrderPlan::Create(Box::new(plan))]);
 
@@ -15768,6 +16148,8 @@ mod tests {
             LighterTxType::CreateOrder as u8,
         ];
         let write = |types, renewal| WsWrite {
+            route: TxRoute::Main,
+            started: None,
             epoch: 1,
             id: "test",
             limiter: &limiter,
@@ -24643,7 +25025,7 @@ mod tests {
         assert_eq!(actual.last_px, Price::from("2352.73"));
         assert_eq!(actual.currency, Currency::USDC());
         assert_eq!(actual.liquidity_side, LiquiditySide::Maker);
-        assert_eq!(actual.ts_event, UnixNanos::from(1_777_941_384_181_000_000));
+        assert_eq!(actual.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
         assert_eq!(actual.ts_init, UnixNanos::from(2));
         assert!(!actual.reconciliation);
         assert_eq!(actual.position_id, None);
@@ -30205,6 +30587,7 @@ mod tests {
         first.ask_id_str = Some(child_frame.order_id.clone());
         first.trade_id_str = Some("900002".to_string());
         first.timestamp = opening.timestamp + i64::from(!same_timestamp);
+        first.transaction_time = opening.transaction_time + 1_000 * i64::from(!same_timestamp);
         first.size = Decimal::from_str("0.0200").unwrap();
         first.price = Decimal::from_str("200.00").unwrap();
         first.usd_amount = first.size * first.price;
@@ -30258,6 +30641,8 @@ mod tests {
         addition.bid_id_str = Some(extra_frame.order_id);
         addition.trade_id_str = Some("900003".to_string());
         addition.timestamp = opening.timestamp + 2 * i64::from(!same_timestamp);
+        addition.transaction_time =
+            opening.transaction_time + 1_000 * 2 * i64::from(!same_timestamp);
         addition.size = Decimal::from_str("0.0600").unwrap();
         addition.price = Decimal::from_str("50.00").unwrap();
         addition.usd_amount = addition.size * addition.price;
@@ -30277,6 +30662,7 @@ mod tests {
         let mut last = first;
         last.trade_id_str = Some("900004".to_string());
         last.timestamp = opening.timestamp + 3 * i64::from(!same_timestamp);
+        last.transaction_time = opening.transaction_time + 1_000 * 3 * i64::from(!same_timestamp);
         child_frame.status = LighterOrderStatus::Filled;
         child_frame.remaining_base_amount = Decimal::ZERO;
         child_frame.filled_base_amount = Decimal::from_str("0.0400").unwrap();
@@ -31521,6 +31907,7 @@ mod tests {
         trade.trade_id += 1;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.timestamp += 1;
+        trade.transaction_time += 1_000;
 
         trade.size = if reduced {
             Decimal::new(20, 4)
@@ -32142,6 +32529,7 @@ mod tests {
             later.trade_id += 1;
             later.trade_id_str = Some(later.trade_id.to_string());
             later.timestamp += 1;
+            later.transaction_time += 1_000;
             later.size = Decimal::new(10, 4);
             later.usd_amount = later.size * later.price;
             rest_order.filled_base_amount += later.size;
@@ -32438,6 +32826,7 @@ mod tests {
             late.trade_id += 1;
             late.trade_id_str = Some(late.trade_id.to_string());
             late.timestamp += 1;
+            late.transaction_time += 1_000;
             late.size = Decimal::new(10, 4);
             late.usd_amount = late.size * late.price;
             order.filled_base_amount += late.size;
@@ -32582,6 +32971,7 @@ mod tests {
         trade.trade_id += 1;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.timestamp += 1;
+        trade.transaction_time += 1_000;
         trade.size = Decimal::new(10, 4);
         trade.usd_amount = trade.size * trade.price;
         dispatch_terminal_modify_test_trade(&rig, &trade, UnixNanos::from(4));
@@ -32628,6 +33018,7 @@ mod tests {
         last.trade_id += 1;
         last.trade_id_str = Some(last.trade_id.to_string());
         last.timestamp += 1;
+        last.transaction_time += 1_000;
         last.size = Decimal::new(10, 4);
         last.usd_amount = last.size * last.price;
         latest.filled_base_amount += last.size;
@@ -34188,6 +34579,7 @@ mod tests {
         second.trade_id += 1;
         second.trade_id_str = Some(second.trade_id.to_string());
         second.timestamp += 1;
+        second.transaction_time += 1_000;
         second.size = Decimal::from_str("0.0010").unwrap();
         second.usd_amount = second.size * second.price;
         let second_id = parse_lighter_trade_id(&second).unwrap();
@@ -35851,10 +36243,12 @@ mod tests {
         first.size = Decimal::new(1, 3);
         first.usd_amount = first.size * first.price;
         first.timestamp -= 10;
+        first.transaction_time -= 10_000;
         let mut last = first.clone();
         last.trade_id += 1;
         last.trade_id_str = Some(last.trade_id.to_string());
         last.timestamp += 20;
+        last.transaction_time += 20_000;
         trade.trade_id += 2;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.bid_id = later_venue.as_str().parse().unwrap();

@@ -239,6 +239,7 @@ fn test_python_maker_api_key(#[case] maker_api_key_index: Option<u8>) {
 
         if let Some(index) = maker_api_key_index {
             kwargs.set_item("maker_api_key_index", index).unwrap();
+            kwargs.set_item("separate_maker_ws", true).unwrap();
             kwargs
                 .set_item("maker_private_key", "maker-secret")
                 .unwrap();
@@ -261,6 +262,7 @@ fn test_python_maker_api_key(#[case] maker_api_key_index: Option<u8>) {
             .extract::<PyRef<LighterExecutionClientConfig>>()
             .unwrap();
         assert_eq!(config.maker_api_key_index, maker_api_key_index);
+        assert_eq!(config.separate_maker_ws, maker_api_key_index.is_some());
         assert_eq!(
             config
                 .maker_private_key

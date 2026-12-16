@@ -106,7 +106,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::{ratelimiter::quota::Quota, websocket::TransportBackend};
+use nautilus_network::{error::SendError, ratelimiter::quota::Quota, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -215,6 +215,9 @@ struct TestServerState {
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    connection_sequence: Arc<AtomicUsize>,
+    tx_connections: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    subscription_connections: Arc<tokio::sync::Mutex<Vec<usize>>>,
     rest_send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
     account_type: Arc<tokio::sync::Mutex<Option<u8>>>,
     api_keys: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -269,6 +272,7 @@ struct TestServerState {
     send_tx_completed: tokio::sync::broadcast::Sender<()>,
     inbox_tx: tokio::sync::broadcast::Sender<String>,
     close_after_next_frame: Arc<AtomicBool>,
+    upgrade_gate: Arc<tokio::sync::Mutex<()>>,
     subscribe_ack_delay_ms: Arc<AtomicU64>,
     tx_hash_seq: Arc<AtomicI64>,
     // Mirrors the real venue contract: after each `account_all_*` subscribe
@@ -292,6 +296,9 @@ impl Default for TestServerState {
             subscribes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             unsubscribes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             send_txs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            connection_sequence: Arc::default(),
+            tx_connections: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            subscription_connections: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             rest_send_txs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             account_type: Arc::new(tokio::sync::Mutex::new(Some(0))),
             api_keys: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -347,6 +354,7 @@ impl Default for TestServerState {
             send_tx_completed,
             inbox_tx,
             close_after_next_frame: Arc::new(AtomicBool::new(false)),
+            upgrade_gate: Arc::default(),
             subscribe_ack_delay_ms: Arc::new(AtomicU64::new(0)),
             tx_hash_seq: Arc::new(AtomicI64::new(0)),
             auto_emit_account_subscribed_frames: Arc::new(AtomicBool::new(true)),
@@ -763,6 +771,7 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
+    drop(state.upgrade_gate.lock().await);
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
@@ -822,10 +831,8 @@ fn account_subscribed_frame(channel: &str) -> Option<Value> {
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
-    {
-        let mut count = state.connection_count.lock().await;
-        *count += 1;
-    }
+    let connection = state.connection_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    *state.connection_count.lock().await += 1;
 
     let (mut sink, mut stream) = socket.split();
     let _ = sink
@@ -867,6 +874,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
 
                 match kind {
                     "subscribe" => {
+                        state.subscription_connections.lock().await.push(connection);
                         state.subscribes.lock().await.push(value.clone());
 
                         let channel = value
@@ -919,6 +927,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         }
                     }
                     "jsonapi/sendtxbatch" => {
+                        state.tx_connections.lock().await.push(connection);
                         state.send_txs.lock().await.push(value.clone());
                         let infos = batch_tx_infos(&value);
                         let types: Vec<u8> = serde_json::from_str(value["data"]["tx_types"].as_str().unwrap()).unwrap();
@@ -934,6 +943,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                         let _ = state.send_tx_completed.send(());
                     }
                     "jsonapi/sendtx" => {
+                        state.tx_connections.lock().await.push(connection);
                         state.send_txs.lock().await.push(value);
 
                         // Ack so the handler clears the pending sendTx head.
@@ -1122,6 +1132,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         private_key: Some(PRIVATE_KEY_HEX.into()),
         maker_api_key_index: None,
         maker_private_key: None,
+        separate_maker_ws: false,
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/stream")),
         proxy_url: None,
@@ -8785,8 +8796,10 @@ async fn test_generate_bounded_mass_status_marks_truncated_trade_history_incompl
     );
     assert_eq!(fill_reports.len(), 1);
     assert_eq!(venue_fills.len(), 2);
-    assert_eq!(venue_fills[0].trade_id, TradeId::from("19209006931"));
-    assert_eq!(venue_fills[1].trade_id, TradeId::from("19209006932"));
+    // The retained edge on page two precedes the closing fill on page one.
+    assert!(venue_fills[0].ts_event < venue_fills[1].ts_event);
+    assert_eq!(venue_fills[0].trade_id, TradeId::from("19209006932"));
+    assert_eq!(venue_fills[1].trade_id, TradeId::from("19209006931"));
     assert_eq!(mass_status.position_reports().len(), 1);
 
     client.disconnect().await.expect("disconnect");
@@ -9281,6 +9294,48 @@ async fn test_generate_mass_status_excludes_old_fill_without_poisoning_replay() 
     client.disconnect().await.expect("disconnect");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_private_frame_delivers_split_fills_in_match_order() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let order = make_limit_order(
+        "O-SPLIT-MATCH",
+        OrderSide::Buy,
+        Quantity::from("0.2672"),
+        Price::from("2352.73"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).unwrap();
+    let _ = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    await_send_tx_count(&state, 1).await;
+    let id = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let second = http_trade_fixture(19_209_006_903, id);
+    let mut first = http_trade_fixture(19_209_006_902, id);
+    first["transaction_time"] = json!(1_777_941_384_181_525_i64);
+    state.push_frame(&json!({"type":"update/account_all_trades","channel":format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),"trades":{"0":[second,first]}}));
+    let mut ts = Vec::new();
+
+    for _ in 0..2 {
+        let Some(ExecutionEvent::Order(OrderEventAny::Filled(f))) =
+            next_event_matching(&mut rx, Duration::from_secs(2), |e| {
+                matches!(e, ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            })
+            .await
+        else {
+            panic!("missing typed fill")
+        };
+        ts.push(f.ts_event.as_u64());
+    }
+    assert_eq!(ts, [1_777_941_384_181_525_000, 1_777_941_384_181_586_000]);
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[case::server_close(false)]
 #[case::shutdown_notice(true)]
@@ -9568,11 +9623,12 @@ async fn test_generate_fill_reports_keeps_recent_fill_on_start_boundary_page(
     recent_trade["timestamp"] = json!(now_ms);
     recent_trade["transaction_time"] = json!(now_ms * 1_000);
     let mut boundary_trade = http_trade_fixture(19_209_006_908, 42);
-    boundary_trade["timestamp"] = json!(start_ms);
+    // The block straddles the requested window. Only one execution belongs inside it.
+    boundary_trade["timestamp"] = json!(start_ms - 1);
     boundary_trade["transaction_time"] = json!(start_ms * 1_000);
     let mut old_trade = http_trade_fixture(19_209_006_906, 42);
     old_trade["timestamp"] = json!(start_ms - 1);
-    old_trade["transaction_time"] = json!((start_ms - 1) * 1_000);
+    old_trade["transaction_time"] = json!(start_ms * 1_000 - 1);
     *state.trades_response.lock().await = Some(json!({
         "code": 200,
         "trades": [recent_trade, boundary_trade, old_trade],
@@ -9600,7 +9656,7 @@ async fn test_generate_fill_reports_keeps_recent_fill_on_start_boundary_page(
         .iter()
         .map(|report| report.trade_id.to_string())
         .collect::<Vec<_>>();
-    assert_eq!(trade_ids, ["19209006907", "19209006908"]);
+    assert_eq!(trade_ids, ["19209006908", "19209006907"]);
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.expect("disconnect");
@@ -9621,8 +9677,8 @@ async fn test_generate_fill_reports_dedupes_across_http_pages(#[values(false, tr
     second["bid_id"] = json!(562_947_905_631_054_i64);
     second["bid_id_str"] = json!("562947905631054");
     state.trades_responses.lock().await.extend([
-        json!({"code":200,"trades":[first.clone()],"next_cursor":"next-page"}),
-        json!({"code":200,"trades":[first,second]}),
+        json!({"code":200,"trades":[second.clone()],"next_cursor":"next-page"}),
+        json!({"code":200,"trades":[second,first]}),
     ]);
 
     let reports = generate_fill_reports(
@@ -9676,7 +9732,7 @@ async fn test_generate_fill_reports_dedupes_across_http_pages(#[values(false, tr
         assert_eq!(report.commission, Money::from(commission));
         assert_eq!(report.liquidity_side, LiquiditySide::Taker);
         assert_eq!(report.venue_position_id, None);
-        assert_eq!(report.ts_event, UnixNanos::from(1_777_941_384_181_000_000));
+        assert_eq!(report.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
     }
 
     assert_eq!(reports[0].ts_init, reports[1].ts_init);
@@ -10200,7 +10256,7 @@ fn assert_commission_recovery_fill(order: &OrderAny, trade_id: TradeId) {
     assert_eq!(fill.currency, Currency::USDC());
     assert_eq!(fill.commission, Some(Money::from("0.06160765 USDC")));
     assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
-    assert_eq!(fill.ts_event, UnixNanos::from(1_777_941_384_181_000_000));
+    assert_eq!(fill.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
     assert_eq!(order.filled_qty(), Quantity::from("0.1336"));
     assert_eq!(order.trade_ids(), vec![&trade_id]);
     assert_eq!(
@@ -14419,7 +14475,7 @@ async fn shutdown_gap_fill_delivery_tracks_application(
     assert_eq!(report.liquidity_side, LiquiditySide::Taker);
     assert_eq!(report.avg_px, None);
     assert_eq!(report.venue_position_id, None);
-    assert_eq!(report.ts_event, UnixNanos::from(1_777_941_384_181_000_000));
+    assert_eq!(report.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
     let repeated = client.generate_fill_reports(command).await.unwrap();
     assert_eq!(repeated.len(), 1);
     assert_eq!(repeated[0].trade_id, report.trade_id);
@@ -15442,9 +15498,15 @@ async fn test_account_cancel_receipt_settles_unanswered_create(
 async fn test_scheduled_cancel_arming_failure_cleans_session(
     #[case] status: i64,
     #[case] event: &str,
+    #[values(false, true)] separate_maker_ws: bool,
 ) {
-    let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
+    let (addr, state) = start_maker_server().await;
+    let mut config = if separate_maker_ws {
+        build_maker_config(addr)
+    } else {
+        build_config(addr)
+    };
+    config.separate_maker_ws = separate_maker_ws;
     config.scheduled_cancel_timeout_secs = Some(420);
     let (mut client, _, _) = build_client_with(config);
     let mut response = json!({"status": status, "event_info": event});
@@ -15464,6 +15526,11 @@ async fn test_scheduled_cancel_arming_failure_cleans_session(
     client.connect().await.unwrap();
     client.disconnect().await.unwrap();
     assert_eq!(state.send_txs().await.len(), 2);
+    assert!(client.session_tasks_finished());
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        [1, if separate_maker_ws { 3 } else { 2 }]
+    );
     assert!(
         state
             .send_txs()
@@ -15857,9 +15924,14 @@ fn disarm_pack_deadline(client: &LighterExecutionClient) {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_maker_key_signs_post_only_creates_cancels_and_modifies() {
+async fn test_maker_key_signs_post_only_creates_cancels_and_modifies(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
     let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    let (mut client, _rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
     client.connect().await.expect("connect");
     // The main key is read again after the startup integrator approval
     assert_eq!(
@@ -15926,7 +15998,27 @@ async fn test_maker_key_signs_post_only_creates_cancels_and_modifies() {
             (16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 2),
         ]
     );
+    let maker = if separate_maker_ws { 2 } else { 1 };
+    assert_eq!(*state.connection_count.lock().await, maker);
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        [1, 1, maker, maker, maker, 1]
+    );
+    assert!(
+        state
+            .subscription_connections
+            .lock()
+            .await
+            .iter()
+            .all(|id| *id == 1)
+    );
     client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(3),
+    )
+    .await;
 }
 
 #[rstest]
@@ -16065,6 +16157,255 @@ async fn test_order_list_needing_both_keys_is_denied(#[case] maker_key: bool) {
     client.disconnect().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_maker_socket_cancels_but_never_quotes_across_main_outage() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws: true,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.unwrap();
+    let old_epoch = client.ws_client.connection_epoch();
+    let admitted = client.ws_client.account_session(old_epoch);
+    let (old, venue) = cache_working_quote(&cache, "O-CANCEL", eth_perp_id(), "281476929510111");
+    let (modified, other) =
+        cache_working_quote(&cache, "O-MODIFY", eth_perp_id(), "281476929510112");
+    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, held.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&held), "P-MAIN", 1))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    let gate = state.upgrade_gate.lock().await;
+    state.close_after_next_frame.store(true, Ordering::Release);
+    client
+        .schedule_cancel(Some(client.clock.get_time_ms() + 600_000))
+        .await
+        .unwrap();
+    wait_until_async(
+        || async { !client.ws_client.is_active() },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(client.maker_socket().unwrap().is_active());
+    client
+        .cancel_order(cancel_command_for(&old, venue, Some("P-MAIN")))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
+    );
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == held.client_order_id())
+    );
+    let quote = make_quote("O-BLACKOUT", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == quote.client_order_id())
+    );
+    client
+        .modify_order(modify_command(modified.client_order_id(), other, "2310.00"))
+        .unwrap();
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::ModifyDenied(e)) if e.client_order_id == modified.client_order_id())
+    );
+    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
+    state
+        .auto_emit_account_subscribed_frames
+        .store(false, Ordering::Release);
+    drop(gate);
+    wait_until_async(
+        || async {
+            let epoch = client.ws_client.connection_epoch();
+            epoch > old_epoch
+                && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    let context = || client.order_dispatch_context(client.credential.as_ref().unwrap(), true);
+    assert!(context().is_err());
+
+    for name in [
+        "account_all_orders",
+        "account_all_trades",
+        "account_all_positions",
+        "account_all_assets",
+        "user_stats",
+    ] {
+        state.push_frame(
+            &account_subscribed_frame(&format!("{name}:{TEST_ACCOUNT_INDEX}")).unwrap(),
+        );
+    }
+    wait_until_async(
+        || async { client.dispatch.account_streams_ready.all_ready() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let now = client.clock.get_time_ns();
+    let position = PositionStatusReport::new(
+        account_id(),
+        eth_perp_id(),
+        PositionSide::Long,
+        Quantity::from("0.0020"),
+        now,
+        now,
+        None,
+        None,
+        Some(Decimal::from(2352)),
+    );
+    client
+        .dispatch
+        .replace_position_snapshot(&[position], &[], &[]);
+    assert!(matches!(context(), Err(e) if e.to_string().contains("position reconciliation")));
+    client.dispatch.replace_position_snapshot(&[], &[], &[0]);
+    assert!(context().is_err());
+    client.dispatch.replace_position_snapshot(&[], &[], &[]);
+    context().unwrap();
+
+    // A queued command from the original generation is stale even now.
+    let maker = client.maker_socket().unwrap();
+    let result = maker
+        .send_tx_on_connection(
+            LighterTxType::CreateOrder as u8,
+            serde_json::value::to_raw_value(&json!({})).unwrap(),
+            None,
+            maker.connection_epoch(),
+            Some(admitted),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::websocket::LighterWsError::Transport(
+            SendError::ConnectionChanged
+        ))
+    ));
+    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_separate_socket_reconnect_refreshes_only_its_key(
+    #[values(false, true)] maker_lost: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws: true,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.unwrap();
+    let maker = client.maker_key.as_ref().unwrap();
+    let main_epoch = client.ws_client.connection_epoch();
+    let maker_epoch = client.maker_socket().unwrap().connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+    let lost = if maker_lost {
+        make_quote("O-LOST", eth_perp_id(), OrderSide::Buy, "2350.00")
+    } else {
+        make_take("O-LOST")
+    };
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, lost.clone());
+    client.submit_order(submit_command(&lost)).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let (changed, previous, ready, key) = if maker_lost {
+        (
+            client.maker_socket().unwrap(),
+            maker_epoch,
+            &maker.nonce_ready_connection_epoch,
+            MAKER_API_KEY_INDEX,
+        )
+    } else {
+        (
+            &client.ws_client,
+            main_epoch,
+            &client.nonce_ready_connection_epoch,
+            TEST_API_KEY_INDEX,
+        )
+    };
+    wait_until_async(
+        || async {
+            let epoch = changed.connection_epoch();
+            epoch > previous && ready.load(Ordering::Acquire) == epoch
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(state.next_nonce_queries.lock().await[queries..], [key]);
+    if maker_lost {
+        assert_eq!(client.ws_client.connection_epoch(), main_epoch);
+    } else {
+        assert_eq!(
+            client.maker_socket().unwrap().connection_epoch(),
+            maker_epoch
+        );
+    }
+    assert_eq!(state.send_txs().await.len(), 1);
+
+    if !maker_lost {
+        // A fresh nonce is insufficient while the missing IOC can still change inventory.
+        wait_until_async(
+            || async { client.dispatch.account_streams_ready.all_ready() },
+            Duration::from_secs(5),
+        )
+        .await;
+        let blocked = make_quote("O-RECOVERING", eth_perp_id(), OrderSide::Buy, "2350.00");
+        cache_order(&cache, blocked.clone());
+        client.submit_order(submit_command(&blocked)).unwrap();
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&submitted, OrderEventAny::Submitted(e) if e.client_order_id == lost.client_order_id())
+        );
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        assert!(
+            matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Denied(e)) if e.client_order_id == blocked.client_order_id())
+        );
+        apply_next_ioc_create(&state, 1, "281476929518888").await;
+
+        for _ in 0..2 {
+            let event = next_order_event(&mut rx, Duration::from_secs(2))
+                .await
+                .unwrap();
+            cache.borrow_mut().update_order(&event).unwrap();
+        }
+        assert!(
+            cache
+                .borrow()
+                .order(&lost.client_order_id())
+                .unwrap()
+                .is_closed()
+        );
+    }
+
+    let quote = make_quote("O-NEXT-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    let take = make_take("O-NEXT-TAKE");
+    for (sent, order) in [quote, take].iter().enumerate() {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(order)).unwrap();
+        await_send_tx_count(&state, sent + 2).await;
+    }
+    assert_eq!(
+        signed_transactions(&state).await.concat()[1..],
+        [
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+        ]
+    );
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        if maker_lost { [2, 3, 1] } else { [1, 2, 3] }
+    );
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_reconnect_reuses_each_key_nonce_lost_on_closed_connection() {
@@ -16147,9 +16488,14 @@ async fn test_reconnect_reuses_each_key_nonce_lost_on_closed_connection() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_maker_key_nonce_recovery_does_not_block_main_key() {
+async fn test_maker_key_nonce_recovery_does_not_block_main_key(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
     let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
     client.connect().await.expect("connect");
     let epoch = client.ws_client.connection_epoch();
     let queries = state.next_nonce_queries.lock().await.len();
@@ -16300,10 +16646,13 @@ async fn test_maker_key_gate_blocks_only_its_own_signing() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_pack_sends_cancels_then_creates_of_several_markets_as_one_request() {
+async fn test_pack_sends_cancels_then_creates_of_several_markets_as_one_request(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
     let (addr, state) = start_maker_server().await;
     let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
     let mut config = build_maker_config(addr);
+    config.separate_maker_ws = separate_maker_ws;
     config.tx_activity = Some(activity.clone());
     config.sendtx_quota_per_min = Some(10);
     config.cancel_quota_per_min = Some(10);
@@ -16341,6 +16690,10 @@ async fn test_pack_sends_cancels_then_creates_of_several_markets_as_one_request(
     assert_eq!(client.packs.releases.counts().complete, 1);
     await_send_tx_count(&state, 1).await;
 
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        [if separate_maker_ws { 2 } else { 1 }]
+    );
     let frames = state.send_txs().await;
     assert_eq!(
         frame_transactions(&frames[0]),
@@ -18215,9 +18568,12 @@ async fn test_account_cancel_withdraws_a_held_packs_creates() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_rejected_pack_reports_each_order() {
+async fn test_rejected_pack_reports_each_order(#[values(false, true)] separate_maker_ws: bool) {
     let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
     client.connect().await.expect("connect");
 
     let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511301");

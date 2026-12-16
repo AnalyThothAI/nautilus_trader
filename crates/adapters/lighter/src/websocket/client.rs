@@ -220,6 +220,21 @@ impl Debug for LighterWebSocketClient {
     }
 }
 
+/// Account connection which admitted an order on an independent writer.
+#[derive(Clone, Debug)]
+pub struct AccountSession {
+    mode: Arc<AtomicU8>,
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl AccountSession {
+    pub(crate) fn is_current(&self) -> bool {
+        self.mode.load(Ordering::Acquire) == ConnectionMode::Active as u8
+            && self.epoch.load(Ordering::Acquire) == self.expected
+    }
+}
+
 impl Clone for LighterWebSocketClient {
     fn clone(&self) -> Self {
         Self {
@@ -336,6 +351,14 @@ impl LighterWebSocketClient {
     }
 
     #[must_use]
+    pub(crate) fn account_session(&self, expected: u64) -> AccountSession {
+        AccountSession {
+            mode: self.connection_mode.load_full(),
+            epoch: self.connection_epoch_atomic(),
+            expected,
+        }
+    }
+
     pub(crate) fn connection_epoch(&self) -> u64 {
         self.connection_epoch.load().load(Ordering::Acquire)
     }
@@ -1110,7 +1133,7 @@ impl LighterWebSocketClient {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
     ) -> Result<(), LighterWsError> {
-        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch())
+        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch(), None)
             .await
     }
 
@@ -1122,6 +1145,7 @@ impl LighterWebSocketClient {
         tx_info: Box<serde_json::value::RawValue>,
         tx_hash: Option<&str>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTx {
@@ -1129,6 +1153,7 @@ impl LighterWebSocketClient {
             tx_type,
             tx_info,
             connection_epoch,
+            account_session,
             response_tx,
         })
         .await?;
@@ -1144,11 +1169,13 @@ impl LighterWebSocketClient {
         &self,
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTxBatch {
             data,
             connection_epoch,
+            account_session,
             response_tx,
         })
         .await?;

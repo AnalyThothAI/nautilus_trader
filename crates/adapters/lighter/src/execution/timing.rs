@@ -13,9 +13,44 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Opt-in monotonic measurements of the existing single-create send path.
+//! Opt-in measurements of transaction writes, replies, and the single-create send path.
 
 use nautilus_model::identifiers::{ClientOrderId, InstrumentId};
+
+/// The origin is common to all writers and response readers in this process.
+pub(super) fn monotonic_ns() -> u128 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos()
+}
+
+/// A batch has one response, even when it contains several orders. A bare error
+/// without a request ID cannot be paired to a write for latency measurement.
+pub(super) fn log_tx_response(
+    maker_socket: bool,
+    epoch: u64,
+    request_id: Option<&str>,
+    code: Option<i64>,
+    received: Option<u64>,
+    monotonic_ns: Option<u128>,
+) {
+    if let Some(monotonic_ns) = monotonic_ns {
+        log::info!(
+            target: "nautilus_lighter::latency",
+            "LIGHTER_TX_RESPONSE_TIMING_V1 {}",
+            serde_json::json!({
+                "utc_ns": received,
+                "monotonic_ns": monotonic_ns,
+                "connection_epoch": epoch,
+                "maker_socket": maker_socket,
+                "request_id": request_id,
+                "code": code,
+            })
+        );
+    }
+}
 
 pub(super) struct CreateSendTrace {
     start: std::time::Instant,

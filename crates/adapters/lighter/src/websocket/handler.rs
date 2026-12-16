@@ -59,6 +59,7 @@ use zeroize::Zeroize;
 
 use super::{
     account_state::LighterAccountStateReconciler,
+    client::AccountSession,
     error::LighterWsError,
     messages::{
         AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
@@ -67,7 +68,7 @@ use super::{
         SendTxRejectionSource, SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
-        parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
+        match_order, parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
         parse_ws_mark_price_update, parse_ws_position_status_report, parse_ws_quote_tick,
         parse_ws_spot_index_price_update, parse_ws_trade_tick,
     },
@@ -167,11 +168,13 @@ pub enum HandlerCommand {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
     SendTxBatch {
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
 }
@@ -449,7 +452,13 @@ impl FeedHandler {
         &self,
         payload: String,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
+        // Quota, nonce and handler queues may have outlived the account connection.
+        if account_session.is_some_and(|session| !session.is_current()) {
+            return Err(SendError::ConnectionChanged.into());
+        }
+
         if let Some(client) = &self.inner {
             match client
                 .send_text_on_connection(payload, None, connection_epoch)
@@ -519,6 +528,7 @@ impl FeedHandler {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let request = LighterWsRequest::SendTx {
             data: super::messages::LighterWsSendTx {
@@ -535,7 +545,10 @@ impl FeedHandler {
                     payload.len(),
                 );
 
-                match self.send_once(payload, connection_epoch).await {
+                match self
+                    .send_once(payload, connection_epoch, account_session)
+                    .await
+                {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         log::debug!("Error dispatching Lighter sendTx (tx_type={tx_type}): {e}");
@@ -674,9 +687,9 @@ impl FeedHandler {
                         HandlerCommand::SetExecutionContext { account_id, account_index } => {
                             self.exec_account = Some((account_id, account_index));
                         }
-                        HandlerCommand::SendTxBatch { data, connection_epoch, response_tx } => {
+                        HandlerCommand::SendTxBatch { data, connection_epoch, account_session, response_tx } => {
                             let result = match serde_json::to_string(&LighterWsRequest::SendTxBatch { data }) {
-                                Ok(payload) => self.send_once(payload, connection_epoch).await,
+                                Ok(payload) => self.send_once(payload, connection_epoch, account_session).await,
                                 Err(e) => Err(LighterWsError::Client(format!("failed to serialize Lighter sendTxBatch: {e}"))),
                             };
                             let _ = response_tx.send(result);
@@ -686,10 +699,11 @@ impl FeedHandler {
                             tx_type,
                             tx_info,
                             connection_epoch,
+                            account_session,
                             response_tx,
                         } => {
                             let result = self
-                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch)
+                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch, account_session)
                                 .await;
 
                             if response_tx.send(result).is_err() {
@@ -1409,7 +1423,10 @@ impl FeedHandler {
                     AccountStream::Trades,
                 )]
             }
-            LighterWsFrame::AccountAllTrades { ref trades, .. } => {
+            LighterWsFrame::AccountAllTrades { mut trades, .. } => {
+                for matches in trades.values_mut() {
+                    matches.sort_by_key(match_order);
+                }
                 let mut msgs = self.handle_account_trades(trades.values().flatten(), ts_init);
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Trades,
@@ -4996,6 +5013,7 @@ mod tests {
                 )
                 .unwrap(),
                 connection_epoch: 0,
+                account_session: None,
                 response_tx,
             })
             .unwrap();

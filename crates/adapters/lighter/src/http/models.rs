@@ -498,6 +498,8 @@ pub struct LighterTrade {
     pub maker_entry_quote_before: Option<Decimal>,
     pub maker_initial_margin_fraction_before: Option<u16>,
     pub maker_position_sign_changed: Option<bool>,
+    /// Sequencer execution time in microseconds. Missing or zero on older feeds.
+    #[serde(default)]
     pub transaction_time: i64,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub ask_account_pnl: Option<Decimal>,
