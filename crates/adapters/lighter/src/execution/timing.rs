@@ -13,9 +13,33 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Opt-in monotonic measurements of the existing single-create send path.
+//! Opt-in measurements of transaction writes, replies, and the single-create send path.
 
 use nautilus_model::identifiers::{ClientOrderId, InstrumentId};
+
+/// A batch has one response, even when it contains several orders. A bare error
+/// without a request ID cannot be paired to a write for latency measurement.
+pub(super) fn log_tx_response(
+    maker_socket: bool,
+    epoch: u64,
+    request_id: Option<&str>,
+    code: Option<i64>,
+    received: Option<u64>,
+) {
+    if let Some(utc_ns) = received {
+        log::info!(
+            target: "nautilus_lighter::latency",
+            "LIGHTER_TX_RESPONSE_TIMING_V1 {}",
+            serde_json::json!({
+                "utc_ns": utc_ns,
+                "connection_epoch": epoch,
+                "maker_socket": maker_socket,
+                "request_id": request_id,
+                "code": code,
+            })
+        );
+    }
+}
 
 pub(super) struct CreateSendTrace {
     start: std::time::Instant,

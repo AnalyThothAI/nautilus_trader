@@ -620,15 +620,29 @@ pub(crate) fn fills_for_order<'a>(
     })
 }
 
-/// In-flight sendTx awaiting a venue response.
-///
-/// Every signed sendTx (create, cancel, modify, `update_leverage`) enqueues an
-/// entry keyed by the signed `tx_hash`, which the venue echoes in its ACK.
-/// Responses that carry the hash remove their matching entry directly;
-/// responses without one fall back to FIFO-head attribution, so the queue
-/// order still matches the send order. The `kind` records whether the entry
-/// has an originating Nautilus order that should receive a typed
-/// order event on a venue rejection.
+/// A reply belongs to one physical connection and its generation. Epochs alone
+/// are not unique across sockets, and the venue can omit the transaction hash.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TxConnection {
+    pub(crate) epoch: u64,
+    pub(crate) key: Option<u8>,
+}
+
+impl TxConnection {
+    pub(crate) fn matches(self, pending: &PendingSendTx) -> bool {
+        pending.connection_epoch == self.epoch
+            && self.key.is_none_or(|key| pending.api_key_index == key)
+    }
+}
+
+impl From<u64> for TxConnection {
+    fn from(epoch: u64) -> Self {
+        Self { epoch, key: None }
+    }
+}
+
+/// In-flight sendTx awaiting a venue response. Without a hash only a single
+/// unambiguous unbatched transaction on the responding socket can be attributed.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingSendTx {
     pub(crate) batch_id: Option<String>,
@@ -1453,13 +1467,14 @@ impl WsDispatchState {
     /// of order.
     pub(crate) fn pop_pending_sendtx_if_only(
         &self,
-        connection_epoch: u64,
+        connection: impl Into<TxConnection>,
     ) -> Option<PendingSendTx> {
+        let connection = connection.into();
         let mut queue = self.pending_sendtx.lock();
         let mut matches = queue
             .iter()
             .enumerate()
-            .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
+            .filter(|(_, pending)| connection.matches(pending));
         let (position, pending) = matches.next()?;
         if pending.batch_id.is_some() || matches.next().is_some() {
             return None;
@@ -1472,16 +1487,17 @@ impl WsDispatchState {
     /// `max_age_ms` of `now`.
     pub(crate) fn pop_pending_sendtx_if_only_within(
         &self,
-        connection_epoch: u64,
+        connection: impl Into<TxConnection>,
         now: UnixNanos,
         max_age_ms: u64,
     ) -> Option<PendingSendTx> {
+        let connection = connection.into();
         let cutoff_ns = now.as_u64().saturating_sub(max_age_ms * 1_000_000);
         let mut queue = self.pending_sendtx.lock();
         let mut matches = queue
             .iter()
             .enumerate()
-            .filter(|(_, pending)| pending.connection_epoch == connection_epoch);
+            .filter(|(_, pending)| connection.matches(pending));
         let (position, pending) = matches.next()?;
         let fresh = pending.submitted_at.as_u64() >= cutoff_ns;
         if pending.batch_id.is_some() || matches.next().is_some() || !fresh {
@@ -1510,14 +1526,15 @@ impl WsDispatchState {
     /// match is exact attribution regardless of queue position.
     pub(crate) fn remove_pending_sendtx_by_hash(
         &self,
-        connection_epoch: u64,
+        connection: impl Into<TxConnection>,
         tx_hash: &str,
     ) -> Option<PendingSendTx> {
+        let connection = connection.into();
         let mut q = self.pending_sendtx.lock();
 
-        let pos = q.iter().position(|p| {
-            p.connection_epoch == connection_epoch && tx_hash_matches(&p.tx_hash, tx_hash)
-        })?;
+        let pos = q
+            .iter()
+            .position(|p| connection.matches(p) && tx_hash_matches(&p.tx_hash, tx_hash))?;
 
         q.remove(pos)
     }
@@ -5879,6 +5896,52 @@ mod tests {
             } => Some(*client_order_id),
             PendingSendTxKind::CreateGroup { .. } | PendingSendTxKind::Other => None,
         }
+    }
+
+    #[rstest]
+    fn reply_matches_only_the_source_socket_and_epoch() {
+        let state = WsDispatchState::new();
+        let main = TxConnection {
+            epoch: 3,
+            key: Some(4),
+        };
+        let maker = TxConnection {
+            epoch: 3,
+            key: Some(6),
+        };
+
+        for key in [4, 6] {
+            let mut pending = stub_pending_other(72, 150);
+            pending.api_key_index = key;
+            pending.connection_epoch = 3;
+            pending.tx_hash = format!("abcd{key}");
+            state.enqueue_pending_sendtx(pending);
+        }
+
+        assert!(state.remove_pending_sendtx_by_hash(main, "abcd6").is_none());
+        let stale = TxConnection { epoch: 2, ..maker };
+        assert!(state.pop_pending_sendtx_if_only(stale).is_none());
+        assert_eq!(
+            state
+                .pop_pending_sendtx_if_only(maker)
+                .unwrap()
+                .api_key_index,
+            6
+        );
+        let now = UnixNanos::from(500);
+        assert!(
+            state
+                .pop_pending_sendtx_if_only_within(maker, now, 1)
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .pop_pending_sendtx_if_only_within(main, now, 1)
+                .unwrap()
+                .api_key_index,
+            4
+        );
+        assert_eq!(state.pending_sendtx_len(), 0);
     }
 
     #[rstest]

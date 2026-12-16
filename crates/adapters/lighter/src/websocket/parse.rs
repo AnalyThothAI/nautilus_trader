@@ -597,6 +597,21 @@ fn order_type_requires_trigger_type(order_type: OrderType) -> bool {
     )
 }
 
+/// Returns the sequencer execution time, falling back to block time only for
+/// legacy trades without a transaction clock. This never changes receipt time.
+pub(crate) fn fill_execution_time(trade: &LighterTrade) -> anyhow::Result<UnixNanos> {
+    let block_ms = u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
+    if trade.transaction_time == 0 {
+        return parse_millis_to_nanos(block_ms);
+    }
+    let micros =
+        u64::try_from(trade.transaction_time).context("negative Lighter trade transaction_time")?;
+    let nanos = micros
+        .checked_mul(1_000)
+        .context("Lighter trade transaction_time overflows nanoseconds")?;
+    Ok(UnixNanos::from(nanos))
+}
+
 /// Parses a Lighter account-trade payload into a [`FillReport`] when the trade
 /// involves the supplied account.
 ///
@@ -657,9 +672,7 @@ pub fn parse_ws_fill_report(
         client_order_id_from(trade.ask_client_id_str.as_deref(), trade.ask_client_id)
     };
 
-    let timestamp_ms =
-        u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
-    let ts_event = parse_millis_to_nanos(timestamp_ms)?;
+    let ts_event = fill_execution_time(trade)?;
 
     Ok(Some(FillReport::new(
         account_id,
@@ -1069,9 +1082,7 @@ pub(crate) fn parse_lighter_order_filled(
 
     let commission = lighter_fee_to_commission(fee_value, trade, instrument.quote_currency())?;
 
-    let timestamp_ms =
-        u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
-    let ts_event = parse_millis_to_nanos(timestamp_ms)?;
+    let ts_event = fill_execution_time(trade)?;
 
     Ok(Some(OrderFilled::new(
         trader_id,
@@ -1956,6 +1967,31 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::execution(1_777_941_384_203_586, Some(1_777_941_384_203_586_000))]
+    #[case::legacy(0, Some(1_777_941_384_181_000_000))]
+    #[case::negative(-1, None)]
+    #[case::overflow(i64::MAX, None)]
+    fn fill_clock_uses_checked_microseconds(#[case] micros: i64, #[case] expected: Option<u64>) {
+        let mut trade = stub_account_trade(12, true, true);
+        trade.transaction_time = micros;
+        assert_eq!(
+            fill_execution_time(&trade).ok().map(|ts| ts.as_u64()),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn missing_execution_time_preserves_legacy_block_time() {
+        let mut raw = serde_json::to_value(stub_account_trade(12, true, true)).unwrap();
+        raw.as_object_mut().unwrap().remove("transaction_time");
+        let trade: LighterTrade = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            fill_execution_time(&trade).unwrap().as_u64(),
+            1_777_941_384_181_000_000
+        );
+    }
+
     fn stub_account_trade(
         account_index: i64,
         is_maker_ask: bool,
@@ -2456,6 +2492,8 @@ mod tests {
         assert_eq!(report.last_qty, Quantity::from("0.1336"));
         assert_eq!(report.last_px, Price::from("2352.73"));
         assert_eq!(report.commission, Money::from(expected_commission));
+        assert_eq!(report.ts_event.as_u64(), 1_777_941_384_181_586_000);
+        assert_eq!(report.ts_init.as_u64(), 9);
 
         let expected_voi = if user_is_bidder {
             "562947905631053"

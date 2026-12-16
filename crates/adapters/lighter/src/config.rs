@@ -264,6 +264,10 @@ pub struct LighterExecutionClientConfig {
     pub maker_api_key_index: Option<u8>,
     /// Hex-encoded private key for `maker_api_key_index`, in the same formats as `private_key`.
     pub maker_private_key: Option<SecretString>,
+    /// Routes maker-key transactions over a dedicated WebSocket. Private account
+    /// subscriptions and the account-wide cancellation schedule stay on the main socket.
+    #[builder(default)]
+    pub separate_maker_ws: bool,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
     /// Optional WebSocket URL override. URLs containing `readonly=true` are rejected because
@@ -336,6 +340,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     account_index: Option<u64>,
     api_key_index: Option<u8>,
     maker_api_key_index: Option<u8>,
+    separate_maker_ws: bool,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     http_timeout_secs: u64,
@@ -887,6 +892,7 @@ mod tests {
             private_key: Some(PRIVATE_KEY_HEX.into()),
             maker_api_key_index: None,
             maker_private_key: None,
+            separate_maker_ws: false,
             base_url_http: None,
             base_url_ws: None,
             proxy_url: None,
@@ -916,13 +922,16 @@ mod tests {
         let default = LighterExecutionClientConfig::default();
         assert_eq!(default.maker_api_key_index, None);
         assert!(default.maker_private_key.is_none());
+        assert!(!default.separate_maker_ws);
 
         let config: LighterExecutionClientConfig = serde_json::from_value(serde_json::json!({
             "maker_api_key_index": 6,
             "maker_private_key": PRIVATE_KEY_HEX,
+            "separate_maker_ws": true,
         }))
         .unwrap();
         assert_eq!(config.maker_api_key_index, Some(6));
+        assert!(config.separate_maker_ws);
         assert_eq!(
             config
                 .maker_private_key
