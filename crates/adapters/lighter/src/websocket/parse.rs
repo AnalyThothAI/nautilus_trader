@@ -597,6 +597,13 @@ fn order_type_requires_trigger_type(order_type: OrderType) -> bool {
     )
 }
 
+/// The venue can deliver the newest matches first. Use the same numeric match order
+/// within each block for private frames, REST pages and terminal recovery, even when
+/// some fills in a block lack an execution clock. Do not order by string trade IDs.
+pub(crate) fn match_order(trade: &LighterTrade) -> (i64, i64) {
+    (trade.timestamp, trade.trade_id)
+}
+
 /// Returns the sequencer execution time, falling back to block time only for
 /// legacy trades without a transaction clock. This never changes receipt time.
 pub(crate) fn fill_execution_time(trade: &LighterTrade) -> anyhow::Result<UnixNanos> {

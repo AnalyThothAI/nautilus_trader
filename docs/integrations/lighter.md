@@ -1289,7 +1289,10 @@ Private fills and REST fill reports use the trade's
 [execution time](https://docs.lighter.xyz/developers/reference/timestamps) (`transaction_time`,
 microseconds) for `ts_event`. Missing or zero values fall back to the block start (`timestamp`,
 milliseconds). Negative or overflowing execution times fail conversion. Local receipt time,
-public trade ticks and the order of account updates are unchanged.
+public trade ticks and the order of separate account frames are unchanged. Within each private
+trade frame the adapter publishes each market's matches in block and numeric trade ID order.
+REST fill sweeps order matches across pages using the same rule as terminal recovery. No extra
+holdback is applied across frames.
 
 `LighterWsFrame` preserves optional `transaction_time` integers on `account_all_positions` and
 `account_all_assets` frames, including zero. The field uses
@@ -1748,7 +1751,14 @@ delay still apply. The switch leaves the venue's maker-only key setting unchange
 - Each key has its own nonce sequence, submission gate, readiness, and recovery. A reconnect
   refreshes the keys on that connection. An invalid-nonce rejection resyncs the signing key,
   or all keys on that connection if the venue names no transaction. Recovery on one key
-  does not stop signing on the other. A write with an uncertain outcome requires reconciliation.
+  leaves the other key's nonce sequence independent. A write with an uncertain outcome
+  requires reconciliation.
+- A dedicated maker socket can still send cancels while the account stream is unavailable.
+  New maker quotes and modifications require an active main connection. After it reconnects,
+  the adapter waits for fresh private streams and nonce readiness, checks unresolved order
+  and fill evidence, and compares the complete venue position snapshot to Cache before
+  admitting a new maker intent. Stale queued orders cannot migrate to the new account session.
+  The main key remains available for its own recovery and account-wide cancellation.
 - A `sendTxBatch` never mixes keys. A list whose orders need both keys (post-only and other orders) is
   denied whole with `VALIDATION_FAILED`.
 - Per-order cancels and modifies need the maker key. While it is not ready (a reconnect or resync in
@@ -1762,8 +1772,10 @@ With both key fields unset and the default connection mode, the main key signs e
 
 Set `LIGHTER_EXECUTION_TIMING=1` to log `LIGHTER_TX_WRITE_TIMING_V1` for individual and batch
 writes. The monotonic duration covers local WebSocket submission through the writer's response.
-Pair it with `LIGHTER_TX_RESPONSE_TIMING_V1` by request ID and connection epoch to measure
-the time to the local response reader. Exclude unmatched or ambiguous IDs. Venue acknowledgement
+Pair it with `LIGHTER_TX_RESPONSE_TIMING_V1` within one process by `maker_socket`, connection
+epoch and request ID. Compare `monotonic_ns` for the time to the local response reader.
+`maker_key` identifies maker-key traffic even on a shared connection. Count unmatched or
+ambiguous writes separately. Venue acknowledgement
 does not establish execution time.
 
 Execution rejects incomplete credentials. All data subscriptions and REST requests for instruments,
