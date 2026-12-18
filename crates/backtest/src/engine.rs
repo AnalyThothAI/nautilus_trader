@@ -64,7 +64,7 @@ use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::{fill::FillModelHandle, latency::LatencyModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, DataBatch, DataRef, HasTsInit},
+    data::{Data, DataBatch, DataRef, HasTsInit, TradeTick},
     enums::{AccountType, AggregationSource, BookType},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, TradeId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -86,7 +86,7 @@ use crate::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     data_client::BacktestDataClient,
     data_iterator::BacktestDataIterator,
-    exchange::{SettlementScope, SimulatedExchange},
+    exchange::{SettlementScope, SimulatedExchange, TradeReplay},
     execution_client::BacktestExecutionClient,
     result::{
         BacktestResult, CanonicalBacktestResult, CanonicalBacktestState, CanonicalDiagnostic,
@@ -402,6 +402,26 @@ impl BacktestEngine {
                 "BacktestEngine::change_latency_model called for unknown venue {venue}, ignoring"
             );
         }
+    }
+
+    /// Sets a per-run filter for public trades before simulated exchange processing.
+    ///
+    /// This preserves the original strategy data and receive order. A filter can identify
+    /// duplicate execution liquidity or supply an inclusive order submission cutoff on
+    /// the simulator clock. Reset removes the filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the venue is missing or is not a trade-only L2 venue.
+    pub fn set_trade_filter(
+        &mut self,
+        venue: Venue,
+        filter: impl FnMut(&TradeTick) -> anyhow::Result<TradeReplay> + 'static,
+    ) -> anyhow::Result<()> {
+        let Some(exchange) = self.venues.get(&venue) else {
+            anyhow::bail!("No venue for {venue}");
+        };
+        exchange.borrow_mut().set_trade_filter(Box::new(filter))
     }
 
     /// Sets the trade IDs whose prints do not consume book liquidity for the given instrument.
@@ -6585,6 +6605,49 @@ mod tests {
         assert_ne!(best_ask_after, best_ask_before);
         assert_eq!(best_bid_after, Some(Price::from("2000.00")));
         assert_eq!(best_ask_after, Some(Price::from("2001.00")));
+    }
+
+    #[rstest]
+    fn test_trade_filter_is_opt_in_and_cleared_on_reset(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        use nautilus_execution::matching_engine::config::BookCrossFillPolicy;
+        use nautilus_model::enums::AggressorSide;
+
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        let venue = instrument.id().venue;
+        assert!(
+            engine
+                .set_trade_filter(venue, |_| Ok(TradeReplay::Duplicate))
+                .is_err()
+        );
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .book_cross_fill_policy(BookCrossFillPolicy::Never)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+        engine.add_instrument(&instrument).unwrap();
+        let trade = TradeTick::new(
+            instrument.id(),
+            Price::from("100.00"),
+            Quantity::from("0.100"),
+            AggressorSide::Sell,
+            TradeId::from("FILTER"),
+            10.into(),
+            20.into(),
+        );
+        let exchange = engine.venues.get(&venue).unwrap().clone();
+        engine
+            .set_trade_filter(venue, |_| anyhow::bail!("conflicting trade"))
+            .unwrap();
+        assert!(exchange.borrow_mut().process_trade_tick(&trade).is_err());
+        exchange.borrow_mut().reset().unwrap();
+        exchange.borrow_mut().process_trade_tick(&trade).unwrap();
     }
 
     #[rstest]

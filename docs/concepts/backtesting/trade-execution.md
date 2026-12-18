@@ -126,7 +126,18 @@ an order fills:
   restarts the delay, and a cancel that lands first wins.
 - `NEVER`: never from a book update; only trades fill the order.
 
-Trade-driven fills are unaffected. `DELAYED` and `NEVER` bound the fills a recording cannot show.
+With L2 and `NEVER`, the current print must reach the passive limit even when an earlier depth
+update still crosses it. A buy limit requires a seller at or below the limit. A sell limit
+requires a buyer at or above it. Unknown aggressors retain both possible sides. A crossed
+depth level cannot replenish the print's volume. Queue priority and the existing liquidity
+consumption setting still apply.
+
+For this mode only, Rust callers can install a per-run `BacktestEngine::set_trade_filter`.
+The filter can exclude duplicate liquidity, leave a trade unchanged, or supply an inclusive
+submission cutoff on the simulator clock. A late trade can advance the queue or fill an older
+order without touching orders submitted after that cutoff. The original data still reaches
+subscribers in receive order. The engine does not infer a cutoff from a feed timestamp or
+an acknowledgment. Reset clears the filter.
 
 ## Queue position tracking
 
