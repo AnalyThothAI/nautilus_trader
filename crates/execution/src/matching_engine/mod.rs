@@ -1976,7 +1976,19 @@ impl OrderMatchingEngine {
             );
         }
 
-        self.iterate(trade.ts_init, aggressor_side);
+        // A previous depth update may have crossed a resting limit that we deliberately
+        // left open. The transient matching references alone cannot identify a trade hit.
+        let mode = if self.book_type == BookType::L2_MBP
+            && self.config.book_cross_fill_policy == BookCrossFillPolicy::Never
+        {
+            OrderMatchMode::TradeOnly {
+                price: trade.price,
+                aggressor_side,
+            }
+        } else {
+            OrderMatchMode::All
+        };
+        self.iterate_with_mode(trade.ts_init, aggressor_side, mode);
         self.finish_trade_iteration();
         self.restore_trade_prices(trade, original_bid, original_ask);
     }
@@ -4249,6 +4261,24 @@ impl OrderMatchingEngine {
 
         match match_mode {
             OrderMatchMode::All => true,
+            OrderMatchMode::TradeOnly {
+                price,
+                aggressor_side,
+            } => match action {
+                MatchAction::TriggerStop(_) => true,
+                MatchAction::FillLimit(id) => self.core.get_order(id).is_some_and(|order| {
+                    order
+                        .limit_price
+                        .is_some_and(|limit| match order.order_side {
+                            OrderSide::Buy => {
+                                aggressor_side != AggressorSide::Buy && price <= limit
+                            }
+                            OrderSide::Sell => {
+                                aggressor_side != AggressorSide::Sell && price >= limit
+                            }
+                        })
+                }),
+            },
             OrderMatchMode::StopTriggers(trigger_type) => match action {
                 MatchAction::TriggerStop(client_order_id) => self
                     .core
@@ -8371,6 +8401,10 @@ enum ModifyOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderMatchMode {
     All,
+    TradeOnly {
+        price: Price,
+        aggressor_side: AggressorSide,
+    },
     StopTriggers(TriggerType),
 }
 
