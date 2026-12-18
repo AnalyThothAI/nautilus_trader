@@ -9796,15 +9796,18 @@ fn test_book_cross_never_requires_the_current_trade_to_reach_the_order(
     #[case] price: &str,
     #[case] expected: &str,
     #[values(false, true)] crossed: bool,
+    #[values(false, true)] queue_position: bool,
 ) {
     let (mut engine, cache, clock, id) = resting_limit_engine(BookCrossFillPolicy::Never, 0, side);
     engine.config.liquidity_consumption = true;
+    engine.config.queue_position = queue_position;
     let instrument = engine.instrument.id();
     let (opposite, valid) = if side == OrderSide::Buy {
         (OrderSide::Sell, AggressorSide::Sell)
     } else {
         (OrderSide::Buy, AggressorSide::Buy)
     };
+
     if crossed {
         clock.borrow_mut().advance_time(20.into(), true);
         engine
@@ -9822,7 +9825,7 @@ fn test_book_cross_never_requires_the_current_trade_to_reach_the_order(
     assert_eq!(filled(&cache, id), Quantity::from("0.000"));
 
     for (ts, trade_id, direction, px) in [
-        (30u64, "FIRST", aggressor, price),
+        (30_u64, "FIRST", aggressor, price),
         (40, "SECOND", valid, "100.00"),
     ] {
         clock.borrow_mut().advance_time(ts.into(), true);
@@ -9861,6 +9864,7 @@ fn test_book_cross_never_shares_one_trade_after_visible_queue(
     engine.config.book_cross_fill_policy = BookCrossFillPolicy::Never;
     engine.config.liquidity_consumption = true;
     let px = Price::from("100.00");
+
     for (side, price) in [
         (OrderSide::Buy, px),
         (OrderSide::Sell, Price::from("101.00")),
@@ -9890,8 +9894,9 @@ fn test_book_cross_never_shares_one_trade_after_visible_queue(
             .build();
         process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
     }
+
     for (ts, name, side) in [
-        (2u64, "WRONG", AggressorSide::Buy),
+        (2_u64, "WRONG", AggressorSide::Buy),
         (3, "RIGHT", AggressorSide::Sell),
     ] {
         engine.process_trade_tick(&TradeTick::new(
@@ -9906,4 +9911,76 @@ fn test_book_cross_never_shares_one_trade_after_visible_queue(
     }
     assert_eq!(filled(&cache, ids[0]), Quantity::from(first));
     assert_eq!(filled(&cache, ids[1]), Quantity::from(second));
+}
+
+#[rstest]
+fn test_book_cross_late_trade_cannot_advance_newer_queue() {
+    use nautilus_model::events::order::spec::OrderSubmittedSpec;
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument.clone(), BookType::L2_MBP);
+    engine.config.book_cross_fill_policy = BookCrossFillPolicy::Never;
+    engine.config.liquidity_consumption = true;
+    let px = Price::from("100.00");
+
+    for (side, price) in [
+        (OrderSide::Buy, px),
+        (OrderSide::Sell, Price::from("101.00")),
+    ] {
+        engine
+            .process_order_book_delta(&OrderBookDelta::new(
+                instrument.id(),
+                BookAction::Add,
+                BookOrder::new(side, price, Quantity::from("0.300"), 0),
+                RecordFlag::F_LAST as u8,
+                1,
+                1.into(),
+                1.into(),
+            ))
+            .unwrap();
+    }
+    let old = ClientOrderId::from("OLD");
+    let new = ClientOrderId::from("NEW");
+    for (id, ts) in [(old, 10_u64), (new, 30)] {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(px)
+            .quantity(Quantity::from("0.400"))
+            .client_order_id(id)
+            .post_only(true)
+            .ts_init(2.into())
+            .build();
+        let submitted = OrderSubmittedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(instrument.id())
+            .client_order_id(id)
+            .account_id(AccountId::from("SIM-001"))
+            .ts_event(ts.into())
+            .ts_init(ts.into())
+            .build();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    }
+
+    for (name, cutoff, size, first, second) in [
+        ("EARLY", 20_u64, "1.500", "0.400", "0.000"),
+        ("EQUAL", 30, "0.300", "0.400", "0.000"),
+        ("AFTER", 40, "0.200", "0.400", "0.200"),
+    ] {
+        engine.process_trade_tick_with_cutoff(
+            &TradeTick::new(
+                instrument.id(),
+                px,
+                Quantity::from(size),
+                AggressorSide::Sell,
+                TradeId::from(name),
+                cutoff.into(),
+                (cutoff + 100).into(),
+            ),
+            Some(cutoff.into()),
+        );
+        assert_eq!(filled(&cache, old), Quantity::from(first));
+        assert_eq!(filled(&cache, new), Quantity::from(second));
+    }
 }

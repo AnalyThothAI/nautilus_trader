@@ -135,6 +135,20 @@ impl PartialOrd for InflightCommand {
     }
 }
 
+/// Execution treatment of a recorded public trade on a trade-only depth venue.
+/// Strategy callbacks always receive the original market data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TradeReplay {
+    /// Duplicate print with no new execution liquidity.
+    Duplicate,
+    /// No independent evidence of execution time.
+    AsRecorded,
+    /// Only orders submitted by this time could have participated in the trade.
+    SubmittedBy(UnixNanos),
+}
+
+type TradeFilter = Box<dyn FnMut(&TradeTick) -> anyhow::Result<TradeReplay>>;
+
 /// Simulated exchange venue for realistic trading execution during backtesting.
 ///
 /// The `SimulatedExchange` provides a simulation of a trading venue,
@@ -165,6 +179,7 @@ pub struct SimulatedExchange {
     pub base_currency: Option<Currency>,
     starting_balances: Vec<Money>,
     book_type: BookType,
+    trade_filter: Option<TradeFilter>,
     default_leverage: Decimal,
     exec_client: Option<Rc<dyn ExecutionClient>>,
     event_handler: Option<Rc<dyn Fn(OrderEventAny)>>,
@@ -266,6 +281,7 @@ impl SimulatedExchange {
             base_currency: config.base_currency,
             starting_balances: config.starting_balances,
             book_type: config.book_type,
+            trade_filter: None,
             default_leverage,
             exec_client: None,
             event_handler: None,
@@ -366,6 +382,16 @@ impl SimulatedExchange {
             anyhow::bail!("No matching engine for {instrument_id}");
         };
         matching_engine.set_unconsumed_trade_ids(trade_ids);
+        Ok(())
+    }
+
+    pub(crate) fn set_trade_filter(&mut self, filter: TradeFilter) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.book_type == BookType::L2_MBP
+                && self.book_cross_fill_policy == BookCrossFillPolicy::Never,
+            "Trade replay filters require a trade-only L2 venue",
+        );
+        self.trade_filter = Some(filter);
         Ok(())
     }
 
@@ -1163,9 +1189,18 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
+        let submitted_by = if let Some(filter) = &mut self.trade_filter {
+            match filter(trade)? {
+                TradeReplay::Duplicate => return Ok(()),
+                TradeReplay::AsRecorded => None,
+                TradeReplay::SubmittedBy(cutoff) => Some(cutoff),
+            }
+        } else {
+            None
+        };
         self.pre_process_modules(&Data::Trade(*trade))?;
         self.dispatch_market_data(trade.instrument_id, |matching_engine| {
-            matching_engine.process_trade_tick(trade);
+            matching_engine.process_trade_tick_with_cutoff(trade, submitted_by);
             Ok(())
         })
     }
@@ -1885,6 +1920,8 @@ impl SimulatedExchange {
     /// Returns an error if a module or fill model cannot reset, or if an instrument cannot be
     /// restored.
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.trade_filter = None;
+
         if !self.account_at_starting_balances() {
             self.generate_fresh_account_state();
         }
