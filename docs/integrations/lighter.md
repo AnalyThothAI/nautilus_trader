@@ -1790,12 +1790,12 @@ first.
 
 - One task reads both connections, so the updates of an order never interleave. It drops an order
   update that is no newer than one taken from the other connection, by the venue's `updated_at`, the
-  filled amount, and whether the order has ended, and a trade it has already taken by its ID. An
-  order without a venue time is taken from the main connection only.
-- Positions, balances, and account transactions carry nothing to tell a repeat from news. They stay
-  on the main connection, which the client needs as before. While a trade has come over the second
-  connection only, the positions may lack it, so a position report for its market fails as
-  incomplete and reconciliation waits for the main connection.
+  filled amount, and whether the order has ended. An order without a venue time is taken from the
+  main connection only. Trades are taken once by their ID, after they have been processed.
+- Positions, balances, and account transactions stay on the main connection, which the client needs
+  as before. A fill can therefore be known before the position that includes it. Until the position's
+  `transaction_time` reaches that of the market's latest trade, a position report for the market
+  fails as incomplete and reconciliation waits.
 - The second connection never sends transactions and holds no nonce, readiness, or submission
   state. When it drops, trading goes on with the main connection while it reconnects. Each
   connection rotates its own auth token, so neither waits for the other.

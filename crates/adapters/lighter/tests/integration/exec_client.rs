@@ -19463,18 +19463,11 @@ async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_a
         Some(OrderEventAny::Accepted(_)),
     ));
     let fill = account_fill_frame(&open, 19_209_006_951, "0.0020");
-    let uncovered = || {
-        let (_, skipped) = client.dispatch.snapshot_positions_with_coverage();
-        skipped.expect("a position snapshot").len()
-    };
-    assert_eq!(uncovered(), 0);
     state.push_frame_to(fast, &fill);
     assert!(
         matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
             Some(OrderEventAny::Filled(e)) if e.last_qty == Quantity::from("0.0020"))
     );
-    // The positions, told by the main connection, do not answer for a trade it has yet to tell
-    assert_eq!(uncovered(), usize::from(copy_ahead));
     state.push_frame_to(slow, &fill);
     state.push_frame_to(fast, &account_order_frame(&open));
     assert!(
@@ -19482,13 +19475,157 @@ async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_a
             .await
             .is_none()
     );
-    assert_eq!(uncovered(), 0);
 
     // Transactions never use the second connection
     assert_eq!(*state.tx_connections.lock().await, [1, 1]);
     client.disconnect().await.unwrap();
     assert!(client.session_tasks_finished());
     await_connection_count(&state, 0).await;
+}
+
+fn account_position_frame(size: &str, transaction_time: i64) -> Value {
+    let mut frame = load_json("ws_account_all_positions_transaction_time.json");
+    frame["channel"] = json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+    frame["positions"]["0"]["position"] = json!(size);
+    frame["transaction_time"] = json!(transaction_time);
+    frame
+}
+
+/// Until its position includes a fill, a market has no position to compare the fills with. The
+/// main connection telling the fill as well does not change that, nor does a late repeat.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
+    const FILLED: i64 = 1_777_941_384_181_586;
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 8).await;
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 2));
+    let covered = |expected: bool| {
+        let dispatch = client.dispatch.clone();
+        wait_until_async(
+            move || {
+                let (_, skipped) = dispatch.snapshot_positions_with_coverage();
+                let covered = skipped.expect("a position snapshot").is_empty();
+                async move { covered == expected }
+            },
+            Duration::from_secs(2),
+        )
+    };
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-POSITION",
+        "281476929510604",
+    )
+    .await;
+    state.push_frame_to(2, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    covered(true).await;
+
+    let fill = account_fill_frame(&open, 19_209_006_952, "0.0020");
+    state.push_frame_to(2, &fill);
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Filled(_)),
+    ));
+    covered(false).await;
+    // The main connection tells the fill, then a position from just before it
+    state.push_frame_to(1, &fill);
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+    covered(false).await;
+    let bulk = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        client
+            .generate_position_status_reports(&bulk)
+            .await
+            .is_err()
+    );
+
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
+    covered(true).await;
+    state.push_frame_to(2, &fill);
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+    covered(true).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::second_connection_first(2, 1)]
+#[case::main_connection_first(1, 2)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_fill_that_fails_on_one_account_connection_is_taken_from_the_other(
+    #[case] fails: usize,
+    #[case] works: usize,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 8).await;
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-FAILS",
+        "281476929510605",
+    )
+    .await;
+    state.push_frame_to(1, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    let fill = account_fill_frame(&open, 19_209_006_953, "0.0020");
+    let mut malformed = fill.clone();
+    malformed["trades"]["0"][0]["timestamp"] = json!(-1);
+    state.push_frame_to(fails, &malformed);
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+    state.push_frame_to(works, &fill);
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Filled(_)),
+    ));
+    state.push_frame_to(fails, &fill);
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

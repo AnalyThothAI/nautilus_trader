@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! The first copy of each order and trade update, where two connections carry the same account.
+//! The first copy of each order update, where two connections carry the same account.
 
 use std::time::Duration;
 
@@ -66,12 +66,15 @@ struct Seen<T> {
     at: tokio::time::Instant,
 }
 
-/// Drops what one connection repeats after the other.
+/// Drops the order updates one connection repeats after the other.
 ///
 /// Each connection delivers an order's updates in sequence, so an update no newer than one taken
 /// from the other connection has been acted on or superseded. Passing it on would let an order
 /// that has ended look open again. Updates from the connection that delivered the newest one pass
 /// as they do without a second connection.
+///
+/// Every trade passes. The dispatch takes each trade ID once, and only after the trade has been
+/// processed, so a copy that fails does not cost the fill.
 #[derive(Debug)]
 pub(crate) struct FirstCopies {
     orders: FifoCacheMap<i64, Seen<OrderVersion>, REMEMBERED>,
@@ -92,7 +95,7 @@ impl FirstCopies {
         }
     }
 
-    /// Keeps the reports this connection is the first to bring.
+    /// Keeps the order updates this connection is the first to bring, and every trade.
     pub(crate) fn keep(
         &mut self,
         mut reports: Vec<ExecutionReport>,
@@ -101,7 +104,10 @@ impl FirstCopies {
     ) -> Vec<ExecutionReport> {
         reports.retain(|report| match report {
             ExecutionReport::Order(order) => self.keep_order(order, socket, now),
-            ExecutionReport::Fill(trade) => self.keep_trade(trade.trade_id, socket, now),
+            ExecutionReport::Fill(trade) => {
+                self.count_trade(trade.trade_id, socket, now);
+                true
+            }
         });
         reports
     }
@@ -139,19 +145,13 @@ impl FirstCopies {
         true
     }
 
-    fn keep_trade(
-        &mut self,
-        trade_id: i64,
-        socket: AccountSocket,
-        now: tokio::time::Instant,
-    ) -> bool {
+    fn count_trade(&mut self, trade_id: i64, socket: AccountSocket, now: tokio::time::Instant) {
         if let Some(seen) = self.trades.get(&trade_id) {
             if seen.socket != socket {
                 let (first, at) = (seen.socket, seen.at);
                 self.repeated(first, now.duration_since(at), true);
-                return false;
             }
-            return true;
+            return;
         }
 
         self.trades.insert(
@@ -162,7 +162,6 @@ impl FirstCopies {
                 at: now,
             },
         );
-        true
     }
 
     fn repeated(&mut self, first: AccountSocket, after: Duration, same: bool) {
@@ -348,20 +347,19 @@ mod tests {
     }
 
     #[rstest]
-    fn a_trade_passes_once_and_late_deliveries_are_counted() {
+    fn every_trade_passes_and_late_deliveries_are_counted() {
         let mut first = FirstCopies::new();
         let start = tokio::time::Instant::now();
-        let keep = |first: &mut FirstCopies, socket, id, ms| {
-            !first
-                .keep(vec![fill(id)], socket, start + Duration::from_millis(ms))
-                .is_empty()
+        let mut told = |socket, id, ms| {
+            let at = start + Duration::from_millis(ms);
+            assert_eq!(first.keep(vec![fill(id)], socket, at).len(), 1);
         };
-        assert!(keep(&mut first, AccountSocket::Copy, 1, 0));
-        assert!(!keep(&mut first, AccountSocket::Main, 1, 99));
-        assert!(keep(&mut first, AccountSocket::Copy, 2, 100));
-        assert!(!keep(&mut first, AccountSocket::Main, 2, 200));
-        assert!(keep(&mut first, AccountSocket::Main, 3, 200));
-        assert!(!keep(&mut first, AccountSocket::Copy, 3, 900));
+        told(AccountSocket::Copy, 1, 0);
+        told(AccountSocket::Main, 1, 99);
+        told(AccountSocket::Copy, 2, 100);
+        told(AccountSocket::Main, 2, 200);
+        told(AccountSocket::Main, 3, 200);
+        told(AccountSocket::Copy, 3, 900);
         assert_eq!((first.repeats, first.copy_first, first.late), (3, 2, 1));
     }
 }

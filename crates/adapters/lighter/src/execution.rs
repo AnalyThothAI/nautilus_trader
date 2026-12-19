@@ -1757,19 +1757,7 @@ impl LighterExecutionClient {
                         match msg_opt {
                             Some(NautilusWsMessage::ExecutionReports(reports)) => {
                                 let reports = match first_copies.as_mut() {
-                                    Some(first) => {
-                                        if socket == AccountSocket::Main {
-                                            dispatch.settle_trades_ahead(reports.iter().filter_map(
-                                                |report| match report {
-                                                    LighterExecutionReport::Fill(trade) => {
-                                                        Some(trade.trade_id)
-                                                    }
-                                                    LighterExecutionReport::Order(_) => None,
-                                                },
-                                            ));
-                                        }
-                                        first.keep(reports, socket, tokio::time::Instant::now())
-                                    }
+                                    Some(first) => first.keep(reports, socket, tokio::time::Instant::now()),
                                     None => reports,
                                 };
                                 let trace_enabled = CreateSendTrace::enabled();
@@ -1818,8 +1806,11 @@ impl LighterExecutionClient {
                                         }
                                         LighterExecutionReport::Fill(trade) => {
                                             fill_count += 1;
-                                            if socket == AccountSocket::Copy {
-                                                dispatch.note_trade_ahead(trade.trade_id, trade.market_id);
+                                            if first_copies.is_some() {
+                                                dispatch.await_position_of_trade(
+                                                    trade.market_id,
+                                                    trade_execution_micros(&trade),
+                                                );
                                             }
                                             dispatch_lighter_trade(
                                                 &trade,
@@ -1862,6 +1853,7 @@ impl LighterExecutionClient {
                             Some(NautilusWsMessage::PositionSnapshot {
                                 reports,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 // Replace even when empty, but keep rows the
                                 // handler could not parse or map.
@@ -1884,6 +1876,7 @@ impl LighterExecutionClient {
                                     &retained_positions,
                                     &skipped_market_ids,
                                 );
+                                dispatch.positions_include_trades_until(None, transaction_time);
                                 log::debug!(
                                     "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
                                     skipped_market_ids.len(),
@@ -1901,6 +1894,7 @@ impl LighterExecutionClient {
                                 reports,
                                 closed_market_ids,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 let mut covered_market_ids = closed_market_ids.clone();
 
@@ -1924,6 +1918,10 @@ impl LighterExecutionClient {
                                     &closed_positions,
                                     &covered_market_ids,
                                     &skipped_market_ids,
+                                );
+                                dispatch.positions_include_trades_until(
+                                    Some(&covered_market_ids),
+                                    transaction_time,
                                 );
                                 log::debug!(
                                     "Lighter position update: positions={position_count}, closed_markets={}, skipped_markets={}, removed={}",
@@ -4057,13 +4055,22 @@ fn auth_token_rotation_channels(account_index: i64) -> [LighterWsChannel; 6] {
     ]
 }
 
-/// What the second account connection carries. Positions and balances have no sequence to tell a
-/// repeat from news, so they stay on the main connection.
+/// What the second account connection carries. Positions and balances stay on the main connection.
 fn account_copy_channels(account_index: i64) -> [LighterWsChannel; 2] {
     [
         LighterWsChannel::AccountAllOrders(account_index),
         LighterWsChannel::AccountAllTrades(account_index),
     ]
+}
+
+/// When the venue executed a trade, in microseconds. A trade without it happened by the end of its
+/// block's millisecond.
+fn trade_execution_micros(trade: &crate::http::models::LighterTrade) -> i64 {
+    if trade.transaction_time > 0 {
+        trade.transaction_time
+    } else {
+        trade.timestamp.saturating_mul(1_000).saturating_add(999)
+    }
 }
 
 /// The next event of the main connection or of the second account connection, where there is one.

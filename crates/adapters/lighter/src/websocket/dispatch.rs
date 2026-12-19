@@ -1145,8 +1145,21 @@ impl TradeDedupCache {
 struct PositionSnapshot {
     reports: AHashMap<InstrumentId, PositionStatusReport>,
     skipped_market_ids: Option<AHashSet<i64>>,
-    /// Trades only the second account connection has told so far, by ID, with their markets.
+    /// Up to when the positions include every trade, in venue execution time: the last snapshot,
+    /// and each market updated since.
+    snapshot_time: Option<i64>,
+    market_times: AHashMap<i64, i64>,
+    /// The latest trade of each market that its position does not include yet.
     trades_ahead: AHashMap<i64, i64>,
+}
+
+impl PositionSnapshot {
+    fn time_of(&self, market_id: i64) -> Option<i64> {
+        self.market_times
+            .get(&market_id)
+            .copied()
+            .or(self.snapshot_time)
+    }
 }
 
 /// Per-client WebSocket dispatch state.
@@ -3140,9 +3153,7 @@ impl WsDispatchState {
     /// replaces the cache.
     pub(crate) fn clear_position_cache(&self) {
         let mut snapshot = self.position_snapshot.lock();
-        snapshot.reports.clear();
-        snapshot.skipped_market_ids = None;
-        snapshot.trades_ahead.clear();
+        *snapshot = PositionSnapshot::default();
     }
 
     pub(crate) fn invalidate_position_snapshot(&self) {
@@ -3166,28 +3177,55 @@ impl WsDispatchState {
         let mut snapshot = self.position_snapshot.lock();
         let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
         snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
-        snapshot.trades_ahead.clear();
         removed
     }
 
-    /// Leaves the market of a trade from the second account connection uncovered until the main
-    /// one tells it too or sends a new snapshot. Positions come over the main connection only, so
-    /// while that one is late or down they lack the trade, and comparing them with the fills
-    /// would find a difference that is not there.
-    pub(crate) fn note_trade_ahead(&self, trade_id: i64, market_id: i64) {
-        self.position_snapshot
-            .lock()
-            .trades_ahead
-            .insert(trade_id, market_id);
-    }
-
-    /// Settles trades the main connection has told.
-    pub(crate) fn settle_trades_ahead(&self, trade_ids: impl Iterator<Item = i64>) {
+    /// Leaves the market of a trade uncovered until its position includes the trade.
+    ///
+    /// Positions come over the main account connection only, so a trade the second one tells can
+    /// be known long before them, and comparing them with the fills would find a difference that
+    /// is not there. The main connection telling the trade settles nothing: the venue sends trades
+    /// and positions on separate channels, in either order.
+    pub(crate) fn await_position_of_trade(&self, market_id: i64, transaction_time: i64) {
         let mut snapshot = self.position_snapshot.lock();
 
-        if !snapshot.trades_ahead.is_empty() {
-            for trade_id in trade_ids {
-                snapshot.trades_ahead.remove(&trade_id);
+        if snapshot.time_of(market_id) < Some(transaction_time) {
+            let latest = snapshot
+                .trades_ahead
+                .entry(market_id)
+                .or_insert(transaction_time);
+            *latest = transaction_time.max(*latest);
+        }
+    }
+
+    /// Records that the positions of `markets`, or all of them after a snapshot, include every
+    /// trade up to a venue execution time. Without a time only a snapshot settles trades.
+    pub(crate) fn positions_include_trades_until(
+        &self,
+        markets: Option<&[i64]>,
+        transaction_time: Option<i64>,
+    ) {
+        let mut snapshot = self.position_snapshot.lock();
+        let Some(markets) = markets else {
+            snapshot.market_times.clear();
+            snapshot.snapshot_time = transaction_time;
+            snapshot
+                .trades_ahead
+                .retain(|_, trade_time| transaction_time.is_some_and(|time| time < *trade_time));
+            return;
+        };
+
+        if let Some(time) = transaction_time {
+            for market_id in markets {
+                snapshot.market_times.insert(*market_id, time);
+
+                if snapshot
+                    .trades_ahead
+                    .get(market_id)
+                    .is_some_and(|trade_time| *trade_time <= time)
+                {
+                    snapshot.trades_ahead.remove(market_id);
+                }
             }
         }
     }
@@ -3222,7 +3260,7 @@ impl WsDispatchState {
         let mut skipped = snapshot.skipped_market_ids.clone();
 
         if let Some(skipped) = &mut skipped {
-            skipped.extend(snapshot.trades_ahead.values().copied());
+            skipped.extend(snapshot.trades_ahead.keys().copied());
         }
 
         (snapshot.reports.values().cloned().collect(), skipped)
@@ -6393,35 +6431,44 @@ mod tests {
     }
 
     #[rstest]
-    fn positions_do_not_cover_a_trade_only_the_second_connection_told() {
+    fn positions_cover_a_market_once_they_include_its_latest_trade() {
         let state = WsDispatchState::new();
         let uncovered = || {
-            let mut markets: Vec<_> = state
-                .snapshot_positions_with_coverage()
-                .1
-                .expect("a snapshot")
-                .into_iter()
-                .collect();
+            let (_, skipped) = state.snapshot_positions_with_coverage();
+            let mut markets: Vec<_> = skipped.expect("a snapshot").into_iter().collect();
             markets.sort_unstable();
             markets
         };
         state.replace_position_snapshot(&[], &[], &[]);
-        state.note_trade_ahead(7, 0);
-        state.note_trade_ahead(8, 0);
-        state.note_trade_ahead(9, 1);
-        assert_eq!(uncovered(), [0, 1]);
+        state.positions_include_trades_until(None, Some(100));
+        state.await_position_of_trade(0, 100);
+        assert!(uncovered().is_empty(), "the snapshot includes the trade");
 
-        // An update may tell the position after the first of the two trades only
-        state.settle_trades_ahead([7].into_iter());
-        state.apply_position_update(&[], &[], &[0], &[]);
+        // Told twice or out of order, the latest trade counts
+        for time in [130, 120, 130] {
+            state.await_position_of_trade(0, time);
+        }
+        state.await_position_of_trade(1, 110);
         assert_eq!(uncovered(), [0, 1]);
-        state.settle_trades_ahead([5, 8].into_iter());
+        state.positions_include_trades_until(Some(&[0]), Some(120));
+        assert_eq!(uncovered(), [0, 1], "a position from before the trade");
+        state.positions_include_trades_until(Some(&[0]), None);
+        assert_eq!(uncovered(), [0, 1], "an update without a time");
+        state.positions_include_trades_until(Some(&[0]), Some(130));
         assert_eq!(uncovered(), [1]);
 
-        // The main connection does not repeat what happened while it was down
+        // A repeat of an included trade changes nothing
+        state.await_position_of_trade(0, 130);
+        assert_eq!(uncovered(), [1]);
+
+        // After a reconnect the snapshot settles the trades it includes, and only those
+        state.await_position_of_trade(2, 150);
         state.invalidate_position_snapshot();
         assert_eq!(state.snapshot_positions_with_coverage().1, None);
         state.replace_position_snapshot(&[], &[], &[]);
+        state.positions_include_trades_until(None, Some(140));
+        assert_eq!(uncovered(), [2]);
+        state.positions_include_trades_until(None, None);
         assert!(uncovered().is_empty());
     }
 
