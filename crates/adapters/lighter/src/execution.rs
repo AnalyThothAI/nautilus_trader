@@ -3177,33 +3177,44 @@ impl LighterExecutionClient {
 
         self.core.cache().try_order(&cmd.client_order_id)?;
 
-        // Lighter cancel_order targets a single order by venue order_id.
         // The map is populated on the first OrderStatusReport for the cloid.
-        let voi = cmd
+        let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
-            .ok_or_else(|| {
+            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id));
+
+        let venue_index = match venue_order_id {
+            Some(voi) => voi.as_str().parse().with_context(|| {
+                format!("Lighter venue_order_id `{voi}` is not an integer index")
+            })?,
+            None => self.unaccepted_order_index(&cmd.client_order_id).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "cannot cancel Lighter order {}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+                    "cannot cancel Lighter order {}: venue order_id not yet known and the cancel \
+                     key signed no create for it (await OrderAccepted before issuing cancel)",
                     cmd.client_order_id,
                 )
-            })?;
-
-        let venue_index: i64 = voi
-            .as_str()
-            .parse()
-            .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
+            })?,
+        };
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
             client_order_id: cmd.client_order_id,
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
-            venue_order_id: Some(voi),
+            venue_order_id,
             market_index,
             venue_index,
         })
+    }
+
+    /// Returns the client order index by which a cancel can name an order before its acceptance.
+    ///
+    /// Lighter takes either index and executes the transactions of one API key in nonce order, so
+    /// the create must hold an earlier nonce of the key that signs cancels. A cancel on another key
+    /// can execute first: it then fails and the order still rests.
+    fn unaccepted_order_index(&self, client_order_id: &ClientOrderId) -> Option<i64> {
+        let key = self.maker_credential(self.credential.as_ref()?);
+        self.dispatch
+            .client_order_index_signed_by(client_order_id, key.api_key_index())
     }
 
     fn deny_modify_commands(&self, commands: &[ModifyOrder], error: &anyhow::Error) {
@@ -5711,6 +5722,7 @@ impl FanoutDispatchContext {
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
         rollback_guard.disarm();
+        self.dispatch.mark_create_signed(&cloid, api_key_index);
 
         Ok(PreparedCreateOrder {
             order: plan.order.clone(),

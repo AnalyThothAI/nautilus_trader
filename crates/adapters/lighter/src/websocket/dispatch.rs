@@ -117,6 +117,8 @@ pub(crate) struct OrderIdentity {
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
+    // The key of a create signed on its own, known once the create holds its nonce
+    create_api_key_index: Option<u8>,
     // A nonce identifies a transaction only together with the API key that signed it
     submission_api_key_index: Option<u8>,
     submission_nonce: Option<i64>,
@@ -455,6 +457,14 @@ impl OrderIdentity {
         }
 
         quantity >= report.filled_qty.as_decimal()
+    }
+
+    fn mark_create_signed(&self, api_key_index: u8) {
+        self.binding.lock().create_api_key_index = Some(api_key_index);
+    }
+
+    fn create_signed_by(&self, api_key_index: u8) -> bool {
+        self.binding.lock().create_api_key_index == Some(api_key_index)
     }
 
     fn mark_submission(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
@@ -3070,6 +3080,29 @@ impl WsDispatchState {
     /// Return the actual collision-probed index used for `cloid`.
     pub(crate) fn client_order_index(&self, cloid: &ClientOrderId) -> Option<i64> {
         self.order_identity(cloid)
+            .map(|identity| identity.client_order_index)
+    }
+
+    /// Records the key of a single create that already holds its nonce.
+    pub(crate) fn mark_create_signed(&self, cloid: &ClientOrderId, api_key_index: u8) {
+        if let Some(identity) = self.order_identities.get(cloid) {
+            identity.mark_create_signed(api_key_index);
+        }
+    }
+
+    /// Returns the client order index of an active order whose create `api_key_index` signed.
+    ///
+    /// What this key signs from now on takes a later nonce. After a reconnect it can take the
+    /// create's own: Lighter applies one transaction per nonce, so either the create never applies
+    /// or the later transaction is refused.
+    pub(crate) fn client_order_index_signed_by(
+        &self,
+        cloid: &ClientOrderId,
+        api_key_index: u8,
+    ) -> Option<i64> {
+        self.order_identities
+            .get(cloid)
+            .filter(|identity| identity.create_signed_by(api_key_index))
             .map(|identity| identity.client_order_index)
     }
 

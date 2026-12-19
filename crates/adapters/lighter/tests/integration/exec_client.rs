@@ -5685,6 +5685,216 @@ async fn test_cancel_order_signs_cancel_sendtx() {
     client.disconnect().await.expect("disconnect");
 }
 
+fn cancel_unaccepted_command(order: &OrderAny) -> CancelOrder {
+    CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+/// Submits `order` and marks it pending cancel while the venue has not accepted it.
+async fn submit_and_mark_canceling(
+    client: &LighterExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &OrderAny,
+) {
+    cache_order(cache, order.clone());
+    client.submit_order(submit_command(order)).expect("submit");
+    let submitted = next_order_event(rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+    let pending = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+        trader_id(),
+        strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        Some(account_id()),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+    ));
+    let mut cache = cache.borrow_mut();
+    cache.update_order(&submitted).unwrap();
+    cache.update_order(&pending).unwrap();
+}
+
+fn push_order_status(
+    state: &TestServerState,
+    client_order_index: i64,
+    order_id: &str,
+    status: &str,
+) {
+    let mut entry = account_all_orders_open_entry(
+        client_order_index,
+        order_id,
+        &client_order_index.to_string(),
+        TEST_ORDER_NONCE,
+    );
+    entry["status"] = json!(status);
+
+    if status != "open" {
+        entry["remaining_base_amount"] = json!("0.0000");
+    }
+
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [entry]},
+    }));
+}
+
+#[rstest]
+#[case::main_key(false, false)]
+#[case::maker_key(true, false)]
+#[case::maker_socket(true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancel_before_acceptance_follows_its_create_by_client_index(
+    #[case] maker_key: bool,
+    #[case] separate_maker_ws: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (config, key, nonce) = if maker_key {
+        let config = LighterExecutionClientConfig {
+            separate_maker_ws,
+            ..build_maker_config(addr)
+        };
+        (config, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)
+    } else {
+        (build_config(addr), TEST_API_KEY_INDEX, TEST_NEXT_NONCE)
+    };
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    let quote = make_quote("O-UNACCEPTED", eth_perp_id(), OrderSide::Buy, "2350.00");
+    let client_order_id = quote.client_order_id();
+    submit_and_mark_canceling(&client, &cache, &mut rx, &quote).await;
+    client
+        .cancel_order(cancel_unaccepted_command(&quote))
+        .expect("cancel before acceptance");
+    await_send_tx_count(&state, 2).await;
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [(14, key, nonce), (15, key, nonce + 1)]
+    );
+    let frames = state.send_txs().await;
+    let index = send_tx_info(&frames[0])["ClientOrderIndex"]
+        .as_i64()
+        .expect("ClientOrderIndex");
+    let cancel = send_tx_info(&frames[1]);
+    assert_eq!(cancel["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(cancel["Index"], index);
+    let connections = state.tx_connections.lock().await.clone();
+    assert_eq!(connections[0], connections[1]);
+
+    push_order_status(&state, index, "281476929510120", "open");
+    push_order_status(&state, index, "281476929510120", "canceled");
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(matches!(accepted, Some(OrderEventAny::Accepted(_))));
+    let canceled = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    let Some(OrderEventAny::Canceled(event)) = canceled else {
+        panic!("expected OrderCanceled, was {canceled:?}");
+    };
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(
+        event.venue_order_id,
+        Some(VenueOrderId::from("281476929510120"))
+    );
+    assert_eq!(client.dispatch.pending_order_action(&client_order_id), None);
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancel_before_acceptance_is_denied_when_another_key_signed_the_create() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    // Not post-only: the main key signs the create, the maker key would sign the cancel
+    let rest = make_limit_order(
+        "O-MAIN-KEY",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    submit_and_mark_canceling(&client, &cache, &mut rx, &rest).await;
+    await_send_tx_count(&state, 1).await;
+    client
+        .cancel_order(cancel_unaccepted_command(&rest))
+        .expect("cancel before acceptance");
+    let denied = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    let Some(OrderEventAny::CancelDenied(event)) = denied else {
+        panic!("expected OrderCancelDenied, was {denied:?}");
+    };
+    assert_eq!(event.client_order_id, rest.client_order_id());
+    assert!(event.reason.contains("venue order_id not yet known"));
+    client.disconnect().await.expect("disconnect");
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [(14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)]
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_refused_cancel_before_acceptance_can_be_repeated_by_venue_index() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let quote = make_quote("O-REFUSED", eth_perp_id(), OrderSide::Buy, "2350.00");
+    let client_order_id = quote.client_order_id();
+    submit_and_mark_canceling(&client, &cache, &mut rx, &quote).await;
+    await_send_tx_count(&state, 1).await;
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 21727,
+        "message": "order is not cancelable",
+    }));
+    let command = cancel_unaccepted_command(&quote);
+    client
+        .cancel_order(command.clone())
+        .expect("refused cancel before acceptance");
+    let refused = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    let Some(OrderEventAny::CancelRejected(event)) = refused else {
+        panic!("expected OrderCancelRejected, was {refused:?}");
+    };
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.venue_order_id, None);
+    assert_eq!(event.causation_id, Some(command.command_id));
+    assert_eq!(client.dispatch.pending_order_action(&client_order_id), None);
+
+    let index = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .expect("ClientOrderIndex");
+    push_order_status(&state, index, "281476929510121", "open");
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(matches!(accepted, Some(OrderEventAny::Accepted(_))));
+    client
+        .cancel_order(cancel_unaccepted_command(&quote))
+        .expect("cancel after acceptance");
+    await_send_tx_count(&state, 3).await;
+    let cancel = send_tx_info(&state.send_txs().await[2]);
+    assert_eq!(cancel["Index"], 281_476_929_510_121_i64);
+    client.disconnect().await.expect("disconnect");
+}
+
 #[rstest]
 #[case::acknowledged(false)]
 #[case::venue_rejected(true)]
