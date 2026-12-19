@@ -139,7 +139,10 @@ use crate::{
             L2TxAttributes, ModifyOrderTxInfo, OrderInfo, TxContext, compute_tx_hash,
         },
     },
-    websocket::dispatch::{PendingOrderAction, PendingSendTx},
+    websocket::{
+        LighterWsChannel,
+        dispatch::{PendingOrderAction, PendingSendTx},
+    },
 };
 
 const PRIVATE_KEY_HEX: &str =
@@ -270,7 +273,8 @@ struct TestServerState {
     next_nonce_response_ready: tokio::sync::broadcast::Sender<i64>,
     next_nonce_response_delay_ms: Arc<AtomicU64>,
     send_tx_completed: tokio::sync::broadcast::Sender<()>,
-    inbox_tx: tokio::sync::broadcast::Sender<String>,
+    // The connection to push to, or all of them, and the frame
+    inbox_tx: tokio::sync::broadcast::Sender<(Option<usize>, String)>,
     close_after_next_frame: Arc<AtomicBool>,
     upgrade_gate: Arc<tokio::sync::Mutex<()>>,
     subscribe_ack_delay_ms: Arc<AtomicU64>,
@@ -384,7 +388,27 @@ impl TestServerState {
     }
 
     fn push_frame(&self, frame: &Value) {
-        let _ = self.inbox_tx.send(frame.to_string());
+        let _ = self.inbox_tx.send((None, frame.to_string()));
+    }
+
+    fn push_frame_to(&self, connection: usize, frame: &Value) {
+        let _ = self.inbox_tx.send((Some(connection), frame.to_string()));
+    }
+
+    /// The channels each connection has subscribed to, by connection.
+    async fn channels_of(&self, connection: usize) -> Vec<String> {
+        let connections = self.subscription_connections.lock().await;
+        self.subscribes
+            .lock()
+            .await
+            .iter()
+            .zip(connections.iter())
+            .filter(|(_, at)| **at == connection)
+            .map(|(frame, _)| {
+                let channel = frame["channel"].as_str().unwrap();
+                channel.split('/').next().unwrap().to_string()
+            })
+            .collect()
     }
 }
 
@@ -852,7 +876,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
             // continues.
             inbox_msg = inbox.recv() => {
                 match inbox_msg {
-                    Ok(frame) => {
+                    Ok((target, _)) if target.is_some_and(|target| target != connection) => {}
+                    Ok((_, frame)) => {
                         if sink.send(Message::Text(frame.into())).await.is_err() {
                             break;
                         }
@@ -1133,6 +1158,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         maker_api_key_index: None,
         maker_private_key: None,
         separate_maker_ws: false,
+        redundant_account_ws: false,
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/stream")),
         proxy_url: None,
@@ -19277,6 +19303,291 @@ async fn test_duplicate_cancel_in_a_pack_is_denied() {
             (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
             (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
         ]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+fn account_order_frame(entry: &Value) -> Value {
+    json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [entry]},
+    })
+}
+
+fn canceled_entry(open: &Value) -> Value {
+    let mut entry = open.clone();
+    entry["status"] = json!("canceled");
+    entry["remaining_base_amount"] = json!("0.0000");
+    entry["updated_at"] = json!(open["updated_at"].as_i64().unwrap() + 20);
+    entry
+}
+
+fn account_fill_frame(open: &Value, trade_id: i64, size: &str) -> Value {
+    json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": {"0": [{
+            "trade_id": trade_id,
+            "trade_id_str": trade_id.to_string(),
+            "tx_hash": "000000128b1ee814",
+            "type": "trade",
+            "market_id": 0,
+            "size": size,
+            "price": "2361.31",
+            "usd_amount": "11.806550",
+            "ask_id": 562_947_905_631_053_i64,
+            "bid_id": open["order_id"].as_str().unwrap().parse::<i64>().unwrap(),
+            "ask_client_id": 0,
+            "bid_client_id": open["client_order_index"],
+            "ask_account_id": 91_249,
+            "bid_account_id": TEST_ACCOUNT_INDEX as i64,
+            "is_maker_ask": false,
+            "block_height": 227_535_535,
+            "timestamp": 1_777_941_384_181_i64,
+            "taker_fee": 196,
+            "maker_fee": 28,
+            "transaction_time": 1_777_941_384_181_586_i64,
+        }]},
+    })
+}
+
+async fn submit_and_open(
+    client: &LighterExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    name: &str,
+    order_id: &str,
+) -> Value {
+    let order = make_limit_order(
+        name,
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(cache, order.clone());
+    let sent = state.send_txs().await.len();
+    client.submit_order(submit_command(&order)).unwrap();
+    await_send_tx_count(state, sent + 1).await;
+    let info = send_tx_info(&state.send_txs().await[sent]);
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    assert!(matches!(
+        next_order_event(rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    account_all_orders_open_entry(
+        index,
+        order_id,
+        &index.to_string(),
+        info["Nonce"].as_i64().unwrap(),
+    )
+}
+
+async fn next_account_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    timeout: Duration,
+) -> Option<ExecutionEvent> {
+    next_event_matching(rx, timeout, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(_)
+                | ExecutionEvent::Report(ExecutionReport::Fill(_) | ExecutionReport::Order(_))
+        )
+    })
+    .await
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_ahead: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    assert_eq!(state.channels_of(1).await.len(), 6);
+    assert_eq!(
+        state.channels_of(2).await,
+        ["account_all_orders", "account_all_trades"]
+    );
+    let (fast, slow) = if copy_ahead { (2, 1) } else { (1, 2) };
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-1",
+        "281476929510601",
+    )
+    .await;
+    let canceled = canceled_entry(&open);
+    state.push_frame_to(fast, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    state.push_frame_to(fast, &account_order_frame(&canceled));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Canceled(_)),
+    ));
+    // The other connection is still telling that the order is open
+    state.push_frame_to(slow, &account_order_frame(&open));
+    state.push_frame_to(slow, &account_order_frame(&canceled));
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-2",
+        "281476929510602",
+    )
+    .await;
+    state.push_frame_to(slow, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    let fill = account_fill_frame(&open, 19_209_006_951, "0.0020");
+    let uncovered = || {
+        let (_, skipped) = client.dispatch.snapshot_positions_with_coverage();
+        skipped.expect("a position snapshot").len()
+    };
+    assert_eq!(uncovered(), 0);
+    state.push_frame_to(fast, &fill);
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Filled(e)) if e.last_qty == Quantity::from("0.0020"))
+    );
+    // The positions, told by the main connection, do not answer for a trade it has yet to tell
+    assert_eq!(uncovered(), usize::from(copy_ahead));
+    state.push_frame_to(slow, &fill);
+    state.push_frame_to(fast, &account_order_frame(&open));
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+    assert_eq!(uncovered(), 0);
+
+    // Transactions never use the second connection
+    assert_eq!(*state.tx_connections.lock().await, [1, 1]);
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+    await_connection_count(&state, 0).await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_losing_the_second_account_connection_leaves_the_main_one_alone() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    let epoch = client.ws_client.connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-LOST",
+        "281476929510603",
+    )
+    .await;
+
+    let gate = state.upgrade_gate.lock().await;
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let copy = client.account_copy.clone().unwrap();
+    let token =
+        crate::signing::auth_token::build_auth_token_for(client.credential.as_ref().unwrap())
+            .unwrap();
+    copy.subscribe_account(
+        LighterWsChannel::AccountAllTrades(TEST_ACCOUNT_INDEX as i64),
+        token,
+    )
+    .await
+    .unwrap();
+    wait_until_async(|| async { !copy.is_active() }, Duration::from_secs(5)).await;
+    state.push_frame_to(1, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    assert!(client.dispatch.account_streams_ready.all_ready());
+    // A rotation of the main connection's token does not wait for it
+    let subscribed = state.channels_of(1).await.len();
+    client.auth_refresh_notify.notify_one();
+    wait_until_async(
+        || async { state.channels_of(1).await.len() == subscribed + 6 },
+        Duration::from_secs(5),
+    )
+    .await;
+    drop(gate);
+
+    // It comes back by itself, with both channels and a fresh token, and is listened to again
+    wait_until_async(
+        || async {
+            let channels = state.channels_of(3).await;
+            channels.contains(&"account_all_orders".to_string())
+                && channels.contains(&"account_all_trades".to_string())
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    state.push_frame_to(3, &account_order_frame(&canceled_entry(&open)));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(5)).await,
+        Some(OrderEventAny::Canceled(_)),
+    ));
+    assert_eq!(client.ws_client.connection_epoch(), epoch);
+    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_each_account_connection_rotates_its_own_auth_token() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 8).await;
+    client.auth_refresh_notify.notify_one();
+    await_subscribe_count(&state, 14).await;
+    assert_eq!(state.channels_of(1).await.len(), 12);
+    client.account_copy_refresh_notify.notify_one();
+    await_subscribe_count(&state, 16).await;
+    assert_eq!(state.channels_of(1).await.len(), 12);
+    assert_eq!(
+        state.channels_of(2).await,
+        [
+            "account_all_orders",
+            "account_all_trades",
+            "account_all_orders",
+            "account_all_trades"
+        ]
     );
     client.disconnect().await.unwrap();
 }

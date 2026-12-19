@@ -1781,6 +1781,29 @@ delay still apply. The switch leaves the venue's maker-only key setting unchange
 
 With both key fields unset and the default connection mode, the main key signs every transaction.
 
+### Second account connection
+
+The venue at times delivers an order's updates late on one connection while it matches the order on
+time. Set `redundant_account_ws=true` to open a second connection to the same endpoint that only
+listens to the account's orders and trades. The client acts on whichever copy of an update arrives
+first.
+
+- One task reads both connections, so the updates of an order never interleave. It drops an order
+  update that is no newer than one taken from the other connection, by the venue's `updated_at`, the
+  filled amount, and whether the order has ended, and a trade it has already taken by its ID. An
+  order without a venue time is taken from the main connection only.
+- Positions, balances, and account transactions carry nothing to tell a repeat from news. They stay
+  on the main connection, which the client needs as before. While a trade has come over the second
+  connection only, the positions may lack it, so a position report for its market fails as
+  incomplete and reconciliation waits for the main connection.
+- The second connection never sends transactions and holds no nonce, readiness, or submission
+  state. When it drops, trading goes on with the main connection while it reconnects. Each
+  connection rotates its own auth token, so neither waits for the other.
+- The client logs every thousandth repeat with how often the second connection was first, and how
+  often by 100 ms or more.
+
+It works with or without `separate_maker_ws`.
+
 Set `LIGHTER_EXECUTION_TIMING=1` to log `LIGHTER_TX_WRITE_TIMING_V1` for individual and batch
 writes. The monotonic duration covers local WebSocket submission through the writer's response.
 Pair it with `LIGHTER_TX_RESPONSE_TIMING_V1` within one process by `maker_socket`, connection
@@ -1830,6 +1853,7 @@ and the data client check field presence, including environment fallback; they d
 | `private_key`                   | `None`              | Hex private key for auth and L2 transaction signing.                                                                                                |
 | `maker_api_key_index`           | `None`              | Optional second API key slot of the account; signs post-only creates, cancels, and modifies. See [maker API key](#maker-api-key).                   |
 | `separate_maker_ws`             | `false`             | Use a dedicated WebSocket for maker-key transactions. Requires a separate maker key.                                                                |
+| `redundant_account_ws`          | `false`             | Listen to the account's orders and trades on a second connection and use the first copy of each update.                                             |
 | `maker_private_key`             | `None`              | Hex private key for `maker_api_key_index`.                                                                                                          |
 | `base_url_http`                 | `None`              | Optional REST URL override.                                                                                                                         |
 | `base_url_ws`                   | `None`              | Optional WebSocket URL override.                                                                                                                    |

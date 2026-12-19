@@ -131,6 +131,7 @@ impl LighterExecutionClientConfig {
         maker_api_key_index = None,
         maker_private_key = None,
         separate_maker_ws = false,
+        redundant_account_ws = false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -156,6 +157,7 @@ impl LighterExecutionClientConfig {
         maker_api_key_index: Option<u8>,
         maker_private_key: Option<String>,
         separate_maker_ws: bool,
+        redundant_account_ws: bool,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -177,6 +179,7 @@ impl LighterExecutionClientConfig {
             maker_api_key_index,
             maker_private_key: maker_private_key.map(SecretString::from),
             separate_maker_ws,
+            redundant_account_ws,
             base_url_http,
             base_url_ws,
             proxy_url,

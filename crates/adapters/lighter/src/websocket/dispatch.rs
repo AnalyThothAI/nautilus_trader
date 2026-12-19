@@ -1145,6 +1145,8 @@ impl TradeDedupCache {
 struct PositionSnapshot {
     reports: AHashMap<InstrumentId, PositionStatusReport>,
     skipped_market_ids: Option<AHashSet<i64>>,
+    /// Trades only the second account connection has told so far, by ID, with their markets.
+    trades_ahead: AHashMap<i64, i64>,
 }
 
 /// Per-client WebSocket dispatch state.
@@ -3140,6 +3142,7 @@ impl WsDispatchState {
         let mut snapshot = self.position_snapshot.lock();
         snapshot.reports.clear();
         snapshot.skipped_market_ids = None;
+        snapshot.trades_ahead.clear();
     }
 
     pub(crate) fn invalidate_position_snapshot(&self) {
@@ -3163,7 +3166,30 @@ impl WsDispatchState {
         let mut snapshot = self.position_snapshot.lock();
         let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
         snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        snapshot.trades_ahead.clear();
         removed
+    }
+
+    /// Leaves the market of a trade from the second account connection uncovered until the main
+    /// one tells it too or sends a new snapshot. Positions come over the main connection only, so
+    /// while that one is late or down they lack the trade, and comparing them with the fills
+    /// would find a difference that is not there.
+    pub(crate) fn note_trade_ahead(&self, trade_id: i64, market_id: i64) {
+        self.position_snapshot
+            .lock()
+            .trades_ahead
+            .insert(trade_id, market_id);
+    }
+
+    /// Settles trades the main connection has told.
+    pub(crate) fn settle_trades_ahead(&self, trade_ids: impl Iterator<Item = i64>) {
+        let mut snapshot = self.position_snapshot.lock();
+
+        if !snapshot.trades_ahead.is_empty() {
+            for trade_id in trade_ids {
+                snapshot.trades_ahead.remove(&trade_id);
+            }
+        }
     }
 
     /// Apply live position updates without evicting instruments omitted from the frame.
@@ -3193,11 +3219,13 @@ impl WsDispatchState {
         &self,
     ) -> (Vec<PositionStatusReport>, Option<AHashSet<i64>>) {
         let snapshot = self.position_snapshot.lock();
+        let mut skipped = snapshot.skipped_market_ids.clone();
 
-        (
-            snapshot.reports.values().cloned().collect(),
-            snapshot.skipped_market_ids.clone(),
-        )
+        if let Some(skipped) = &mut skipped {
+            skipped.extend(snapshot.trades_ahead.values().copied());
+        }
+
+        (snapshot.reports.values().cloned().collect(), skipped)
     }
 }
 
@@ -6362,6 +6390,39 @@ mod tests {
         state.invalidate_position_snapshot();
         state.apply_position_update(&[], &[], &[0], &[]);
         assert_eq!(state.snapshot_positions_with_coverage().1, None);
+    }
+
+    #[rstest]
+    fn positions_do_not_cover_a_trade_only_the_second_connection_told() {
+        let state = WsDispatchState::new();
+        let uncovered = || {
+            let mut markets: Vec<_> = state
+                .snapshot_positions_with_coverage()
+                .1
+                .expect("a snapshot")
+                .into_iter()
+                .collect();
+            markets.sort_unstable();
+            markets
+        };
+        state.replace_position_snapshot(&[], &[], &[]);
+        state.note_trade_ahead(7, 0);
+        state.note_trade_ahead(8, 0);
+        state.note_trade_ahead(9, 1);
+        assert_eq!(uncovered(), [0, 1]);
+
+        // An update may tell the position after the first of the two trades only
+        state.settle_trades_ahead([7].into_iter());
+        state.apply_position_update(&[], &[], &[0], &[]);
+        assert_eq!(uncovered(), [0, 1]);
+        state.settle_trades_ahead([5, 8].into_iter());
+        assert_eq!(uncovered(), [1]);
+
+        // The main connection does not repeat what happened while it was down
+        state.invalidate_position_snapshot();
+        assert_eq!(state.snapshot_positions_with_coverage().1, None);
+        state.replace_position_snapshot(&[], &[], &[]);
+        assert!(uncovered().is_empty());
     }
 
     #[rstest]

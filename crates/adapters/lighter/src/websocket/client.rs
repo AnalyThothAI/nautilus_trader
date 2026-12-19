@@ -407,6 +407,13 @@ impl LighterWebSocketClient {
         Arc::clone(&self.instruments)
     }
 
+    /// Parses with the instrument definitions of `other`, present and future.
+    pub(crate) fn sharing_instruments(mut self, other: &Self) -> Self {
+        self.instruments = Arc::clone(&other.instruments);
+        self.cache_lock = Arc::clone(&other.cache_lock);
+        self
+    }
+
     /// Replaces the instrument definitions shared with the WebSocket parser.
     pub fn cache_instruments(&self, instruments: Vec<(i64, InstrumentAny)>) {
         let _guard = self.cache_lock.lock();
