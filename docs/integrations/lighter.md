@@ -501,14 +501,16 @@ terminal orders use bounded replay tracking.
 Recovery never infers a client order ID from the integer alone. Without a recoverable binding, reports use
 the unique venue order ID as an external client order ID.
 
-**Cancels before acceptance**: Lighter
-[cancels by either index](https://docs.lighter.xyz/developers/integration-guides/signing-transactions).
-Until the venue order ID is known, `cancel_order` names the order by its client index, so a strategy need
-not await `OrderAccepted`. The venue executes the transactions of one API key in nonce order, and a cancel
-on another key can execute before its create, fail, and leave the order resting. The adapter therefore sends
-such a cancel only when the key that signs cancels also signed that create as a single order. It denies the
-command for grouped orders and, with a [maker key](#maker-api-key), for orders that are not post-only.
-`OrderAccepted` arriving afterwards returns the order to `ACCEPTED` while the cancel is still in flight.
+**Cancels before acceptance**: a cancel names the venue order ID, so by default the adapter denies one
+before `OrderAccepted` and sends nothing. Lighter also
+[cancels by the client index](https://docs.lighter.xyz/developers/integration-guides/signing-transactions).
+A `CancelOrder` with the param `lighter_cancel_unaccepted = true` uses it while the venue order ID is
+unknown, for a post-only order submitted on its own. Every other order still awaits `OrderAccepted`.
+
+The venue executes the transactions of one API key in nonce order. A cancel on another key can execute
+before its create, fail, and leave the order resting, so the adapter sends such a cancel only on the key
+that signed the create. `OrderAccepted` arriving afterwards returns the order to `ACCEPTED` while the cancel
+is still in flight. A backtest ignores the param.
 
 ### Order types
 
