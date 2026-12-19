@@ -5702,7 +5702,7 @@ fn cancel_unaccepted_command(order: &OrderAny, ask: Option<bool>) -> CancelOrder
 }
 
 /// The denial strategies match on: its text is part of the adapter's contract.
-fn assert_awaits_acceptance(event: Option<OrderEventAny>, command: &CancelOrder) {
+fn assert_awaits_acceptance(event: Option<&OrderEventAny>, command: &CancelOrder) {
     let Some(OrderEventAny::CancelDenied(event)) = event else {
         panic!("expected OrderCancelDenied, was {event:?}");
     };
@@ -5874,16 +5874,76 @@ async fn test_cancel_awaits_acceptance_unless_asked_for_a_post_only_order(
     let command = cancel_unaccepted_command(&order, ask);
     client.cancel_order(command.clone()).expect("early cancel");
 
-    assert_awaits_acceptance(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        &command,
-    );
+    let denied = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert_awaits_acceptance(denied.as_ref(), &command);
     assert_eq!(
         client
             .dispatch
             .pending_order_action(&order.client_order_id()),
         None
     );
+    client.disconnect().await.expect("disconnect");
+    assert_eq!(signed_transactions(&state).await, sent);
+}
+
+/// A native group is one transaction, whose legs the venue does not accept one by one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancel_of_a_grouped_order_awaits_acceptance_even_if_asked() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let mut factory = OrderFactory::new(
+        trader_id(),
+        strategy_id(),
+        Some(0),
+        Some(0),
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        false,
+    );
+    let orders = factory
+        .bracket()
+        .instrument_id(eth_perp_id())
+        .order_side(OrderSide::Buy)
+        .quantity(Quantity::from("0.1000"))
+        .entry_order_type(OrderType::Limit)
+        .entry_price(Price::from("2350.00"))
+        .entry_post_only(true)
+        .contingency_type(ContingencyType::Oco)
+        .tp_order_type(OrderType::LimitIfTouched)
+        .tp_price(Price::from("2390.00"))
+        .tp_trigger_price(Price::from("2400.00"))
+        .tp_post_only(false)
+        .sl_order_type(OrderType::StopMarket)
+        .sl_trigger_price(Price::from("2300.00"))
+        .call();
+
+    for order in &orders {
+        cache_order(&cache, order.clone());
+    }
+
+    let list_id = orders[0].order_list_id().unwrap();
+    client
+        .submit_order_list(submit_order_list_command(&orders, list_id.as_str()))
+        .expect("submit group");
+
+    for _ in &orders {
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+        assert!(
+            matches!(submitted, Some(OrderEventAny::Submitted(_))),
+            "{submitted:?}"
+        );
+    }
+
+    await_send_tx_count(&state, 1).await;
+    let sent = signed_transactions(&state).await;
+    let command = cancel_unaccepted_command(&orders[0], Some(true));
+    client.cancel_order(command.clone()).expect("early cancel");
+
+    let denied = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert_awaits_acceptance(denied.as_ref(), &command);
     client.disconnect().await.expect("disconnect");
     assert_eq!(signed_transactions(&state).await, sent);
 }

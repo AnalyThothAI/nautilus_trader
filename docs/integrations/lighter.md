@@ -505,7 +505,7 @@ the unique venue order ID as an external client order ID.
 before `OrderAccepted` and sends nothing. Lighter also
 [cancels by the client index](https://docs.lighter.xyz/developers/integration-guides/signing-transactions).
 A `CancelOrder` with the param `lighter_cancel_unaccepted = true` uses it while the venue order ID is
-unknown, for a post-only order submitted on its own. Every other order still awaits `OrderAccepted`.
+unknown, for a post-only order outside a native group. Every other order still awaits `OrderAccepted`.
 
 The venue executes the transactions of one API key in nonce order. A cancel on another key can execute
 before its create, fail, and leave the order resting, so the adapter sends such a cancel only on the key
