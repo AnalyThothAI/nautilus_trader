@@ -1237,6 +1237,8 @@ Create, cancel, modify, grouped orders, and leverage updates include market IDs 
 - **Report collection**: WebSocket and REST processing continue with other orders. Bulk REST order
   report generation fails as incomplete; mass status retains the collected reports.
 - **Fill reports**: order classification does not affect fill report mapping.
+- **Wire order versions**: `LighterOrder` retains `order_version` and `LighterTrade` retains
+  `ask_order_version` and `bid_order_version` when Lighter supplies them.
 
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
@@ -1790,12 +1792,14 @@ first.
 
 - One task reads both connections, so the updates of an order never interleave. It drops an order
   update that is no newer than one taken from the other connection, by the venue's `updated_at`, the
-  filled amount, and whether the order has ended. An order without a venue time is taken from the
-  main connection only. Trades are taken once by their ID, after they have been processed.
+  `order_version` of a modification that has one, the filled amount, and whether the order has
+  ended. An order without a venue time is taken from the main connection only. Trades are taken once
+  by their ID, after they have been processed.
 - Positions, balances, and account transactions stay on the main connection, which the client needs
   as before. A fill can therefore be known before the position that includes it. Until the position's
   `transaction_time` reaches that of the market's latest trade, a position report for the market
-  fails as incomplete and reconciliation waits.
+  fails as incomplete and reconciliation waits. A trade without a `transaction_time` counts as
+  executed when it was told, as its `timestamp` is only the start of its block.
 - The second connection never sends transactions and holds no nonce, readiness, or submission
   state. When it drops, trading goes on with the main connection while it reconnects. Each
   connection rotates its own auth token, so neither waits for the other.

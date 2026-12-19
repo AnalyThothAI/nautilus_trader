@@ -5022,7 +5022,7 @@ async fn test_native_ioc_position_coverage_before_original_fill(
     let snapshot = position("0.0020");
     client
         .dispatch
-        .replace_position_snapshot(std::slice::from_ref(&snapshot), &[], &[]);
+        .replace_position_snapshot(std::slice::from_ref(&snapshot), &[], &[], None);
     let scoped = GeneratePositionStatusReports::new(
         UUID4::new(),
         now,
@@ -5177,7 +5177,7 @@ async fn test_native_ioc_position_coverage_before_original_fill(
     // A genuine venue-only position difference after the IOC is resolved follows the native policy.
     client
         .dispatch
-        .replace_position_snapshot(&[position("0.0030")], &[], &[]);
+        .replace_position_snapshot(&[position("0.0030")], &[], &[], None);
     let external = manager.check_positions_consistency(&[&client]).await;
     assert_eq!(
         external
@@ -16721,11 +16721,15 @@ async fn test_maker_socket_cancels_but_never_quotes_across_main_outage() {
     );
     client
         .dispatch
-        .replace_position_snapshot(&[position], &[], &[]);
+        .replace_position_snapshot(&[position], &[], &[], None);
     assert!(matches!(context(), Err(e) if e.to_string().contains("position reconciliation")));
-    client.dispatch.replace_position_snapshot(&[], &[], &[0]);
+    client
+        .dispatch
+        .replace_position_snapshot(&[], &[], &[0], None);
     assert!(context().is_err());
-    client.dispatch.replace_position_snapshot(&[], &[], &[]);
+    client
+        .dispatch
+        .replace_position_snapshot(&[], &[], &[], None);
     context().unwrap();
 
     // A queued command from the original generation is stale even now.
@@ -19491,12 +19495,19 @@ fn account_position_frame(size: &str, transaction_time: i64) -> Value {
     frame
 }
 
-/// Until its position includes a fill, a market has no position to compare the fills with. The
-/// main connection telling the fill as well does not change that, nor does a late repeat.
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
-    const FILLED: i64 = 1_777_941_384_181_586;
+/// When the trade of `account_fill_frame` was executed, in microseconds.
+const FILLED: i64 = 1_777_941_384_181_586;
+
+/// A client with a second account connection, and an order of its own that rests.
+async fn connect_twice_and_rest(
+    name: &str,
+    order_id: &str,
+) -> (
+    LighterExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Arc<TestServerState>,
+    Value,
+) {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
         redundant_account_ws: true,
@@ -19504,50 +19515,59 @@ async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
     });
     client.connect().await.unwrap();
     await_subscribe_count(&state, 8).await;
-    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 2));
-    let covered = |expected: bool| {
-        let dispatch = client.dispatch.clone();
-        wait_until_async(
-            move || {
-                let (_, skipped) = dispatch.snapshot_positions_with_coverage();
-                let covered = skipped.expect("a position snapshot").is_empty();
-                async move { covered == expected }
-            },
-            Duration::from_secs(2),
-        )
-    };
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-COPY-POSITION",
-        "281476929510604",
-    )
-    .await;
-    state.push_frame_to(2, &account_order_frame(&open));
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 9));
+    let open = submit_and_open(&client, &cache, &state, &mut rx, name, order_id).await;
+    state.push_frame_to(1, &account_order_frame(&open));
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
         Some(OrderEventAny::Accepted(_)),
     ));
-    covered(true).await;
+    await_position_coverage(&client, true).await;
+    (client, rx, state, open)
+}
 
-    let fill = account_fill_frame(&open, 19_209_006_952, "0.0020");
-    state.push_frame_to(2, &fill);
+async fn await_position_coverage(client: &LighterExecutionClient, expected: bool) {
+    wait_until_async(
+        || async {
+            let (_, skipped) = client.dispatch.snapshot_positions_with_coverage();
+            skipped.expect("a position snapshot").is_empty() == expected
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+async fn assert_filled(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
     assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        next_order_event(rx, Duration::from_secs(2)).await,
         Some(OrderEventAny::Filled(_)),
     ));
-    covered(false).await;
-    // The main connection tells the fill, then a position from just before it
-    state.push_frame_to(1, &fill);
-    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+}
+
+/// Long enough for every frame pushed before to have been read.
+async fn assert_nothing_new(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
     assert!(
-        next_account_event(&mut rx, Duration::from_millis(300))
+        next_account_event(rx, Duration::from_millis(300))
             .await
             .is_none()
     );
-    covered(false).await;
+}
+
+/// Until its position includes a fill, a market has no position to compare the fills with. The
+/// main connection telling the fill as well does not change that, nor does a late repeat.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-POSITION", "281476929510604").await;
+    let fill = account_fill_frame(&open, 19_209_006_952, "0.0020");
+    state.push_frame_to(2, &fill);
+    assert_filled(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &fill);
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, false).await;
     let bulk = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -19565,14 +19585,61 @@ async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
     );
 
     state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
-    covered(true).await;
+    await_position_coverage(&client, true).await;
     state.push_frame_to(2, &fill);
-    assert!(
-        next_account_event(&mut rx, Duration::from_millis(300))
-            .await
-            .is_none()
-    );
-    covered(true).await;
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, true).await;
+
+    // An older position that comes late replaces the newer one, and lacks the fill again
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED + 1));
+    await_position_coverage(&client, true).await;
+    client.disconnect().await.unwrap();
+}
+
+/// A block's time is that of its start. The venue's own example executes a trade 32 ms later, so
+/// a position from within those 32 ms must not pass for one that includes the trade.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_positions_wait_out_a_fill_without_an_execution_time() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-UNTIMED", "281476929510606").await;
+    let mut fill = account_fill_frame(&open, 19_209_006_954, "0.0020");
+    let block_start = FILLED - 32_065;
+    fill["trades"]["0"][0]["timestamp"] = json!(block_start / 1_000);
+    fill["trades"]["0"][0]["transaction_time"] = json!(0);
+    state.push_frame_to(2, &fill);
+    assert_filled(&mut rx).await;
+    let told = jiff::Timestamp::now().as_microsecond();
+
+    for time in [block_start + 2_000, FILLED] {
+        state.push_frame_to(1, &account_position_frame("1.0000", time));
+    }
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", told + 1_000));
+    await_position_coverage(&client, true).await;
+    client.disconnect().await.unwrap();
+}
+
+/// A copy with times the dispatch refuses fills nothing and holds up no position.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_refused_fill_does_not_hold_up_the_positions() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-REFUSED", "281476929510607").await;
+    let fill = account_fill_frame(&open, 19_209_006_955, "0.0020");
+    let mut refused = fill.clone();
+    refused["trades"]["0"][0]["transaction_time"] = json!(i64::MAX);
+    state.push_frame_to(2, &refused);
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, true).await;
+    state.push_frame_to(1, &fill);
+    assert_filled(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
+    await_position_coverage(&client, true).await;
     client.disconnect().await.unwrap();
 }
 
@@ -19584,47 +19651,17 @@ async fn test_a_fill_that_fails_on_one_account_connection_is_taken_from_the_othe
     #[case] fails: usize,
     #[case] works: usize,
 ) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
-    client.connect().await.unwrap();
-    await_subscribe_count(&state, 8).await;
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-COPY-FAILS",
-        "281476929510605",
-    )
-    .await;
-    state.push_frame_to(1, &account_order_frame(&open));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-FAILS", "281476929510605").await;
     let fill = account_fill_frame(&open, 19_209_006_953, "0.0020");
     let mut malformed = fill.clone();
     malformed["trades"]["0"][0]["timestamp"] = json!(-1);
     state.push_frame_to(fails, &malformed);
-    assert!(
-        next_account_event(&mut rx, Duration::from_millis(300))
-            .await
-            .is_none()
-    );
+    assert_nothing_new(&mut rx).await;
     state.push_frame_to(works, &fill);
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Filled(_)),
-    ));
+    assert_filled(&mut rx).await;
     state.push_frame_to(fails, &fill);
-    assert!(
-        next_account_event(&mut rx, Duration::from_millis(300))
-            .await
-            .is_none()
-    );
+    assert_nothing_new(&mut rx).await;
     client.disconnect().await.unwrap();
 }
 

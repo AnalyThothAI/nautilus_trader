@@ -1806,11 +1806,11 @@ impl LighterExecutionClient {
                                         }
                                         LighterExecutionReport::Fill(trade) => {
                                             fill_count += 1;
-                                            if first_copies.is_some() {
-                                                dispatch.await_position_of_trade(
-                                                    trade.market_id,
-                                                    trade_execution_micros(&trade),
-                                                );
+                                            let ts_init = clock_for_loop.get_time_ns();
+                                            if first_copies.is_some()
+                                                && let Some(time) = trade_executed_by(&trade, ts_init)
+                                            {
+                                                dispatch.await_position_of_trade(trade.market_id, time);
                                             }
                                             dispatch_lighter_trade(
                                                 &trade,
@@ -1820,7 +1820,7 @@ impl LighterExecutionClient {
                                                 account_id_for_loop,
                                                 trader_id,
                                                 account_index,
-                                                clock_for_loop.get_time_ns(),
+                                                ts_init,
                                             );
                                         }
                                     }
@@ -1875,8 +1875,8 @@ impl LighterExecutionClient {
                                     &reports,
                                     &retained_positions,
                                     &skipped_market_ids,
+                                    transaction_time,
                                 );
-                                dispatch.positions_include_trades_until(None, transaction_time);
                                 log::debug!(
                                     "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
                                     skipped_market_ids.len(),
@@ -1918,9 +1918,6 @@ impl LighterExecutionClient {
                                     &closed_positions,
                                     &covered_market_ids,
                                     &skipped_market_ids,
-                                );
-                                dispatch.positions_include_trades_until(
-                                    Some(&covered_market_ids),
                                     transaction_time,
                                 );
                                 log::debug!(
@@ -4063,14 +4060,17 @@ fn account_copy_channels(account_index: i64) -> [LighterWsChannel; 2] {
     ]
 }
 
-/// When the venue executed a trade, in microseconds. A trade without it happened by the end of its
-/// block's millisecond.
-fn trade_execution_micros(trade: &crate::http::models::LighterTrade) -> i64 {
-    if trade.transaction_time > 0 {
-        trade.transaction_time
+/// By when the venue had executed a trade, in microseconds. A trade without an execution time had
+/// been executed when it was told, up to some hundred milliseconds after its block started. `None`
+/// for times the trade dispatch refuses, so that such a copy leaves no trace.
+fn trade_executed_by(trade: &crate::http::models::LighterTrade, ts_init: UnixNanos) -> Option<i64> {
+    let executed = fill_execution_time(trade).ok()?;
+    let by = if trade.transaction_time == 0 {
+        ts_init
     } else {
-        trade.timestamp.saturating_mul(1_000).saturating_add(999)
-    }
+        executed
+    };
+    i64::try_from(by.as_u64().div_ceil(1_000)).ok()
 }
 
 /// The next event of the main connection or of the second account connection, where there is one.
@@ -15895,7 +15895,9 @@ mod tests {
         register_test_instrument(&client, &cache);
         client.clock = &CLOCK;
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         let rig = dispatcher_rig("BOUNDED-ORDER");
         let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Filled);
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -19720,7 +19722,9 @@ mod tests {
         let (mut fresh, fresh_cache, mut fresh_rx) = create_execution_client();
         register_test_instrument(&fresh, &fresh_cache);
         fresh.dispatch.note_active_market(TEST_MARKET_INDEX);
-        fresh.dispatch.replace_position_snapshot(&[], &[], &[]);
+        fresh
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         for raw in &history[1..] {
             dispatch_lighter_order(
@@ -23894,6 +23898,7 @@ mod tests {
             order_index: 281_476_929_510_110,
             client_order_index: derived,
             order_id: "281476929510110".to_string(),
+            order_version: None,
             client_order_id: derived.to_string(),
             market_index: TEST_MARKET_INDEX,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
@@ -23946,8 +23951,10 @@ mod tests {
             usd_amount: Decimal::from_str("314.324728").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: if user_is_bidder { 0 } else { derived },
             ask_client_id_str: Some(if user_is_bidder {
                 "0".to_string()
@@ -26094,6 +26101,7 @@ mod tests {
             order_index: 1,
             client_order_index: 1,
             order_id: "1".to_string(),
+            order_version: None,
             client_order_id: "1".to_string(),
             market_index: 999, // not in registry
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
@@ -31144,7 +31152,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -31325,7 +31333,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&positions, &[], &[]);
+            .replace_position_snapshot(&positions, &[], &[], None);
         let mut external = frame.clone();
         external.order_index += 1;
         external.order_id = external.order_index.to_string();
@@ -31519,7 +31527,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -34868,7 +34876,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
         let server =
             serve_order_history(&mut client, frame, vec![first, second.clone(), second]).await;
         let mass = client.generate_mass_status(None).await.unwrap().unwrap();
@@ -35216,7 +35224,9 @@ mod tests {
                 .map_or(0, |entry| entry.fills.len()),
             0
         );
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         assert!(execution_instruments_pending(&client.core, &client.dispatch).is_empty());
 
         let command = GeneratePositionStatusReports::new(
@@ -35822,7 +35832,9 @@ mod tests {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         client.http_client = LighterHttpClient::new(
             LighterEnvironment::Testnet,
             Some(format!("http://{addr}")),
@@ -37711,7 +37723,9 @@ mod tests {
             .dispatch
             .seed_order_restorations(vec![cached.clone()]);
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         frame.status = status;
 
         frame.filled_base_amount = qty.as_decimal();

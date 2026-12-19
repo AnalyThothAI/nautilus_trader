@@ -41,10 +41,11 @@ pub(crate) enum AccountSocket {
     Copy,
 }
 
-/// Puts the updates of one order in sequence: the venue's time of the update, then what the order
-/// has filled, then whether it has ended. `transaction_time` is no use here, as it stays that of
-/// the create.
-type OrderVersion = (UnixNanos, Decimal, bool);
+/// Puts the updates of one order in sequence: the venue's time of the update, the version of its
+/// last modification, what it has filled, and whether it has ended. `transaction_time` is no use
+/// here, as it stays that of the create. The version is the number the sender of a modification
+/// may give it and does not count updates, so it only decides within one millisecond.
+type OrderVersion = (UnixNanos, u64, Decimal, bool);
 
 fn version_of(order: &LighterOrder) -> Option<OrderVersion> {
     let updated = [order.updated_at, order.created_at, order.timestamp]
@@ -54,6 +55,7 @@ fn version_of(order: &LighterOrder) -> Option<OrderVersion> {
         .filter(|time| *time != UnixNanos::default())?;
     Some((
         updated,
+        order.order_version.unwrap_or_default(),
         order.filled_base_amount,
         order.status.is_terminal(),
     ))
@@ -314,6 +316,29 @@ mod tests {
             AccountSocket::Copy,
             order(0, "0.0010", "canceled")
         ));
+    }
+
+    #[rstest]
+    #[case::newer(8, true)]
+    #[case::same(7, false)]
+    #[case::older(6, false)]
+    fn a_versioned_modification_decides_within_the_same_millisecond(
+        #[case] version: u64,
+        #[case] expected: bool,
+    ) {
+        let modified = |version| {
+            let ExecutionReport::Order(mut order) = order(0, "0", "open") else {
+                unreachable!()
+            };
+            order.order_version = Some(version);
+            ExecutionReport::Order(order)
+        };
+        let mut first = FirstCopies::new();
+        assert!(passes(&mut first, AccountSocket::Copy, modified(7)));
+        assert_eq!(
+            passes(&mut first, AccountSocket::Main, modified(version)),
+            expected
+        );
     }
 
     /// As without a second connection, for instance after a resubscription.
