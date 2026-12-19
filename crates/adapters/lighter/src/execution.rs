@@ -108,9 +108,10 @@ use self::timing::{CreateSendMark, CreateSendReturn, CreateSendTrace};
 use crate::{
     common::{
         consts::{
-            DISCONNECT_TIMEOUT, LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE,
-            LIGHTER_MAX_BATCH_TX, LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_LISTS_PARAM,
-            LIGHTER_PACK_PARAM, SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
+            DISCONNECT_TIMEOUT, LIGHTER_AWAIT_ACCEPTED, LIGHTER_CANCEL_UNACCEPTED_PARAM,
+            LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE, LIGHTER_MAX_BATCH_TX,
+            LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_LISTS_PARAM, LIGHTER_PACK_PARAM,
+            SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::{Credential, resolve_maker_credential, scrub_auth},
@@ -3177,33 +3178,49 @@ impl LighterExecutionClient {
 
         self.core.cache().try_order(&cmd.client_order_id)?;
 
-        // Lighter cancel_order targets a single order by venue order_id.
         // The map is populated on the first OrderStatusReport for the cloid.
-        let voi = cmd
+        let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
-            .ok_or_else(|| {
+            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id));
+
+        let venue_index = match venue_order_id {
+            Some(voi) => voi.as_str().parse().with_context(|| {
+                format!("Lighter venue_order_id `{voi}` is not an integer index")
+            })?,
+            None => self.unaccepted_order_index(cmd).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "cannot cancel Lighter order {}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+                    "cannot cancel Lighter order {}: {LIGHTER_AWAIT_ACCEPTED}",
                     cmd.client_order_id,
                 )
-            })?;
-
-        let venue_index: i64 = voi
-            .as_str()
-            .parse()
-            .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
+            })?,
+        };
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
             client_order_id: cmd.client_order_id,
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
-            venue_order_id: Some(voi),
+            venue_order_id,
             market_index,
             venue_index,
         })
+    }
+
+    /// Returns the client order index by which `cmd` can name an order before its acceptance, for
+    /// a command that asks for it by [`LIGHTER_CANCEL_UNACCEPTED_PARAM`].
+    ///
+    /// Lighter takes either index and executes the transactions of one API key in nonce order, so
+    /// the create must hold an earlier nonce of the key that signs cancels. A cancel on another key
+    /// can execute first: it then fails and the order still rests.
+    fn unaccepted_order_index(&self, cmd: &CancelOrder) -> Option<i64> {
+        let params = cmd.params.as_ref()?;
+        if params.get_bool(LIGHTER_CANCEL_UNACCEPTED_PARAM) != Some(true) {
+            return None;
+        }
+
+        let key = self.maker_credential(self.credential.as_ref()?);
+        self.dispatch
+            .resting_order_index_signed_by(&cmd.client_order_id, key.api_key_index())
     }
 
     fn deny_modify_commands(&self, commands: &[ModifyOrder], error: &anyhow::Error) {
@@ -5711,6 +5728,11 @@ impl FanoutDispatchContext {
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
         rollback_guard.disarm();
+
+        // Only a resting order can be cancelled before its acceptance
+        if plan.order.is_post_only() {
+            self.dispatch.mark_resting_create(&cloid, api_key_index);
+        }
 
         Ok(PreparedCreateOrder {
             order: plan.order.clone(),

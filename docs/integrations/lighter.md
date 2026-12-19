@@ -501,6 +501,17 @@ terminal orders use bounded replay tracking.
 Recovery never infers a client order ID from the integer alone. Without a recoverable binding, reports use
 the unique venue order ID as an external client order ID.
 
+**Cancels before acceptance**: a cancel names the venue order ID, so by default the adapter denies one
+before `OrderAccepted` and sends nothing. Lighter also
+[cancels by the client index](https://docs.lighter.xyz/developers/integration-guides/signing-transactions).
+A `CancelOrder` with the param `lighter_cancel_unaccepted = true` uses it while the venue order ID is
+unknown, for a post-only order outside a native group. Every other order still awaits `OrderAccepted`.
+
+The venue executes the transactions of one API key in nonce order. A cancel on another key can execute
+before its create, fail, and leave the order resting, so the adapter sends such a cancel only on the key
+that signed the create. `OrderAccepted` arriving afterwards returns the order to `ACCEPTED` while the cancel
+is still in flight. A backtest ignores the param.
+
 ### Order types
 
 | Order type             | Perpetuals | Spot | Notes                                                   |
@@ -610,8 +621,8 @@ Event ordering can delay cancellation delivery. See
 `cancel_order` on a live Nautilus OCO leg also requests cancellation of its live peer. These are two independent
 transactions that can succeed or fail separately: Lighter's single-order cancellation leaves the peer open.
 
-Await `OrderAccepted` for the target leg. Its peer needs a known venue binding or retained grouped submission
-index. `batch_cancel_orders` also includes live OCO peers, submitting each selected order once.
+Await `OrderAccepted` for the target leg of a group. Its peer needs a known venue binding or retained grouped
+submission index. `batch_cancel_orders` also includes live OCO peers, submitting each selected order once.
 
 :::warning
 Keep `StrategyConfig.manage_contingent_orders = false` (the default) for native groups. Enabling

@@ -117,6 +117,8 @@ pub(crate) struct OrderIdentity {
 #[derive(Debug, Default)]
 struct OrderIdentityBinding {
     venue_order_id: Option<VenueOrderId>,
+    // The key of a post-only create signed on its own, known once the create holds its nonce
+    resting_create_api_key_index: Option<u8>,
     // A nonce identifies a transaction only together with the API key that signed it
     submission_api_key_index: Option<u8>,
     submission_nonce: Option<i64>,
@@ -455,6 +457,14 @@ impl OrderIdentity {
         }
 
         quantity >= report.filled_qty.as_decimal()
+    }
+
+    fn mark_resting_create(&self, api_key_index: u8) {
+        self.binding.lock().resting_create_api_key_index = Some(api_key_index);
+    }
+
+    fn resting_create_signed_by(&self, api_key_index: u8) -> bool {
+        self.binding.lock().resting_create_api_key_index == Some(api_key_index)
     }
 
     fn mark_submission(&self, api_key_index: u8, nonce: i64, tx_hash: &str) {
@@ -3073,6 +3083,30 @@ impl WsDispatchState {
             .map(|identity| identity.client_order_index)
     }
 
+    /// Records the key of a single post-only create that already holds its nonce.
+    pub(crate) fn mark_resting_create(&self, cloid: &ClientOrderId, api_key_index: u8) {
+        if let Some(identity) = self.order_identities.get(cloid) {
+            identity.mark_resting_create(api_key_index);
+        }
+    }
+
+    /// Returns the client order index of an active post-only order whose create `api_key_index`
+    /// signed.
+    ///
+    /// What this key signs from now on takes a later nonce. After a reconnect it can take the
+    /// create's own: Lighter applies one transaction per nonce, so either the create never applies
+    /// or the later transaction is refused.
+    pub(crate) fn resting_order_index_signed_by(
+        &self,
+        cloid: &ClientOrderId,
+        api_key_index: u8,
+    ) -> Option<i64> {
+        self.order_identities
+            .get(cloid)
+            .filter(|identity| identity.resting_create_signed_by(api_key_index))
+            .map(|identity| identity.client_order_index)
+    }
+
     /// Look up the venue-assigned [`VenueOrderId`] for a Nautilus cloid.
     pub(crate) fn lookup_venue_order_id(&self, cloid: &ClientOrderId) -> Option<VenueOrderId> {
         self.venue_id_map.get(cloid).map(|e| *e.value())
@@ -4982,6 +5016,28 @@ mod tests {
         state.seed_accepted_from_report(&report);
 
         assert!(state.accepted_was_emitted(&cid));
+    }
+
+    #[rstest]
+    fn resting_order_index_is_known_only_to_the_key_that_signed_its_create() {
+        let state = WsDispatchState::new();
+        let cid = cloid("RESTING-CREATE");
+        let identity = OrderIdentity::new(
+            InstrumentId::from("ETH-PERP.LIGHTER"),
+            StrategyId::new("S-T"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            42,
+        );
+        state.register_order_identity(cid, identity);
+        assert_eq!(state.resting_order_index_signed_by(&cid, 5), None);
+
+        state.mark_resting_create(&cid, 5);
+        assert_eq!(state.resting_order_index_signed_by(&cid, 5), Some(42));
+        assert_eq!(state.resting_order_index_signed_by(&cid, 6), None);
+
+        state.retire_order_identity(&cid);
+        assert_eq!(state.resting_order_index_signed_by(&cid, 5), None);
     }
 
     #[rstest]

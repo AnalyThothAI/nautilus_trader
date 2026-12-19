@@ -119,6 +119,16 @@ pub const LIGHTER_PACK_CANCELS_PARAM: &str = "lighter_pack_cancels";
 /// list per instrument keeps the risk engine's cumulative list check exact.
 pub const LIGHTER_PACK_LISTS_PARAM: &str = "lighter_pack_lists";
 
+/// `CancelOrder` parameter: `true` lets the cancel name a post-only order by its client order
+/// index while the venue order ID is unknown.
+///
+/// Without it such a cancel is denied with [`LIGHTER_AWAIT_ACCEPTED`] and nothing is sent.
+pub const LIGHTER_CANCEL_UNACCEPTED_PARAM: &str = "lighter_cancel_unaccepted";
+
+/// Why a cancel that must name the venue order ID is denied before that ID is known.
+pub const LIGHTER_AWAIT_ACCEPTED: &str =
+    "venue order_id not yet known (await OrderAccepted before issuing cancel)";
+
 /// Maximum auth-token expiry permitted by the venue (8 hours).
 pub const LIGHTER_AUTH_TOKEN_MAX_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
