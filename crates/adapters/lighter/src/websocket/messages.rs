@@ -75,11 +75,15 @@ pub enum NautilusWsMessage {
     PositionSnapshot {
         reports: Vec<PositionStatusReport>,
         skipped_market_ids: Vec<i64>,
+        /// The positions include every trade up to this venue execution time, in microseconds.
+        transaction_time: Option<i64>,
     },
     PositionUpdate {
         reports: Vec<PositionStatusReport>,
         closed_market_ids: Vec<i64>,
         skipped_market_ids: Vec<i64>,
+        /// As of the snapshot's.
+        transaction_time: Option<i64>,
     },
     AccountState(Box<AccountState>),
     SendTxAck {

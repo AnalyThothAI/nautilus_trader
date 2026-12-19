@@ -157,7 +157,7 @@ use crate::{
         },
     },
     websocket::{
-        LighterWsError, USER_STREAMS_ENDPOINT,
+        LighterWsError, USER_STREAMS_COPY_ENDPOINT, USER_STREAMS_ENDPOINT,
         client::{AccountSession, LighterWebSocketClient, RetainedTaskSlot, TaskRetentionGuard},
         dispatch::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
@@ -170,6 +170,7 @@ use crate::{
             parse_http_order_to_report, price_to_ticks, quantity_to_ticks, tx_hash_matches,
             validate_day_order_expiry,
         },
+        first_copy::{AccountSocket, FirstCopies},
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterWsChannel,
             LighterWsTx, NautilusWsMessage, SendTxRejectionSource, TX_BATCH_ID_PREFIX,
@@ -272,6 +273,11 @@ pub struct LighterExecutionClient {
     maker_handler: TaskSlot<()>,
     reconciled_account_epoch: Cell<Option<u64>>,
     maker_handler_retained: Arc<RetainedTaskSlot>,
+    account_copy: Option<LighterWebSocketClient>,
+    account_copy_handler: TaskSlot<()>,
+    account_copy_retained: Arc<RetainedTaskSlot>,
+    account_copy_refresh_handle: TaskSlot<()>,
+    account_copy_refresh_notify: Arc<tokio::sync::Notify>,
     terminal_recovery_handle: TaskSlot<()>,
     terminal_producers_stopped: CancellationToken,
     fills_applied: Option<AppliedFillSubscription>,
@@ -408,6 +414,16 @@ impl LighterExecutionClient {
             )));
         }
 
+        let account_copy = config.redundant_account_ws.then(|| {
+            Self::create_ws_client(
+                &config,
+                Arc::clone(&registry),
+                &socket_factory,
+                USER_STREAMS_COPY_ENDPOINT,
+            )
+            .sharing_instruments(&ws_client)
+        });
+
         let clock = get_atomic_clock_realtime();
 
         let mut emitter = ExecutionEventEmitter::new(
@@ -446,6 +462,11 @@ impl LighterExecutionClient {
             maker_handler: TaskSlot::new(),
             reconciled_account_epoch: Cell::new(None),
             maker_handler_retained: Arc::new(RetainedTaskSlot::new()),
+            account_copy,
+            account_copy_handler: TaskSlot::new(),
+            account_copy_retained: Arc::new(RetainedTaskSlot::new()),
+            account_copy_refresh_handle: TaskSlot::new(),
+            account_copy_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             terminal_recovery_handle: TaskSlot::new(),
             terminal_producers_stopped: CancellationToken::new(),
             fills_applied: None,
@@ -751,12 +772,32 @@ impl LighterExecutionClient {
         self.maker_key.as_ref()?.socket.as_deref()
     }
 
+    /// The second account connection with its handler task, replaced by one for the next connect.
+    fn take_account_copy(&mut self) -> Option<LighterWebSocketClient> {
+        let replacement = self.account_copy.is_some().then(|| {
+            Self::create_ws_client(
+                &self.config,
+                Arc::clone(&self.registry),
+                &self.socket_factory,
+                USER_STREAMS_COPY_ENDPOINT,
+            )
+            .sharing_instruments(&self.ws_client)
+        });
+        let mut client = std::mem::replace(&mut self.account_copy, replacement)?;
+        client.set_task_slot(std::mem::take(&mut self.account_copy_handler));
+        Some(client)
+    }
+
     fn begin_session_shutdown(&mut self) {
         self.deny_held_pack();
         self.pending_tasks.begin_shutdown();
         self.cancellation_token.cancel();
         self.ws_client.begin_shutdown();
         if let Some(socket) = self.maker_socket() {
+            socket.begin_shutdown();
+        }
+
+        if let Some(socket) = &self.account_copy {
             socket.begin_shutdown();
         }
         self.core.set_disconnected();
@@ -767,7 +808,11 @@ impl LighterExecutionClient {
                 || self
                     .maker_socket()
                     .is_some_and(LighterWebSocketClient::is_active)
-                || self.maker_stream_handle.is_some())
+                || self.maker_stream_handle.is_some()
+                || self
+                    .account_copy
+                    .as_ref()
+                    .is_some_and(LighterWebSocketClient::is_active))
         {
             let ws_client = self.take_ws_client();
             let retained = Arc::clone(&self.ws_handler_retained);
@@ -789,18 +834,34 @@ impl LighterExecutionClient {
                     client
                 });
             let maker_retained = Arc::clone(&self.maker_handler_retained);
+            let copy = self.take_account_copy();
+            let copy_retained = Arc::clone(&self.account_copy_retained);
 
             if let Err(e) = self.ws_disconnect_handle.spawn(async move {
-                let main = ws_client.disconnect_with_task_retention(retained);
-                let Some(maker) = maker else {
-                    return main.await;
+                let trading = async move {
+                    let main = ws_client.disconnect_with_task_retention(retained);
+                    let Some(maker) = maker else {
+                        return main.await;
+                    };
+                    let (first, second) =
+                        tokio::join!(main, maker.disconnect_with_task_retention(maker_retained));
+
+                    match (first, second) {
+                        (Err(a), Err(b)) => Err(LighterWsError::Client(format!(
+                            "main disconnect: {a}, maker disconnect: {b}"
+                        ))),
+                        (a, b) => a.and(b),
+                    }
+                };
+                let Some(copy) = copy else {
+                    return trading.await;
                 };
                 let (first, second) =
-                    tokio::join!(main, maker.disconnect_with_task_retention(maker_retained));
+                    tokio::join!(trading, copy.disconnect_with_task_retention(copy_retained));
 
                 match (first, second) {
                     (Err(a), Err(b)) => Err(LighterWsError::Client(format!(
-                        "main disconnect: {a}, maker disconnect: {b}"
+                        "{a}, account copy disconnect: {b}"
                     ))),
                     (a, b) => a.and(b),
                 }
@@ -814,10 +875,12 @@ impl LighterExecutionClient {
         self.ws_stream_handle.is_none()
             && self.maker_stream_handle.is_none()
             && self.maker_handler_retained.is_empty()
+            && self.account_copy_retained.is_empty()
             && self.terminal_recovery_handle.is_none()
             && self.ws_disconnect_handle.is_none()
             && self.ws_handler_retained.is_empty()
             && self.auth_refresh_handle.is_none()
+            && self.account_copy_refresh_handle.is_none()
             && self.scheduled_cancel_handle.is_none()
             && self.pending_tasks.is_empty()
             && self.shutdown_errors.is_empty()
@@ -840,6 +903,10 @@ impl LighterExecutionClient {
         if let Err(e) = self.maker_handler_retained.finish().await {
             self.shutdown_errors.push(e.to_string());
         }
+
+        if let Err(e) = self.account_copy_retained.finish().await {
+            self.shutdown_errors.push(e.to_string());
+        }
         Self::finish_owned_task(
             &mut self.maker_stream_handle,
             "maker transaction consumer",
@@ -856,6 +923,12 @@ impl LighterExecutionClient {
         Self::finish_owned_task(
             &mut self.auth_refresh_handle,
             "auth-token refresh",
+            &mut self.shutdown_errors,
+        )
+        .await;
+        Self::finish_owned_task(
+            &mut self.account_copy_refresh_handle,
+            "second account connection auth-token refresh",
             &mut self.shutdown_errors,
         )
         .await;
@@ -881,6 +954,7 @@ impl LighterExecutionClient {
             && self.ws_stream_handle.is_none()
             && self.maker_stream_handle.is_none()
             && self.maker_handler_retained.is_empty()
+            && self.account_copy_retained.is_empty()
             && self.pending_tasks.is_empty()
         {
             self.terminal_producers_stopped.cancel();
@@ -1467,7 +1541,8 @@ impl LighterExecutionClient {
         // Initial reconciliation is owned by the node after connect.
         self.reconciled_account_epoch
             .set(Some(ws_client.connection_epoch()));
-        self.spawn_execution_reader(ws_client, false)?;
+        let account_copy = self.connect_account_copy().await?;
+        self.spawn_execution_reader(ws_client, account_copy, false)?;
 
         if let Some(socket) = self.maker_socket() {
             let mut guard =
@@ -1485,7 +1560,7 @@ impl LighterExecutionClient {
             let mut maker = guard.disarm();
             // Only the owner joins the handler. Dispatch contexts share its sender via Arc.
             self.maker_handler = maker.take_task_slot();
-            self.spawn_execution_reader(maker, true)?;
+            self.spawn_execution_reader(maker, None, true)?;
         }
 
         if let Some(credential) = &self.credential {
@@ -1494,11 +1569,57 @@ impl LighterExecutionClient {
         Ok(())
     }
 
+    /// Connects the second account connection and subscribes it to the account's orders and trades.
+    async fn connect_account_copy(&mut self) -> anyhow::Result<Option<LighterWebSocketClient>> {
+        let (Some(socket), Some(credential)) = (&self.account_copy, &self.credential) else {
+            return Ok(None);
+        };
+        let mut guard =
+            TaskRetentionGuard::new(socket.clone(), Arc::clone(&self.account_copy_retained));
+        guard
+            .client_mut()
+            .connect_with_cancellation(self.cancellation_token.child_token())
+            .await
+            .context("failed to connect the second Lighter account WebSocket")?;
+        guard
+            .client_mut()
+            .wait_until_active()
+            .await
+            .context("second Lighter account WebSocket did not reach active state")?;
+
+        let auth_token =
+            build_auth_token_for(credential).context("failed to mint Lighter auth token")?;
+        let account_index = credential.account_index();
+        guard
+            .client_mut()
+            .set_execution_context(self.core.account_id, account_index)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to set Lighter execution context: {e}"))?;
+
+        for channel in account_copy_channels(account_index) {
+            guard
+                .client_mut()
+                .subscribe_account(channel.clone(), auth_token.clone())
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("failed to subscribe to Lighter channel {channel:?} twice: {e}")
+                })?;
+        }
+
+        let mut copy = guard.disarm();
+        self.account_copy_handler = copy.take_task_slot();
+        Ok(Some(copy))
+    }
+
     /// Only the main reader owns private account streams. A dedicated maker reader handles
     /// replies and recovery independently, including during a slow nonce refresh.
+    ///
+    /// The main reader also takes the orders and trades of `account_copy`, the second connection
+    /// to the same account. One reader for both keeps an order's updates in sequence.
     fn spawn_execution_reader(
         &mut self,
         mut ws_client: LighterWebSocketClient,
+        mut account_copy: Option<LighterWebSocketClient>,
         maker_socket: bool,
     ) -> anyhow::Result<()> {
         let cancellation_token = self.cancellation_token.clone();
@@ -1508,6 +1629,7 @@ impl LighterExecutionClient {
         let http_client_for_loop = self.http_client.clone();
         let registry_for_loop = Arc::clone(&self.registry);
         let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
+        let account_copy_refresh_notify = Arc::clone(&self.account_copy_refresh_notify);
         let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
         let pending_tasks_for_loop = self
             .pending_tasks
@@ -1595,6 +1717,8 @@ impl LighterExecutionClient {
         };
         let connection = move |epoch| TxConnection { epoch, key };
 
+        let mut first_copies = account_copy.is_some().then(FirstCopies::new);
+
         handle.spawn(async move {
             log::debug!("Lighter execution WebSocket consumption loop started");
 
@@ -1605,7 +1729,24 @@ impl LighterExecutionClient {
                         log::debug!("Lighter execution consumption loop cancelled");
                         break;
                     }
-                    msg_opt = ws_client.next_event() => {
+                    (socket, msg_opt) = next_execution_event(&mut ws_client, account_copy.as_mut()) => {
+                        if socket == AccountSocket::Copy {
+                            match &msg_opt {
+                                Some(NautilusWsMessage::ExecutionReports(_)) => {}
+                                Some(NautilusWsMessage::Reconnected { .. }) => {
+                                    log::info!("Second Lighter account connection reconnected");
+                                    account_copy_refresh_notify.notify_one();
+                                    continue;
+                                }
+                                Some(_) => continue,
+                                None => {
+                                    log::warn!("Second Lighter account connection ended, continuing on the main one");
+                                    account_copy = None;
+                                    continue;
+                                }
+                            }
+                        }
+
                         // A maker socket never owns an account stream, even if a peer sends one
                         if maker_socket && !matches!(&msg_opt, None | Some(
                             NautilusWsMessage::Reconnected { .. } | NautilusWsMessage::SendTxAck { .. }
@@ -1615,6 +1756,10 @@ impl LighterExecutionClient {
                         }
                         match msg_opt {
                             Some(NautilusWsMessage::ExecutionReports(reports)) => {
+                                let reports = match first_copies.as_mut() {
+                                    Some(first) => first.keep(reports, socket, tokio::time::Instant::now()),
+                                    None => reports,
+                                };
                                 let trace_enabled = CreateSendTrace::enabled();
                                 let consumer_utc_ns = trace_enabled.then(CreateSendTrace::utc_ns).flatten();
                                 let mut report_timings = Vec::new();
@@ -1661,6 +1806,12 @@ impl LighterExecutionClient {
                                         }
                                         LighterExecutionReport::Fill(trade) => {
                                             fill_count += 1;
+                                            let ts_init = clock_for_loop.get_time_ns();
+                                            if first_copies.is_some()
+                                                && let Some(time) = trade_executed_by(&trade, ts_init)
+                                            {
+                                                dispatch.await_position_of_trade(trade.market_id, time);
+                                            }
                                             dispatch_lighter_trade(
                                                 &trade,
                                                 &dispatch,
@@ -1669,7 +1820,7 @@ impl LighterExecutionClient {
                                                 account_id_for_loop,
                                                 trader_id,
                                                 account_index,
-                                                clock_for_loop.get_time_ns(),
+                                                ts_init,
                                             );
                                         }
                                     }
@@ -1702,6 +1853,7 @@ impl LighterExecutionClient {
                             Some(NautilusWsMessage::PositionSnapshot {
                                 reports,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 // Replace even when empty, but keep rows the
                                 // handler could not parse or map.
@@ -1723,6 +1875,7 @@ impl LighterExecutionClient {
                                     &reports,
                                     &retained_positions,
                                     &skipped_market_ids,
+                                    transaction_time,
                                 );
                                 log::debug!(
                                     "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
@@ -1741,6 +1894,7 @@ impl LighterExecutionClient {
                                 reports,
                                 closed_market_ids,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 let mut covered_market_ids = closed_market_ids.clone();
 
@@ -1764,6 +1918,7 @@ impl LighterExecutionClient {
                                     &closed_positions,
                                     &covered_market_ids,
                                     &skipped_market_ids,
+                                    transaction_time,
                                 );
                                 log::debug!(
                                     "Lighter position update: positions={position_count}, closed_markets={}, skipped_markets={}, removed={}",
@@ -2120,70 +2275,39 @@ impl LighterExecutionClient {
                 }
             }
 
+            if let Some(first) = &first_copies {
+                log::info!("{}", first.summary());
+            }
             log::debug!("Lighter execution WebSocket consumption loop finished");
         })?;
 
         Ok(())
     }
 
+    // Each connection rotates its own token. A subscription waits for the venue's answer, so one
+    // connection that is down must not hold up the other's.
     fn spawn_auth_token_refresh(&mut self, credential: Credential) -> anyhow::Result<()> {
-        let ws_client = self.ws_client.clone();
-        let cancellation_token = self.cancellation_token.clone();
         let account_index = credential.account_index();
-        let channels = auth_token_rotation_channels(account_index);
-        let refresh_notify = Arc::clone(&self.auth_refresh_notify);
 
-        self.auth_refresh_handle.spawn(async move {
-            log::debug!(
-                "Lighter auth-token refresh task started: interval={}s, account_index={account_index}",
-                AUTH_TOKEN_REFRESH_INTERVAL.as_secs(),
-            );
+        if let Some(copy) = &self.account_copy {
+            self.account_copy_refresh_handle.spawn(refresh_auth_tokens(
+                copy.clone(),
+                USER_STREAMS_COPY_ENDPOINT,
+                credential.clone(),
+                account_copy_channels(account_index).to_vec(),
+                self.cancellation_token.clone(),
+                Arc::clone(&self.account_copy_refresh_notify),
+            ))?;
+        }
 
-            let mut next_refresh_delay = AUTH_TOKEN_REFRESH_INTERVAL;
-
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancellation_token.cancelled() => {
-                        log::debug!("Lighter auth-token refresh task cancelled");
-                        break;
-                    }
-                    () = refresh_notify.notified() => {
-                        log::debug!(
-                            "Refreshing Lighter auth token immediately after reconnect: account_index={account_index}",
-                        );
-                    }
-                    () = tokio::time::sleep(next_refresh_delay) => {}
-                }
-
-                let outcome = refresh_auth_token_until_rotated(
-                    &credential,
-                    &channels,
-                    &cancellation_token,
-                    AUTH_TOKEN_REFRESH_BACKOFF,
-                    build_auth_token_for,
-                    |channel, token| {
-                        let ws_client = ws_client.clone();
-                        async move { ws_client.subscribe_account(channel, token).await }
-                    },
-                )
-                .await;
-
-                if let Some(delay) = auth_token_refresh_next_delay(outcome) {
-                    if outcome == AuthTokenRefreshOutcome::Exhausted {
-                        log::error!(
-                            "Lighter auth-token rotation exhausted retry window; retrying again in {}s: account_index={account_index}",
-                            delay.as_secs(),
-                        );
-                    }
-
-                    next_refresh_delay = delay;
-                } else {
-                    log::debug!("Lighter auth-token refresh task cancelled");
-                    break;
-                }
-            }
-        })?;
+        self.auth_refresh_handle.spawn(refresh_auth_tokens(
+            self.ws_client.clone(),
+            USER_STREAMS_ENDPOINT,
+            credential,
+            auth_token_rotation_channels(account_index).to_vec(),
+            self.cancellation_token.clone(),
+            Arc::clone(&self.auth_refresh_notify),
+        ))?;
 
         Ok(())
     }
@@ -3926,6 +4050,103 @@ fn auth_token_rotation_channels(account_index: i64) -> [LighterWsChannel; 6] {
         LighterWsChannel::AccountTx(account_index),
         LighterWsChannel::UserStats(account_index),
     ]
+}
+
+/// What the second account connection carries. Positions and balances stay on the main connection.
+fn account_copy_channels(account_index: i64) -> [LighterWsChannel; 2] {
+    [
+        LighterWsChannel::AccountAllOrders(account_index),
+        LighterWsChannel::AccountAllTrades(account_index),
+    ]
+}
+
+/// By when the venue had executed a trade, in microseconds. A trade without an execution time had
+/// been executed when it was told, up to some hundred milliseconds after its block started. `None`
+/// for times the trade dispatch refuses, so that such a copy leaves no trace.
+fn trade_executed_by(trade: &crate::http::models::LighterTrade, ts_init: UnixNanos) -> Option<i64> {
+    let executed = fill_execution_time(trade).ok()?;
+    let by = if trade.transaction_time == 0 {
+        ts_init
+    } else {
+        executed
+    };
+    i64::try_from(by.as_u64().div_ceil(1_000)).ok()
+}
+
+/// The next event of the main connection or of the second account connection, where there is one.
+async fn next_execution_event(
+    main: &mut LighterWebSocketClient,
+    account_copy: Option<&mut LighterWebSocketClient>,
+) -> (AccountSocket, Option<NautilusWsMessage>) {
+    let Some(copy) = account_copy else {
+        return (AccountSocket::Main, main.next_event().await);
+    };
+    tokio::select! {
+        biased;
+        event = main.next_event() => (AccountSocket::Main, event),
+        event = copy.next_event() => (AccountSocket::Copy, event),
+    }
+}
+
+/// Renews the auth token of one connection's `channels` on a schedule, and at once on a notice.
+async fn refresh_auth_tokens(
+    ws_client: LighterWebSocketClient,
+    connection: &'static str,
+    credential: Credential,
+    channels: Vec<LighterWsChannel>,
+    cancellation_token: CancellationToken,
+    refresh_notify: Arc<tokio::sync::Notify>,
+) {
+    let account_index = credential.account_index();
+    log::debug!(
+        "Lighter auth-token refresh task started: connection={connection}, interval={}s, account_index={account_index}",
+        AUTH_TOKEN_REFRESH_INTERVAL.as_secs(),
+    );
+
+    let mut next_refresh_delay = AUTH_TOKEN_REFRESH_INTERVAL;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation_token.cancelled() => {
+                log::debug!("Lighter auth-token refresh task cancelled: connection={connection}");
+                break;
+            }
+            () = refresh_notify.notified() => {
+                log::debug!(
+                    "Refreshing Lighter auth token immediately after reconnect: connection={connection}, account_index={account_index}",
+                );
+            }
+            () = tokio::time::sleep(next_refresh_delay) => {}
+        }
+
+        let outcome = refresh_auth_token_until_rotated(
+            &credential,
+            &channels,
+            &cancellation_token,
+            AUTH_TOKEN_REFRESH_BACKOFF,
+            build_auth_token_for,
+            |channel, token| {
+                let ws_client = ws_client.clone();
+                async move { ws_client.subscribe_account(channel, token).await }
+            },
+        )
+        .await;
+
+        if let Some(delay) = auth_token_refresh_next_delay(outcome) {
+            if outcome == AuthTokenRefreshOutcome::Exhausted {
+                log::error!(
+                    "Lighter auth-token rotation exhausted retry window; retrying again in {}s: connection={connection}, account_index={account_index}",
+                    delay.as_secs(),
+                );
+            }
+
+            next_refresh_delay = delay;
+        } else {
+            log::debug!("Lighter auth-token refresh task cancelled: connection={connection}");
+            break;
+        }
+    }
 }
 
 async fn refresh_auth_token_until_rotated<MintToken, Subscribe, SubscribeFuture>(
@@ -9324,14 +9545,20 @@ impl ExecutionClient for LighterExecutionClient {
 
         let ws_client = self.ws_client.clone();
         let maker_socket = self.maker_socket().cloned();
+        let account_copy = self.account_copy.clone();
         let setup_guard = TaskGroupGuard::new(&[&self.pending_tasks], move || {
             ws_client.begin_shutdown();
             if let Some(maker) = maker_socket {
                 maker.begin_shutdown();
             }
+
+            if let Some(copy) = account_copy {
+                copy.begin_shutdown();
+            }
         });
 
         self.auth_refresh_notify = Arc::new(tokio::sync::Notify::new());
+        self.account_copy_refresh_notify = Arc::new(tokio::sync::Notify::new());
         self.scheduled_cancel_notify = Arc::new(tokio::sync::Notify::new());
 
         // Reset the readiness gate and clear derived position/account caches
@@ -15518,6 +15745,7 @@ mod tests {
             maker_api_key_index: None,
             maker_private_key: None,
             separate_maker_ws: false,
+            redundant_account_ws: false,
             base_url_http: Some("http://127.0.0.1:1".to_string()),
             base_url_ws: Some("ws://127.0.0.1:1/stream".to_string()),
             proxy_url: None,
@@ -15667,7 +15895,9 @@ mod tests {
         register_test_instrument(&client, &cache);
         client.clock = &CLOCK;
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         let rig = dispatcher_rig("BOUNDED-ORDER");
         let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Filled);
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -19492,7 +19722,9 @@ mod tests {
         let (mut fresh, fresh_cache, mut fresh_rx) = create_execution_client();
         register_test_instrument(&fresh, &fresh_cache);
         fresh.dispatch.note_active_market(TEST_MARKET_INDEX);
-        fresh.dispatch.replace_position_snapshot(&[], &[], &[]);
+        fresh
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         for raw in &history[1..] {
             dispatch_lighter_order(
@@ -23666,6 +23898,7 @@ mod tests {
             order_index: 281_476_929_510_110,
             client_order_index: derived,
             order_id: "281476929510110".to_string(),
+            order_version: None,
             client_order_id: derived.to_string(),
             market_index: TEST_MARKET_INDEX,
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
@@ -23718,8 +23951,10 @@ mod tests {
             usd_amount: Decimal::from_str("314.324728").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: if user_is_bidder { 0 } else { derived },
             ask_client_id_str: Some(if user_is_bidder {
                 "0".to_string()
@@ -25866,6 +26101,7 @@ mod tests {
             order_index: 1,
             client_order_index: 1,
             order_id: "1".to_string(),
+            order_version: None,
             client_order_id: "1".to_string(),
             market_index: 999, // not in registry
             owner_account_index: TEST_ACCOUNT_INDEX_I64,
@@ -30916,7 +31152,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -31097,7 +31333,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&positions, &[], &[]);
+            .replace_position_snapshot(&positions, &[], &[], None);
         let mut external = frame.clone();
         external.order_index += 1;
         external.order_id = external.order_index.to_string();
@@ -31291,7 +31527,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -34640,7 +34876,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
         let server =
             serve_order_history(&mut client, frame, vec![first, second.clone(), second]).await;
         let mass = client.generate_mass_status(None).await.unwrap().unwrap();
@@ -34988,7 +35224,9 @@ mod tests {
                 .map_or(0, |entry| entry.fills.len()),
             0
         );
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         assert!(execution_instruments_pending(&client.core, &client.dispatch).is_empty());
 
         let command = GeneratePositionStatusReports::new(
@@ -35594,7 +35832,9 @@ mod tests {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         client.http_client = LighterHttpClient::new(
             LighterEnvironment::Testnet,
             Some(format!("http://{addr}")),
@@ -37483,7 +37723,9 @@ mod tests {
             .dispatch
             .seed_order_restorations(vec![cached.clone()]);
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         frame.status = status;
 
         frame.filled_base_amount = qty.as_decimal();

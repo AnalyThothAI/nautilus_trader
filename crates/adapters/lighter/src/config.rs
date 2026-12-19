@@ -268,6 +268,13 @@ pub struct LighterExecutionClientConfig {
     /// subscriptions and the account-wide cancellation schedule stay on the main socket.
     #[builder(default)]
     pub separate_maker_ws: bool,
+    /// Opens a second connection that only listens to the account's orders and trades.
+    ///
+    /// The venue sends both connections the same updates, and the client acts on the copy of each
+    /// that arrives first, so a late delivery on one connection does not hold it up. Transactions,
+    /// positions, and balances stay on the main connection, which is required as before.
+    #[builder(default)]
+    pub redundant_account_ws: bool,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
     /// Optional WebSocket URL override. URLs containing `readonly=true` are rejected because
@@ -341,6 +348,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     api_key_index: Option<u8>,
     maker_api_key_index: Option<u8>,
     separate_maker_ws: bool,
+    redundant_account_ws: bool,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     http_timeout_secs: u64,
@@ -893,6 +901,7 @@ mod tests {
             maker_api_key_index: None,
             maker_private_key: None,
             separate_maker_ws: false,
+            redundant_account_ws: false,
             base_url_http: None,
             base_url_ws: None,
             proxy_url: None,
@@ -923,15 +932,18 @@ mod tests {
         assert_eq!(default.maker_api_key_index, None);
         assert!(default.maker_private_key.is_none());
         assert!(!default.separate_maker_ws);
+        assert!(!default.redundant_account_ws);
 
         let config: LighterExecutionClientConfig = serde_json::from_value(serde_json::json!({
             "maker_api_key_index": 6,
             "maker_private_key": PRIVATE_KEY_HEX,
             "separate_maker_ws": true,
+            "redundant_account_ws": true,
         }))
         .unwrap();
         assert_eq!(config.maker_api_key_index, Some(6));
         assert!(config.separate_maker_ws);
+        assert!(config.redundant_account_ws);
         assert_eq!(
             config
                 .maker_private_key

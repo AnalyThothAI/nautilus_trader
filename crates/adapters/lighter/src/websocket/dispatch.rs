@@ -1145,6 +1145,30 @@ impl TradeDedupCache {
 struct PositionSnapshot {
     reports: AHashMap<InstrumentId, PositionStatusReport>,
     skipped_market_ids: Option<AHashSet<i64>>,
+    /// The venue execution time of the positions held, in microseconds: of the last snapshot, and
+    /// of each market updated since. A position includes every trade up to its time.
+    snapshot_time: Option<i64>,
+    market_times: AHashMap<i64, Option<i64>>,
+    /// The latest trade told of each market, while a second account connection is on.
+    trade_times: AHashMap<i64, i64>,
+}
+
+impl PositionSnapshot {
+    /// The markets whose position lacks their latest trade, or does not say whether it does.
+    fn markets_behind(&self) -> impl Iterator<Item = i64> {
+        self.trade_times
+            .iter()
+            .filter(|(market_id, trade_time)| {
+                let held = self.market_times.get(market_id);
+                held.copied().unwrap_or(self.snapshot_time) < Some(**trade_time)
+            })
+            .map(|(market_id, _)| *market_id)
+    }
+}
+
+/// The venue leaves the execution time out or zero where it has none.
+fn known_time(transaction_time: Option<i64>) -> Option<i64> {
+    transaction_time.filter(|time| *time > 0)
 }
 
 /// Per-client WebSocket dispatch state.
@@ -3138,8 +3162,7 @@ impl WsDispatchState {
     /// replaces the cache.
     pub(crate) fn clear_position_cache(&self) {
         let mut snapshot = self.position_snapshot.lock();
-        snapshot.reports.clear();
-        snapshot.skipped_market_ids = None;
+        *snapshot = PositionSnapshot::default();
     }
 
     pub(crate) fn invalidate_position_snapshot(&self) {
@@ -3159,11 +3182,27 @@ impl WsDispatchState {
         reports: &[PositionStatusReport],
         retained: &[InstrumentId],
         skipped_market_ids: &[i64],
+        transaction_time: Option<i64>,
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
         let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
         snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        snapshot.snapshot_time = known_time(transaction_time);
+        snapshot.market_times.clear();
         removed
+    }
+
+    /// Leaves a market uncovered until its position includes a trade executed by this venue time,
+    /// in microseconds.
+    ///
+    /// Positions come over the main account connection only, so a trade the second one tells can
+    /// be known long before them, and comparing them with the fills would find a difference that
+    /// is not there. The main connection telling the trade settles nothing: the venue sends trades
+    /// and positions on separate channels, in either order.
+    pub(crate) fn await_position_of_trade(&self, market_id: i64, executed_by: i64) {
+        let mut snapshot = self.position_snapshot.lock();
+        let latest = snapshot.trade_times.entry(market_id).or_insert(executed_by);
+        *latest = executed_by.max(*latest);
     }
 
     /// Apply live position updates without evicting instruments omitted from the frame.
@@ -3174,9 +3213,14 @@ impl WsDispatchState {
         closed: &[InstrumentId],
         covered_market_ids: &[i64],
         skipped_market_ids: &[i64],
+        transaction_time: Option<i64>,
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
         let removed = update_position_reports(&mut snapshot.reports, reports, closed);
+        let held = covered_market_ids
+            .iter()
+            .map(|market_id| (*market_id, known_time(transaction_time)));
+        snapshot.market_times.extend(held);
         if let Some(skipped) = snapshot.skipped_market_ids.as_mut() {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
@@ -3193,11 +3237,13 @@ impl WsDispatchState {
         &self,
     ) -> (Vec<PositionStatusReport>, Option<AHashSet<i64>>) {
         let snapshot = self.position_snapshot.lock();
+        let mut skipped = snapshot.skipped_market_ids.clone();
 
-        (
-            snapshot.reports.values().cloned().collect(),
-            snapshot.skipped_market_ids.clone(),
-        )
+        if let Some(skipped) = &mut skipped {
+            skipped.extend(snapshot.markets_behind());
+        }
+
+        (snapshot.reports.values().cloned().collect(), skipped)
     }
 }
 
@@ -4264,7 +4310,7 @@ mod tests {
                 .into_iter()
                 .map(|(instrument, qty)| stub_position_report(instrument, qty))
                 .collect();
-            state.replace_position_snapshot(&frame, &[], &[]);
+            state.replace_position_snapshot(&frame, &[], &[], None);
         }
 
         let (mut result, _) = state.snapshot_positions_with_coverage();
@@ -4294,10 +4340,11 @@ mod tests {
             &[stub_position_report("ETH-PERP.LIGHTER", "1.0")],
             &[],
             &[],
+            None,
         );
         assert_eq!(state.snapshot_positions_with_coverage().0.len(), 1);
 
-        state.replace_position_snapshot(&[], &[], &[]);
+        state.replace_position_snapshot(&[], &[], &[], None);
 
         assert!(state.snapshot_positions_with_coverage().0.is_empty());
     }
@@ -4313,12 +4360,14 @@ mod tests {
             ],
             &[],
             &[],
+            None,
         );
 
         let removed = state.replace_position_snapshot(
             &[stub_position_report("ETH-PERP.LIGHTER", "3.0")],
             &[InstrumentId::from("BTC-PERP.LIGHTER")],
             &[],
+            None,
         );
 
         let mut actual: Vec<(String, String)> = state
@@ -4349,6 +4398,7 @@ mod tests {
             ],
             &[],
             &[],
+            None,
         );
 
         let removed = state.apply_position_update(
@@ -4356,6 +4406,7 @@ mod tests {
             &[InstrumentId::from("DOGE-PERP.LIGHTER")],
             &[],
             &[],
+            None,
         );
 
         assert!(removed.is_empty());
@@ -4381,8 +4432,13 @@ mod tests {
             ],
         );
 
-        let removed =
-            state.apply_position_update(&[], &[InstrumentId::from("BTC-PERP.LIGHTER")], &[], &[]);
+        let removed = state.apply_position_update(
+            &[],
+            &[InstrumentId::from("BTC-PERP.LIGHTER")],
+            &[],
+            &[],
+            None,
+        );
 
         assert_eq!(removed, vec![InstrumentId::from("BTC-PERP.LIGHTER")]);
         let positions = state.snapshot_positions_with_coverage().0;
@@ -5768,10 +5824,10 @@ mod tests {
         let state = WsDispatchState::new();
         let prior_reports: Vec<PositionStatusReport> =
             prior.iter().map(|i| position_at(i)).collect();
-        state.replace_position_snapshot(&prior_reports, &[], &[]);
+        state.replace_position_snapshot(&prior_reports, &[], &[], None);
 
         let next_reports: Vec<PositionStatusReport> = next.iter().map(|i| position_at(i)).collect();
-        let mut removed = state.replace_position_snapshot(&next_reports, &[], &[]);
+        let mut removed = state.replace_position_snapshot(&next_reports, &[], &[], None);
         removed.sort();
         let mut expected: Vec<InstrumentId> = expected_removed
             .iter()
@@ -6319,6 +6375,7 @@ mod tests {
             &[stub_position_report("ETH-PERP.LIGHTER", "1.0")],
             &[],
             &[],
+            None,
         );
         assert!(!state.snapshot_positions_with_coverage().0.is_empty());
 
@@ -6335,33 +6392,89 @@ mod tests {
 
         assert_eq!(state.snapshot_positions_with_coverage().1, None);
 
-        state.replace_position_snapshot(&[], &[], &[]);
+        state.replace_position_snapshot(&[], &[], &[], None);
         assert_eq!(
             state.snapshot_positions_with_coverage().1,
             Some(AHashSet::new()),
         );
 
-        state.replace_position_snapshot(&[], &[], &[0]);
+        state.replace_position_snapshot(&[], &[], &[0], None);
         assert_eq!(
             state.snapshot_positions_with_coverage().1,
             Some(AHashSet::from_iter([0])),
         );
 
-        state.apply_position_update(&[], &[], &[0], &[1]);
+        state.apply_position_update(&[], &[], &[0], &[1], None);
         assert_eq!(
             state.snapshot_positions_with_coverage().1,
             Some(AHashSet::from_iter([1])),
         );
 
-        state.apply_position_update(&[], &[], &[1], &[]);
+        state.apply_position_update(&[], &[], &[1], &[], None);
         assert_eq!(
             state.snapshot_positions_with_coverage().1,
             Some(AHashSet::new()),
         );
 
         state.invalidate_position_snapshot();
-        state.apply_position_update(&[], &[], &[0], &[]);
+        state.apply_position_update(&[], &[], &[0], &[], None);
         assert_eq!(state.snapshot_positions_with_coverage().1, None);
+    }
+
+    #[rstest]
+    fn positions_cover_a_market_once_they_include_its_latest_trade() {
+        let state = WsDispatchState::new();
+        let uncovered = || {
+            let (_, skipped) = state.snapshot_positions_with_coverage();
+            let mut markets: Vec<_> = skipped.expect("a snapshot").into_iter().collect();
+            markets.sort_unstable();
+            markets
+        };
+        let snapshot = |time| {
+            state.replace_position_snapshot(&[], &[], &[], time);
+        };
+        let update = |market_id, time| {
+            state.apply_position_update(&[], &[], &[market_id], &[], time);
+        };
+        snapshot(Some(100));
+        state.await_position_of_trade(0, 100);
+        assert!(uncovered().is_empty(), "the snapshot includes the trade");
+
+        // Told twice or out of order, the latest trade counts
+        for time in [130, 120, 130] {
+            state.await_position_of_trade(0, time);
+        }
+        state.await_position_of_trade(1, 110);
+        assert_eq!(uncovered(), [0, 1]);
+        update(0, Some(120));
+        assert_eq!(uncovered(), [0, 1], "a position from before the trade");
+        update(0, Some(130));
+        assert_eq!(uncovered(), [1]);
+        state.await_position_of_trade(0, 130);
+        assert_eq!(uncovered(), [1], "a repeat of an included trade");
+
+        // An older position that comes later no longer includes it. One without a time may not
+        for time in [Some(129), None, Some(0)] {
+            update(0, time);
+            assert_eq!(uncovered(), [0, 1]);
+        }
+        update(0, Some(131));
+        assert_eq!(uncovered(), [1]);
+
+        // After a reconnect the snapshot settles the trades it includes, and only those
+        state.await_position_of_trade(2, 150);
+        state.invalidate_position_snapshot();
+        assert_eq!(state.snapshot_positions_with_coverage().1, None);
+        snapshot(Some(140));
+        assert_eq!(uncovered(), [2]);
+        snapshot(None);
+        assert_eq!(uncovered(), [0, 1, 2]);
+        state.clear_position_cache();
+        snapshot(None);
+        assert!(
+            uncovered().is_empty(),
+            "a new session starts without trades"
+        );
     }
 
     #[rstest]
@@ -6369,7 +6482,7 @@ mod tests {
         let state = WsDispatchState::new();
         let initial = stub_position_report("ETH-PERP.LIGHTER", "1.0");
 
-        state.replace_position_snapshot(std::slice::from_ref(&initial), &[], &[1]);
+        state.replace_position_snapshot(std::slice::from_ref(&initial), &[], &[1], None);
         let (reports, coverage) = state.snapshot_positions_with_coverage();
 
         assert_eq!(reports.len(), 1);
@@ -6378,7 +6491,7 @@ mod tests {
         assert_eq!(coverage, Some(AHashSet::from_iter([1])));
 
         let updated = stub_position_report("ETH-PERP.LIGHTER", "2.0");
-        state.apply_position_update(std::slice::from_ref(&updated), &[], &[1], &[2]);
+        state.apply_position_update(std::slice::from_ref(&updated), &[], &[1], &[2], None);
         let (reports, coverage) = state.snapshot_positions_with_coverage();
 
         assert_eq!(reports.len(), 1);

@@ -1433,17 +1433,32 @@ impl FeedHandler {
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositionsSnapshot { ref positions, .. } => {
-                let mut msgs =
-                    self.handle_account_positions(positions, ts_init, PositionFrameType::Snapshot);
+            LighterWsFrame::AccountAllPositionsSnapshot {
+                ref positions,
+                transaction_time,
+                ..
+            } => {
+                let mut msgs = self.handle_account_positions(
+                    positions,
+                    transaction_time,
+                    ts_init,
+                    PositionFrameType::Snapshot,
+                );
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Positions,
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllPositions { ref positions, .. } => {
-                self.handle_account_positions(positions, ts_init, PositionFrameType::Update)
-            }
+            LighterWsFrame::AccountAllPositions {
+                ref positions,
+                transaction_time,
+                ..
+            } => self.handle_account_positions(
+                positions,
+                transaction_time,
+                ts_init,
+                PositionFrameType::Update,
+            ),
             LighterWsFrame::AccountAllAssets {
                 ref assets,
                 timestamp,
@@ -2093,6 +2108,7 @@ impl FeedHandler {
     fn handle_account_positions(
         &self,
         positions: &AHashMap<Ustr, LighterPosition>,
+        transaction_time: Option<i64>,
         ts_init: UnixNanos,
         frame_type: PositionFrameType,
     ) -> Vec<NautilusWsMessage> {
@@ -2148,12 +2164,14 @@ impl FeedHandler {
                 vec![NautilusWsMessage::PositionSnapshot {
                     reports,
                     skipped_market_ids,
+                    transaction_time,
                 }]
             }
             PositionFrameType::Update => vec![NautilusWsMessage::PositionUpdate {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                transaction_time,
             }],
         }
     }
@@ -3607,8 +3625,10 @@ mod tests {
                     reports,
                     closed_market_ids,
                     skipped_market_ids,
+                    transaction_time: told,
                 } => {
                     assert!(positions);
+                    assert_eq!(*told, Some(transaction_time));
                     assert_eq!(reports.len(), 1);
                     assert_eq!(reports[0].quantity, Quantity::from(amount));
                     assert_eq!(reports[0].ts_last, ts_init);
@@ -3647,6 +3667,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -3674,6 +3695,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -3705,6 +3727,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -3731,6 +3754,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(reports.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -3757,6 +3781,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert_eq!(skipped_market_ids, &[999]);
                 assert!(reports.is_empty());
@@ -3782,6 +3807,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert_eq!(skipped_market_ids, &[0]);
                 assert!(reports.is_empty());
@@ -3807,6 +3833,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(reports.is_empty());
                 assert!(closed_market_ids.is_empty());
@@ -3854,6 +3881,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(skipped_market_ids.is_empty());
                 assert_eq!(reports.len(), 1);
