@@ -9800,6 +9800,7 @@ impl ExecutionClient for LighterExecutionClient {
             deny_list(&anyhow::anyhow!(
                 "exact_reduce_only_ioc requires a single order"
             ));
+
             if let Some(tag) = &pack {
                 self.count_denied_pack_list(tag);
             }
@@ -23325,6 +23326,7 @@ mod tests {
             )
         });
         let params = Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into());
+
         for order in &orders {
             cache
                 .borrow_mut()
@@ -23341,6 +23343,7 @@ mod tests {
         let mut command = submit_order_list_command(&orders, "OL-EXACT");
         command.params = Some(params);
         client.submit_order_list(command).unwrap();
+
         for order in &orders {
             let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
                 panic!("expected denied order");

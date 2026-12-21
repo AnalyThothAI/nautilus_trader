@@ -4222,6 +4222,7 @@ fn test_exact_reduce_only_ioc(
         };
         get_risk_engine(cache, Some(config), None, false)
     };
+
     if matches!(case, IocExit::ConfiguredMax) {
         engine.set_max_notional_per_order(instrument.id(), dec!(0.01));
     }
@@ -4243,6 +4244,7 @@ fn test_exact_reduce_only_ioc(
     } else {
         Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into())
     });
+
     if matches!(case, IocExit::List) {
         let ts = engine.clock().borrow().timestamp_ns();
         let list = OrderList::new(

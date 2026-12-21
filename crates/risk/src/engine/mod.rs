@@ -655,6 +655,7 @@ impl RiskEngine {
             );
             return;
         };
+
         if !self.check_order(&instrument, &order, exit) {
             return; // Denied
         }
