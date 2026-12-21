@@ -1144,8 +1144,14 @@ impl RiskEngine {
             return false;
         };
 
-        self.check_orders_risk(&instrument, &orders, PositionExit::Regular, check, client_id)
-            .is_some()
+        self.check_orders_risk(
+            &instrument,
+            &orders,
+            PositionExit::Regular,
+            check,
+            client_id,
+        )
+        .is_some()
     }
 
     fn check_order(
