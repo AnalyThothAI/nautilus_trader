@@ -56,8 +56,8 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-            GeneratePositionStatusReports, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
-            SubmitOrderList,
+            GeneratePositionStatusReports, ModifyOrder, PARAMS_EXACT_REDUCE_ONLY_IOC, QueryAccount,
+            QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
     msgbus::{
@@ -2578,13 +2578,8 @@ impl LighterExecutionClient {
             );
         }
 
-        if let Err(e) =
-            validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)
-        {
-            // Lighter accepts a reduce-only market order for the entire remaining position
-            // below its ordinary order minimums. RiskEngine binds native closes to a position.
-            let full_exit = order.order_type() == OrderType::Market
-                && order.is_reduce_only()
+        let closes_bound_position = || {
+            order.is_reduce_only()
                 && self
                     .core
                     .cache()
@@ -2595,11 +2590,31 @@ impl LighterExecutionClient {
                             && p.strategy_id == order.strategy_id()
                             && p.quantity == order.quantity()
                             && order.would_reduce_only(p.side, p.quantity)
-                    });
+                    })
+        };
 
-            if !full_exit {
-                return Err(e);
-            }
+        // An explicit close must still match the position even above the maker minimums
+        if params.and_then(|p| p.get_bool(PARAMS_EXACT_REDUCE_ONLY_IOC)) == Some(true) {
+            anyhow::ensure!(
+                order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Ioc
+                    && !order.is_post_only()
+                    && !order.is_quote_quantity()
+                    && order.quantity().precision <= instrument.size_precision()
+                    && order
+                        .price()
+                        .is_some_and(|p| p.precision <= price_precision)
+                    && price_ticks > 0
+                    && matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+                    && !instrument.is_inverse()
+                    && closes_bound_position(),
+                "exact_reduce_only_ioc requires a limit IOC closing the entire bound perpetual position",
+            );
+        } else if let Err(e) =
+            validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)
+            && !(order.order_type() == OrderType::Market && closes_bound_position())
+        {
+            return Err(e);
         }
 
         Ok(CreateOrderPlan {
@@ -9776,6 +9791,21 @@ impl ExecutionClient for LighterExecutionClient {
             }
         };
 
+        if cmd
+            .params
+            .as_ref()
+            .and_then(|p| p.get_bool(PARAMS_EXACT_REDUCE_ONLY_IOC))
+            == Some(true)
+        {
+            deny_list(&anyhow::anyhow!(
+                "exact_reduce_only_ioc requires a single order"
+            ));
+            if let Some(tag) = &pack {
+                self.count_denied_pack_list(tag);
+            }
+            return Ok(());
+        }
+
         if let Some(tag) = &pack
             && let Err(e) =
                 validate_pack(tag, &orders).and_then(|()| self.check_pack_list(tag, order_count))
@@ -15653,7 +15683,8 @@ mod tests {
                 LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX, LIGHTER_VENUE,
             },
             enums::{
-                LighterDeployment, LighterEnvironment, LighterProductType, LighterTimeInForce,
+                LighterDeployment, LighterEnvironment, LighterOrderType, LighterProductType,
+                LighterTimeInForce,
             },
             rate_limit::{LighterTxActivity, TxCounts, build_tx_rate_limiter},
         },
@@ -23142,20 +23173,7 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
-    #[rstest]
-    #[case(OrderSide::Sell, "0.0020", true, true)]
-    #[case(OrderSide::Sell, "0.0010", true, false)]
-    #[case(OrderSide::Buy, "0.0020", true, false)]
-    #[case(OrderSide::Sell, "0.0020", false, false)]
-    fn prepare_subminimum_market_close(
-        #[case] side: OrderSide,
-        #[case] quantity: &str,
-        #[case] reduce_only: bool,
-        #[case] allowed: bool,
-    ) {
-        let (client, cache, _rx) = create_execution_client();
-        let id = register_test_instrument(&client, &cache);
-        add_test_quote(&cache, id, "2352.72", "2352.73");
+    fn cache_small_long(cache: &Rc<RefCell<Cache>>, id: InstrumentId) -> PositionId {
         let position_id = PositionId::new("SMALL-POSITION");
         let parent = test_market_order(&mut test_order_factory(), id, "OPEN", OrderSide::Buy);
         let instrument = cache.borrow().try_instrument(&id).unwrap().clone();
@@ -23178,6 +23196,24 @@ mod tests {
             .borrow_mut()
             .add_position(&position, OmsType::Netting)
             .unwrap();
+        position_id
+    }
+
+    #[rstest]
+    #[case(OrderSide::Sell, "0.0020", true, true)]
+    #[case(OrderSide::Sell, "0.0010", true, false)]
+    #[case(OrderSide::Buy, "0.0020", true, false)]
+    #[case(OrderSide::Sell, "0.0020", false, false)]
+    fn prepare_subminimum_market_close(
+        #[case] side: OrderSide,
+        #[case] quantity: &str,
+        #[case] reduce_only: bool,
+        #[case] allowed: bool,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        add_test_quote(&cache, id, "2352.72", "2352.73");
+        let position_id = cache_small_long(&cache, id);
         let order = test_order_factory().market(
             id,
             side,
@@ -23198,6 +23234,122 @@ mod tests {
             client.prepare_create_order_plan(&order, None).is_ok(),
             allowed
         );
+    }
+
+    #[rstest]
+    #[case::exact("0.0020", OrderSide::Sell, true, TimeInForce::Ioc, false, true)]
+    #[case::partial("0.0010", OrderSide::Sell, true, TimeInForce::Ioc, false, false)]
+    #[case::oversized("0.0030", OrderSide::Sell, true, TimeInForce::Ioc, false, false)]
+    #[case::adding("0.0020", OrderSide::Buy, true, TimeInForce::Ioc, false, false)]
+    #[case::unprotected("0.0020", OrderSide::Sell, false, TimeInForce::Ioc, false, false)]
+    #[case::resting("0.0020", OrderSide::Sell, true, TimeInForce::Gtc, false, false)]
+    #[case::maker("0.0020", OrderSide::Sell, true, TimeInForce::Ioc, true, false)]
+    fn prepare_subminimum_limit_close(
+        #[case] quantity: &str,
+        #[case] side: OrderSide,
+        #[case] reduce_only: bool,
+        #[case] tif: TimeInForce,
+        #[case] post_only: bool,
+        #[case] allowed: bool,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        let mut instrument = cache.borrow().try_instrument(&id).unwrap().clone();
+        let InstrumentAny::CryptoPerpetual(perp) = &mut instrument else {
+            unreachable!()
+        };
+        perp.min_quantity = Some(Quantity::from("0.0050"));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        let position_id = cache_small_long(&cache, id);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id())
+            .strategy_id(strategy_id())
+            .instrument_id(id)
+            .side(side)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("2352.72"))
+            .time_in_force(tif)
+            .post_only(post_only)
+            .reduce_only(reduce_only)
+            .build();
+        let params = Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into());
+        assert!(
+            client
+                .prepare_create_order_plan(&order, Some(&params))
+                .is_err()
+        );
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(position_id), Some(client_id()), false)
+            .unwrap();
+        assert!(client.prepare_create_order_plan(&order, None).is_err());
+
+        let plan = client.prepare_create_order_plan(&order, Some(&params));
+        if !allowed {
+            assert!(plan.is_err());
+            return;
+        }
+
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let signed = context.sign_create_order(&plan.unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(signed.tx_info.get()).unwrap();
+        assert_eq!(body["Type"], LighterOrderType::Limit as u8);
+        assert_eq!(
+            body["TimeInForce"],
+            LighterTimeInForce::ImmediateOrCancel as u8
+        );
+        assert_eq!(body["OrderExpiry"], 0);
+        assert_eq!(body["IsAsk"], 1);
+        assert_eq!(body["ReduceOnly"], 1);
+        assert_eq!(body["BaseAmount"], 20);
+        assert_eq!(body["Price"], 235_272);
+    }
+
+    #[tokio::test]
+    async fn exact_reduce_only_ioc_rejects_ordinary_size_mismatch_and_lists() {
+        let (client, cache, mut rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        let position_id = cache_small_long(&cache, id);
+        let mut factory = test_order_factory();
+        let orders = ["O-EXACT-A", "O-EXACT-B"].map(|name| {
+            test_limit_order_with(
+                &mut factory,
+                id,
+                name,
+                OrderSide::Sell,
+                TimeInForce::Ioc,
+                None,
+                true,
+            )
+        });
+        let params = Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into());
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), Some(position_id), Some(client_id()), false)
+                .unwrap();
+            assert!(client.prepare_create_order_plan(order, None).is_ok());
+            assert!(
+                client
+                    .prepare_create_order_plan(order, Some(&params))
+                    .is_err()
+            );
+        }
+
+        let mut command = submit_order_list_command(&orders, "OL-EXACT");
+        command.params = Some(params);
+        client.submit_order_list(command).unwrap();
+        for order in &orders {
+            let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
+                panic!("expected denied order");
+            };
+            assert_eq!(event.client_order_id, order.client_order_id());
+            assert!(event.reason.contains("requires a single order"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_nonce_reusable(&client.dispatch);
     }
 
     #[tokio::test]

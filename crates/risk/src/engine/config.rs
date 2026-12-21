@@ -62,6 +62,10 @@ pub struct RiskEngineConfig {
     /// Validated exits skip bounds that apply only to their placeholder quantity and notional.
     #[builder(default)]
     pub full_position_exit_venues: AHashSet<Venue>,
+    /// Venues allowing explicit reduce-only IOC limits to close an exact linear
+    /// perpetual position below the minimum quantity. All upper bounds still apply.
+    #[builder(default)]
+    pub exact_reduce_only_ioc_venues: AHashSet<Venue>,
     /// Whether to emit additional debug logs.
     #[builder(default)]
     pub debug: bool,
@@ -123,6 +127,7 @@ mod tests {
         let config = RiskEngineConfig::builder().build().unwrap();
 
         assert!(config.full_position_exit_venues.is_empty());
+        assert!(config.exact_reduce_only_ioc_venues.is_empty());
     }
 
     #[rstest]

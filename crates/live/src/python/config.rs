@@ -377,6 +377,7 @@ impl LiveRiskEngineConfig {
             max_order_modify_rate,
             max_notional_per_order,
             full_position_exit_venues,
+            exact_reduce_only_ioc_venues: default.exact_reduce_only_ioc_venues,
             debug: debug.unwrap_or(default.debug),
             qsize: default.qsize,
         })

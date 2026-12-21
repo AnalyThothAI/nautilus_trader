@@ -207,6 +207,10 @@ pub struct LiveRiskEngineConfig {
     /// Validated exits skip bounds that apply only to their placeholder quantity and notional.
     #[builder(default)]
     pub full_position_exit_venues: Vec<Venue>,
+    /// Venues allowing explicit reduce-only IOC limits to close an exact linear
+    /// perpetual position below the minimum quantity. All upper bounds still apply.
+    #[builder(default)]
+    pub exact_reduce_only_ioc_venues: Vec<Venue>,
     /// If debug mode is active (will provide extra debug logging).
     #[builder(default)]
     pub debug: bool,
@@ -254,6 +258,7 @@ impl From<LiveRiskEngineConfig> for RiskEngineConfig {
             .expect("validate_runtime_support must run before RiskEngineConfig conversion"),
             max_notional_per_order,
             full_position_exit_venues,
+            exact_reduce_only_ioc_venues: config.exact_reduce_only_ioc_venues.into_iter().collect(),
             debug: config.debug,
         }
     }
@@ -1643,6 +1648,7 @@ mean_dispatch_ns_clear = 700
                 "1000.5".to_string(),
             )]),
             full_position_exit_venues: vec![Venue::from("BINANCE")],
+            exact_reduce_only_ioc_venues: vec![Venue::from("LIGHTER")],
             debug: true,
             ..Default::default()
         };
@@ -1665,6 +1671,10 @@ mean_dispatch_ns_clear = 700
         assert_eq!(
             converted.full_position_exit_venues,
             [Venue::from("BINANCE")].into_iter().collect(),
+        );
+        assert_eq!(
+            converted.exact_reduce_only_ioc_venues,
+            [Venue::from("LIGHTER")].into_iter().collect(),
         );
         assert!(converted.debug);
     }
@@ -2264,6 +2274,7 @@ mean_dispatch_ns_clear = 700
         assert_eq!(config.max_order_modify_rate, DEFAULT_ORDER_RATE_LIMIT);
         assert!(config.max_notional_per_order.is_empty());
         assert!(config.full_position_exit_venues.is_empty());
+        assert!(config.exact_reduce_only_ioc_venues.is_empty());
         assert!(!config.debug);
         assert_eq!(config.qsize, 100_000);
     }

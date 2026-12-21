@@ -757,6 +757,14 @@ otherwise to `OrderRejected` with `due_post_only=true`.
 Lighter Mainnet testing confirms `reduce_only=true` closes perpetual positions. Lighter can drop invalid
 reduce-only opens without an order report. See [Outcome recovery](#outcome-recovery).
 
+For a perpetual position below the usual order minimums, an exact reduce-only market close can
+pass adapter validation. An exact reduce-only `LIMIT` IOC can also pass when the strategy sets
+`SubmitOrder.params["exact_reduce_only_ioc"] = true` and enables the venue in
+`exact_reduce_only_ioc_venues`. The conditional exit allowlist does not grant this permission.
+Bind the order to the open position and submit its full base quantity on the closing side.
+The adapter keeps the submitted limit and quantity. A partial fill requires a fresh position
+check before retrying.
+
 ### Advanced order features
 
 | Feature            | Perpetuals | Spot | Notes                                                       |

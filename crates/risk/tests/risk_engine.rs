@@ -32,8 +32,8 @@ use nautilus_common::{
     clock::{Clock, VirtualClock},
     messages::{
         execution::{
-            BatchModifyOrders, CancelOrder, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder,
-            SubmitOrderList, TradingCommand,
+            BatchModifyOrders, CancelOrder, ModifyOrder, PARAMS_CLOSE_POSITION,
+            PARAMS_EXACT_REDUCE_ONLY_IOC, SubmitOrder, SubmitOrderList, TradingCommand,
         },
         system::trading::TradingStateChanged,
     },
@@ -216,6 +216,7 @@ fn test_deny_order_exceeding_max_notional(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        exact_reduce_only_ioc_venues: AHashSet::new(),
     };
 
     let mut risk_engine = get_risk_engine(
@@ -368,6 +369,7 @@ fn config_fixture(
         max_order_modify,
         max_notional_per_order,
         full_position_exit_venues: AHashSet::new(),
+        exact_reduce_only_ioc_venues: AHashSet::new(),
     }
 }
 
@@ -511,6 +513,7 @@ fn get_risk_engine(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        exact_reduce_only_ioc_venues: AHashSet::new(),
     });
     let clock = clock.unwrap_or(Rc::new(RefCell::new(VirtualClock::new())));
     let portfolio = Portfolio::new(
@@ -532,6 +535,7 @@ fn get_risk_engine_for_full_position_exit(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [venue].into_iter().collect(),
+        exact_reduce_only_ioc_venues: AHashSet::new(),
     };
     get_risk_engine(cache, Some(config), None, false)
 }
@@ -4101,6 +4105,183 @@ fn test_submit_close_position_exempts_placeholder_bound(
             .and_then(|params| params.get_bool(PARAMS_CLOSE_POSITION)),
         Some(true)
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IocExit {
+    Long,
+    Short,
+    Disabled,
+    DisabledNotional,
+    PartialNotional,
+    List,
+    ConditionalFlag,
+    Unbound,
+    OtherStrategy,
+    WrongSide,
+    Partial,
+    Resting,
+    NotReduceOnly,
+    Precision,
+    MaxQuantity,
+    MaxNotional,
+    ConfiguredMax,
+    Halted,
+}
+
+#[rstest]
+#[case::long(IocExit::Long, None)]
+#[case::short(IocExit::Short, None)]
+#[case::disabled(IocExit::Disabled, Some("VALIDATION_FAILED"))]
+#[case::disabled_notional(IocExit::DisabledNotional, Some("VALIDATION_FAILED"))]
+#[case::partial_notional(IocExit::PartialNotional, Some("VALIDATION_FAILED"))]
+#[case::list(IocExit::List, Some("VALIDATION_FAILED"))]
+#[case::conditional_flag(IocExit::ConditionalFlag, Some("QUANTITY_BELOW_MINIMUM"))]
+#[case::unbound(IocExit::Unbound, Some("VALIDATION_FAILED"))]
+#[case::other_strategy(IocExit::OtherStrategy, Some("VALIDATION_FAILED"))]
+#[case::wrong_side(IocExit::WrongSide, Some("REDUCE_ONLY_WOULD_INCREASE_POSITION"))]
+#[case::partial(IocExit::Partial, Some("VALIDATION_FAILED"))]
+#[case::resting(IocExit::Resting, Some("VALIDATION_FAILED"))]
+#[case::not_reduce_only(IocExit::NotReduceOnly, Some("VALIDATION_FAILED"))]
+#[case::precision(IocExit::Precision, Some("QUANTITY_PRECISION_EXCEEDS_MAXIMUM"))]
+#[case::max_quantity(IocExit::MaxQuantity, Some("QUANTITY_EXCEEDS_MAXIMUM"))]
+#[case::max_notional(IocExit::MaxNotional, Some("NOTIONAL_EXCEEDS_MAXIMUM"))]
+#[case::configured_max(IocExit::ConfiguredMax, Some("NOTIONAL_EXCEEDS_MAX_PER_ORDER"))]
+#[case::halted(IocExit::Halted, Some("TRADING_HALTED"))]
+fn test_exact_reduce_only_ioc(
+    #[case] case: IocExit,
+    #[case] denied: Option<&str>,
+    client_id_binance: ClientId,
+    mut crypto_perpetual_ethusdt: CryptoPerpetual,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    let quantity = match case {
+        IocExit::DisabledNotional | IocExit::PartialNotional | IocExit::List => {
+            crypto_perpetual_ethusdt.min_notional = Some(Money::from("10.00 USDT"));
+            Quantity::from("0.160")
+        }
+        IocExit::MaxQuantity => {
+            crypto_perpetual_ethusdt.max_quantity = Some(Quantity::from("1.000"));
+            Quantity::from("2.000")
+        }
+        IocExit::MaxNotional => {
+            crypto_perpetual_ethusdt.max_notional = Some(Money::from("10.00 USDT"));
+            Quantity::from("2.000")
+        }
+        _ => Quantity::from("0.004"),
+    };
+    crypto_perpetual_ethusdt.min_quantity = Some(Quantity::from("0.050"));
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    add_margin_account_for_close_position(&mut simple_cache);
+    let position_id = PositionId::from("P-EXACT-IOC");
+    let side = if matches!(case, IocExit::Short) {
+        PositionSide::Short
+    } else {
+        PositionSide::Long
+    };
+    add_position_for_close_position(&mut simple_cache, &instrument, quantity, position_id, side);
+    let mut builder = OrderTestBuilder::new(OrderType::Limit);
+    if matches!(case, IocExit::OtherStrategy) {
+        builder.strategy_id(StrategyId::from("OTHER-001"));
+    }
+    let order = builder
+        .instrument_id(instrument.id())
+        .side(match case {
+            IocExit::Short | IocExit::WrongSide => OrderSide::Buy,
+            _ => OrderSide::Sell,
+        })
+        .quantity(match case {
+            IocExit::Partial => Quantity::from("0.002"),
+            IocExit::PartialNotional => Quantity::from("0.150"),
+            IocExit::Precision => Quantity::from("0.0040"),
+            _ => quantity,
+        })
+        .time_in_force(if matches!(case, IocExit::Resting) {
+            TimeInForce::Gtc
+        } else {
+            TimeInForce::Ioc
+        })
+        .price(Price::from("10.00"))
+        .reduce_only(!matches!(case, IocExit::NotReduceOnly))
+        .build();
+    let binding = (!matches!(case, IocExit::Unbound)).then_some(position_id);
+    simple_cache
+        .add_order(order.clone(), binding, Some(client_id_binance), false)
+        .unwrap();
+    let cache = Some(Rc::new(RefCell::new(simple_cache)));
+    let mut engine = if matches!(case, IocExit::Disabled | IocExit::DisabledNotional) {
+        // The conditional-order allowlist grants no permission for an exact IOC.
+        get_risk_engine_for_full_position_exit(cache, instrument.id().venue)
+    } else {
+        let config = RiskEngineConfig {
+            exact_reduce_only_ioc_venues: [instrument.id().venue].into_iter().collect(),
+            ..Default::default()
+        };
+        get_risk_engine(cache, Some(config), None, false)
+    };
+    if matches!(case, IocExit::ConfiguredMax) {
+        engine.set_max_notional_per_order(instrument.id(), dec!(0.01));
+    }
+    engine.set_trading_state(if matches!(case, IocExit::Halted) {
+        TradingState::Halted
+    } else {
+        TradingState::Reducing
+    });
+    let mut submit = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(client_id_binance),
+        binding,
+        UUID4::new(),
+        engine.clock().borrow().timestamp_ns(),
+    );
+    submit.params = Some(if matches!(case, IocExit::ConditionalFlag) {
+        close_position_params(true)
+    } else {
+        Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into())
+    });
+    if matches!(case, IocExit::List) {
+        let ts = engine.clock().borrow().timestamp_ns();
+        let list = OrderList::new(
+            OrderListId::new("L-EXACT"),
+            instrument.id(),
+            order.strategy_id(),
+            vec![order.client_order_id()],
+            ts,
+        );
+        engine.execute(TradingCommand::SubmitOrderList(SubmitOrderList::new(
+            order.trader_id(),
+            Some(client_id_binance),
+            order.strategy_id(),
+            list,
+            vec![order.init_event().clone()],
+            None,
+            binding,
+            submit.params,
+            UUID4::new(),
+            ts,
+            None,
+        )));
+    } else {
+        engine.execute(TradingCommand::SubmitOrder(submit));
+    }
+
+    let rejections = get_process_order_event_handler_messages(&process_order_event_handler);
+    let forwarded = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    if let Some(reason) = denied {
+        assert!(forwarded.is_empty());
+        assert_eq!(rejections.len(), 1);
+        assert!(
+            rejections[0].message().unwrap().starts_with(reason),
+            "{rejections:?}"
+        );
+    } else {
+        assert!(rejections.is_empty(), "{rejections:?}");
+        assert_eq!(forwarded.len(), 1);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -12468,6 +12649,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         max_order_modify: RateLimit::new(50, DurationNanos::from_secs(1)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
+        exact_reduce_only_ioc_venues: [Venue::from("LIGHTER")].into_iter().collect(),
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12494,6 +12676,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
     assert_eq!(event.config["max_order_submit_rate"], "100/00:00:01");
     assert_eq!(event.config["max_order_modify_rate"], "50/00:00:01");
     assert_eq!(event.config["full_position_exit_venues"], "BINANCE");
+    assert_eq!(event.config["exact_reduce_only_ioc_venues"], "LIGHTER");
     assert_eq!(event.config["debug"], "true");
     assert_eq!(event.config["max_notional_per_order.AUD/USD.SIM"], "500000");
 }
@@ -12535,6 +12718,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: config_notionals,
         full_position_exit_venues: AHashSet::new(),
+        exact_reduce_only_ioc_venues: AHashSet::new(),
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
