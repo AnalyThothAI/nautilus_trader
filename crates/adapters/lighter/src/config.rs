@@ -27,6 +27,8 @@
 //! - Connectivity
 //! - Operational behavior
 
+use std::num::NonZeroUsize;
+
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{
@@ -275,6 +277,14 @@ pub struct LighterExecutionClientConfig {
     /// positions, and balances stay on the main connection, which is required as before.
     #[builder(default)]
     pub redundant_account_ws: bool,
+    /// Connections opened each time a socket that sends transactions connects or reconnects.
+    ///
+    /// The client keeps the one with the shortest ping round trip and closes the others, because
+    /// connections to the venue differ in latency for as long as they live. Applies to the main
+    /// socket and to the one of `separate_maker_ws`. The venue counts every opened connection
+    /// against the limits of the IP address. A value of 1 opens a single connection.
+    #[builder(default = NonZeroUsize::MIN)]
+    pub ws_connection_candidates: NonZeroUsize,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
     /// Optional WebSocket URL override. URLs containing `readonly=true` are rejected because
@@ -349,6 +359,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     maker_api_key_index: Option<u8>,
     separate_maker_ws: bool,
     redundant_account_ws: bool,
+    ws_connection_candidates: NonZeroUsize,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     http_timeout_secs: u64,
@@ -902,6 +913,7 @@ mod tests {
             maker_private_key: None,
             separate_maker_ws: false,
             redundant_account_ws: false,
+            ws_connection_candidates: NonZeroUsize::MIN,
             base_url_http: None,
             base_url_ws: None,
             proxy_url: None,
@@ -933,17 +945,20 @@ mod tests {
         assert!(default.maker_private_key.is_none());
         assert!(!default.separate_maker_ws);
         assert!(!default.redundant_account_ws);
+        assert_eq!(default.ws_connection_candidates, NonZeroUsize::MIN);
 
         let config: LighterExecutionClientConfig = serde_json::from_value(serde_json::json!({
             "maker_api_key_index": 6,
             "maker_private_key": PRIVATE_KEY_HEX,
             "separate_maker_ws": true,
             "redundant_account_ws": true,
+            "ws_connection_candidates": 6,
         }))
         .unwrap();
         assert_eq!(config.maker_api_key_index, Some(6));
         assert!(config.separate_maker_ws);
         assert!(config.redundant_account_ws);
+        assert_eq!(config.ws_connection_candidates.get(), 6);
         assert_eq!(
             config
                 .maker_private_key

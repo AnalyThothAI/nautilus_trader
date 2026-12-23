@@ -1814,6 +1814,22 @@ delay still apply. The switch leaves the venue's maker-only key setting unchange
 
 With both key fields unset and the default connection mode, the main key signs every transaction.
 
+### Connection choice
+
+A connection reaches one of several venue servers and keeps it, and with it its latency, until it
+closes. Set `ws_connection_candidates` above 1 to open that many connections at once each time a
+socket that sends transactions connects or reconnects. The client pings each one three times over
+WebSocket, keeps the one with the shortest round trip, and closes the others.
+
+- It applies to the main socket and to the maker socket of `separate_maker_ws`. The second account
+  connection and the data client open one connection.
+- A candidate that is refused, or that lands on a server which is restarting, is dropped. The client
+  waits at most 250 ms for the slower handshakes and at most 250 ms for the pings.
+- A retry after a failed attempt opens one connection, and so does a reconnect once three attempts
+  fall within two minutes.
+- Pings are control frames, which carry no transaction. The venue counts each opened connection
+  against the per-minute limit of the IP address, which all clients on a host share.
+
 ### Second account connection
 
 The venue at times delivers an order's updates late on one connection while it matches the order on
@@ -1889,6 +1905,7 @@ and the data client check field presence, including environment fallback; they d
 | `maker_api_key_index`           | `None`              | Optional second API key slot of the account; signs post-only creates, cancels, and modifies. See [maker API key](#maker-api-key).                   |
 | `separate_maker_ws`             | `false`             | Use a dedicated WebSocket for maker-key transactions. Requires a separate maker key.                                                                |
 | `redundant_account_ws`          | `false`             | Listen to the account's orders and trades on a second connection and use the first copy of each update.                                             |
+| `ws_connection_candidates`      | `1`                 | Connections opened each time a transaction socket connects; the fastest is kept. See [connection choice](#connection-choice).                       |
 | `maker_private_key`             | `None`              | Hex private key for `maker_api_key_index`.                                                                                                          |
 | `base_url_http`                 | `None`              | Optional REST URL override.                                                                                                                         |
 | `base_url_ws`                   | `None`              | Optional WebSocket URL override.                                                                                                                    |

@@ -105,6 +105,8 @@ class LighterExecutionClientConfig:
     @property
     def redundant_account_ws(self) -> bool: ...
     @property
+    def ws_connection_candidates(self) -> int: ...
+    @property
     def base_url_http(self) -> str | None: ...
     @property
     def base_url_ws(self) -> str | None: ...
@@ -153,6 +155,7 @@ class LighterExecutionClientConfig:
         maker_private_key: str | None = None,
         separate_maker_ws: bool = False,
         redundant_account_ws: bool = False,
+        ws_connection_candidates: int | None = None,
     ) -> LighterExecutionClientConfig: ...
 
 @typing.final
