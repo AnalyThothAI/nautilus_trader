@@ -87,7 +87,10 @@ use nautilus_model::{
         AccountType, ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
         TimeInForce,
     },
-    events::{OrderAccepted, OrderDeniedReason, OrderEventAny, OrderFilled, OrderTriggered},
+    events::{
+        OrderAccepted, OrderCancelRejected, OrderDeniedReason, OrderEventAny, OrderFilled,
+        OrderTriggered,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue,
         VenueOrderId,
@@ -97,7 +100,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Quantity},
 };
-use nautilus_network::error::SendError;
+use nautilus_network::{backoff::ExponentialBackoff, error::SendError};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -108,11 +111,11 @@ use self::timing::{CreateSendMark, CreateSendReturn, CreateSendTrace};
 use crate::{
     common::{
         consts::{
-            DISCONNECT_TIMEOUT, LIGHTER_AWAIT_ACCEPTED, LIGHTER_CANCEL_UNACCEPTED_PARAM,
-            LIGHTER_CREATE_NOT_APPLIED, LIGHTER_ERROR_CODE_INVALID_NONCE, LIGHTER_MAX_BATCH_TX,
-            LIGHTER_PACK_CANCELS_PARAM, LIGHTER_PACK_LISTS_PARAM, LIGHTER_PACK_PARAM,
-            SCHEDULED_CANCEL_MAX_DELAY_SECS, SCHEDULED_CANCEL_MIN_DELAY_SECS,
-            SCHEDULED_CANCEL_REQUEST_TIMEOUT,
+            DISCONNECT_TIMEOUT, LIGHTER_AWAIT_ACCEPTED, LIGHTER_CANCEL_NOT_APPLIED,
+            LIGHTER_CANCEL_UNACCEPTED_PARAM, LIGHTER_CREATE_NOT_APPLIED,
+            LIGHTER_ERROR_CODE_INVALID_NONCE, LIGHTER_MAX_BATCH_TX, LIGHTER_PACK_CANCELS_PARAM,
+            LIGHTER_PACK_LISTS_PARAM, LIGHTER_PACK_PARAM, SCHEDULED_CANCEL_MAX_DELAY_SECS,
+            SCHEDULED_CANCEL_MIN_DELAY_SECS, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
         },
         credential::{Credential, resolve_maker_credential, scrub_auth},
         deployment,
@@ -165,7 +168,7 @@ use crate::{
             PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal,
             TradeDedupSource, TxConnection, WsDispatchState, cache_instruments_for_reports,
             collect_order, collect_order_while_pending, derive_market_order_price_ticks,
-            evict_terminal_mappings, fills_for_order, lookup_create_order_status_report,
+            evict_terminal_mappings, fills_for_order, is_ioc_order, lookup_created_order,
             nautilus_to_lighter_order_type, nautilus_to_lighter_tif, order_expiry_for,
             parse_http_order_to_report, price_to_ticks, quantity_to_ticks, tx_hash_matches,
             validate_day_order_expiry,
@@ -193,6 +196,16 @@ const TX_EXPIRY_CLOCK_MARGIN_MS: i64 = 5_000;
 /// Delay between venue lookups for an acknowledged order.
 const ACKED_ORDER_LOOKUP_DELAY: Duration = Duration::from_secs(2);
 const ACKED_ORDER_PROBE_ATTEMPTS: usize = 3;
+/// Delays between the later lookups of a resting create that is still unpublished. They double
+/// from the first to the second, as those of a book recovery past its retry budget.
+const RESTING_ORDER_LOOKUP_INTERVAL: Duration = Duration::from_secs(60);
+const RESTING_ORDER_LOOKUP_INTERVAL_MAX: Duration = Duration::from_secs(900);
+const RESTING_ORDER_LOOKUP_JITTER_MS: u64 = 5_000;
+/// How long `accountOrders` lists an order that ended.
+const ENDED_ORDER_RETENTION: DurationNanos = DurationNanos::from_days(1);
+/// How far before the submission an order's `created_at` can lie. The venue gives whole seconds,
+/// and its clock can differ from this host's.
+const ORDER_CREATED_AT_MARGIN: Duration = Duration::from_secs(5);
 /// Interval at which a create lost with its connection checks whether another transaction
 /// was applied at its nonce. The check reads local order state only.
 const UNAPPLIED_CREATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -7152,11 +7165,281 @@ async fn run_order_probe(
         return;
     }
 
-    if let Some(probe) = probe
-        && let Err(e) = probe_acked_create(&probe, &context).await
-    {
+    let Some(probe) = probe else {
+        return;
+    };
+
+    if probe.rests_alone() {
+        tokio::select! {
+            biased;
+            () = context.cancellation_token.cancelled() => {}
+            _ = async {
+                tokio::join!(
+                    follow_resting_create(&probe, &context),
+                    settle_unapplied_create(&probe, &context),
+                )
+            } => {}
+        }
+    } else if let Err(e) = probe_acked_create(&probe, &context).await {
         log::warn!("Lighter create outcome probe failed: {e:?}");
     }
+}
+
+/// Follows a resting create until its order is published or the create is rejected.
+///
+/// The account stream can go silent while creates and cancels still execute, and after a
+/// reconnect it lists active orders only. Nothing but a lookup reports an order that ended in
+/// between, so this goes on for as long as the venue can list the order.
+async fn follow_resting_create(probe: &AckedOrderProbe, context: &AckedOrderProbeContext) {
+    let dispatch = &context.dispatch;
+    let mut probe = probe.clone();
+    let client_order_id = probe.order.client_order_id();
+    let (client_order_index, nonce) = (probe.client_order_index, probe.nonce);
+    let (api_key_index, tx_hash) = (probe.api_key_index, probe.tx_hash.clone());
+
+    let is_pending =
+        || dispatch.create_submission_is_pending(&client_order_id, client_order_index, nonce);
+    let is_unresolved =
+        || is_pending() || dispatch.has_other_unanswered_create(api_key_index, nonce, &tx_hash);
+    let is_unpublished = || {
+        dispatch.create_is_unpublished(&client_order_id, client_order_index, nonce)
+            && !dispatch
+                .terminals_pending
+                .lock()
+                .contains_key(&client_order_id)
+    };
+
+    // A fill can publish the order while its early cancel is still in doubt
+    let is_canceling = |open_cancel: Option<UUID4>| {
+        open_cancel.is_some_and(|command_id| {
+            dispatch
+                .pending_cancel_identity(&client_order_id)
+                .is_some_and(|(pending, _)| pending == command_id)
+        })
+    };
+
+    let deadline = unapplied_create_deadline(&probe, context.clock.get_time_ns());
+    let last_listed = deadline + ENDED_ORDER_RETENTION;
+    let mut backoff = ExponentialBackoff::new(
+        RESTING_ORDER_LOOKUP_INTERVAL,
+        RESTING_ORDER_LOOKUP_INTERVAL_MAX,
+        2.0,
+        RESTING_ORDER_LOOKUP_JITTER_MS,
+        false,
+    )
+    .expect("static lookup backoff configuration is valid");
+    let mut open_cancel = None;
+    let mut executed = false;
+
+    for attempt in 1_usize.. {
+        let now = context.clock.get_time_ns();
+        let previous_cancel = open_cancel;
+        let (mut missing, mut unlisted) = (false, false);
+
+        // The order settles the create with one read. Its transaction explains a missing order.
+        if is_unpublished() || is_canceling(open_cancel) {
+            match probe_resting_order(&probe, context, &mut open_cancel).await {
+                Ok(found) => missing = !found,
+                Err(e) => log::warn!(
+                    "Lighter order lookup failed for {client_order_id} on attempt {attempt}: {e:#}",
+                ),
+            }
+        }
+
+        if is_unresolved() {
+            // The receipt stays valid after the connection that sent the create is gone
+            if probe
+                .connection_epoch
+                .is_some_and(|epoch| context.connection_epoch.load(Ordering::Acquire) != epoch)
+            {
+                probe.connection_epoch = None;
+            }
+
+            match probe_acked_create_tx(&probe, context, attempt).await {
+                Ok(ControlFlow::Break(Some(venue_order_id))) => {
+                    // It does not say what became of the order since. The next lookup does.
+                    bind_create_receipt(&probe, context, venue_order_id, false);
+                }
+                Ok(ControlFlow::Break(None)) => {}
+                Ok(ControlFlow::Continue(tx)) => {
+                    executed |= tx == CreateTx::Executed;
+                    unlisted = tx == CreateTx::Unlisted;
+
+                    if tx == CreateTx::Executed && probe.connection_epoch.is_some() {
+                        dispatch.confirm_create_submission(
+                            &client_order_id,
+                            client_order_index,
+                            nonce,
+                        );
+                    }
+                }
+                Err(e) => log::warn!(
+                    "Lighter create transaction lookup failed for {client_order_id} on attempt {attempt}: {e:#}",
+                ),
+            }
+        }
+
+        if now >= deadline && missing && unlisted && !executed && is_pending() {
+            let reason = format!(
+                "{LIGHTER_CREATE_NOT_APPLIED}: transaction {tx_hash} expired without an order",
+            );
+            reject_unapplied_create(&probe, context, &reason);
+        }
+
+        let quick = attempt < ACKED_ORDER_PROBE_ATTEMPTS;
+        if !is_unpublished() && !is_canceling(open_cancel) && !(quick && is_unresolved()) {
+            return;
+        }
+
+        if now >= last_listed {
+            log::error!(
+                "Lighter create outcome unresolved after {attempt} lookups for {client_order_id}, and the venue no longer lists an order that ended; retaining identity for reconciliation",
+            );
+            return;
+        }
+
+        if attempt == ACKED_ORDER_PROBE_ATTEMPTS {
+            log::warn!(
+                "Lighter create outcome unresolved after {attempt} lookups for {client_order_id}; looking again at intervals growing from {}s to {}s",
+                RESTING_ORDER_LOOKUP_INTERVAL.as_secs(),
+                RESTING_ORDER_LOOKUP_INTERVAL_MAX.as_secs(),
+            );
+        }
+
+        // The lookup after one that found a cancel pending tells whether it was lost
+        tokio::time::sleep(if quick || open_cancel != previous_cancel {
+            ACKED_ORDER_LOOKUP_DELAY
+        } else {
+            backoff.next_duration()
+        })
+        .await;
+    }
+}
+
+/// Looks up the order of a resting create and publishes it as the account stream would.
+///
+/// `open_cancel` is the cancel that was pending when the last lookup saw the order open. Returns
+/// whether the venue has the order.
+async fn probe_resting_order(
+    probe: &AckedOrderProbe,
+    context: &AckedOrderProbeContext,
+    open_cancel: &mut Option<UUID4>,
+) -> anyhow::Result<bool> {
+    let dispatch = &context.dispatch;
+    let client_order_id = probe.order.client_order_id();
+    let instrument_id = probe.order.instrument_id();
+
+    let market_index = context
+        .registry
+        .market_index(&instrument_id)
+        .with_context(|| format!("no Lighter market_index for instrument {instrument_id}"))?;
+    let not_before = probe
+        .submitted_at
+        .as_u64()
+        .saturating_sub(ORDER_CREATED_AT_MARGIN.as_nanos() as u64);
+
+    let Some(order) = lookup_created_order(
+        &context.http_client,
+        &context.credential,
+        market_index,
+        probe.client_order_index,
+        not_before.into(),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+
+    // The order proves that its create took the nonce
+    apply_create_receipt_status(probe, context, LighterTxStatus::Executed);
+
+    // An open order stays unpublished while its cancel is pending. That cancel can still be on
+    // its way at the first lookup, but was lost if the next one finds the order open again.
+    let lost_cancel = if matches!(
+        order.status,
+        LighterOrderStatus::Pending | LighterOrderStatus::Open
+    ) && dispatch.pending_order_action(&client_order_id)
+        == Some(PendingOrderAction::Cancel)
+        && let Some((command_id, _)) = dispatch.pending_cancel_identity(&client_order_id)
+        && open_cancel.replace(command_id) == Some(command_id)
+    {
+        Some(command_id)
+    } else {
+        None
+    };
+
+    let accounted = dispatch
+        .order_identity(&client_order_id)
+        .map_or(Decimal::ZERO, |identity| identity.filled_qty());
+    let trades = if order.filled_base_amount > accounted {
+        // Without a timeout, which would only give up the place in the queue for a read
+        let trades =
+            collect_terminal_trades(order.market_index, order.order_index, context).await?;
+
+        if !create_trades_cover_fill(probe, &order, &trades, context)? {
+            return Ok(true);
+        }
+
+        trades
+    } else {
+        Vec::new()
+    };
+
+    if let Some(command_id) = lost_cancel {
+        reject_lost_cancel(probe, &order, command_id, context);
+    }
+
+    publish_created_order(probe, order, &trades, context);
+    Ok(true)
+}
+
+/// Rejects an early cancel that lookups found unapplied, unless it was resolved since.
+///
+/// The venue refused nothing: this is the adapter's own conclusion, like the rejection of a
+/// command whose in-flight checks ran out.
+fn reject_lost_cancel(
+    probe: &AckedOrderProbe,
+    order: &LighterOrder,
+    command_id: UUID4,
+    context: &AckedOrderProbeContext,
+) {
+    let client_order_id = probe.order.client_order_id();
+
+    if context
+        .dispatch
+        .terminals_pending
+        .lock()
+        .contains_key(&client_order_id)
+        || !context
+            .dispatch
+            .clear_pending_cancel_if_command(&client_order_id, command_id)
+    {
+        return;
+    }
+
+    let reason = format!(
+        "{LIGHTER_CANCEL_NOT_APPLIED}: order {} is still open",
+        order.order_id,
+    );
+    log::warn!("{reason}; rejecting the cancel of {client_order_id}");
+    let now = context.clock.get_time_ns();
+    let mut rejected = OrderCancelRejected::new(
+        context.emitter.trader_id(),
+        probe.order.strategy_id(),
+        probe.order.instrument_id(),
+        client_order_id,
+        reason.into(),
+        UUID4::new(),
+        now,
+        now,
+        true, // reconciliation
+        None,
+        Some(context.account_id),
+    );
+    rejected.causation_id = Some(command_id);
+    context
+        .emitter
+        .send_order_event(OrderEventAny::CancelRejected(rejected));
 }
 
 async fn run_acked_action_probe(pending: &PendingSendTx, context: &AckedOrderProbeContext) {
@@ -7862,6 +8145,8 @@ async fn recover_acked_action_report(
         context
             .dispatch
             .clear_pending_order_action(&client_order_id);
+        // The lookups of a create still unpublished must not publish this order again
+        context.dispatch.seed_accepted_from_report(&report);
     }
 
     let report = if report.order_status.is_closed() {
@@ -8168,6 +8453,7 @@ fn dispatch_deferred_order(
     }
 }
 
+/// Asks for the transaction of a create that never rests, or that belongs to a group.
 async fn probe_acked_create(
     probe: &AckedOrderProbe,
     context: &AckedOrderProbeContext,
@@ -8195,19 +8481,15 @@ async fn probe_acked_create(
             return Ok(());
         }
 
-        let pending = context.dispatch.create_submission_is_pending(
+        if !context.dispatch.create_submission_is_pending(
             &client_order_id,
             *client_order_index,
             *nonce,
-        );
-        let resolved =
-            !pending || (!unanswered && probe_acked_create_report(probe, context, attempt).await);
-
-        if resolved
-            && !context
-                .dispatch
-                .has_other_unanswered_create(*api_key_index, *nonce, &probe.tx_hash)
-        {
+        ) && !context.dispatch.has_other_unanswered_create(
+            *api_key_index,
+            *nonce,
+            &probe.tx_hash,
+        ) {
             return Ok(());
         }
 
@@ -8217,7 +8499,7 @@ async fn probe_acked_create(
                 return Ok(());
             }
             ControlFlow::Break(None) => return Ok(()),
-            ControlFlow::Continue(executed) => transaction_executed |= executed,
+            ControlFlow::Continue(tx) => transaction_executed |= tx == CreateTx::Executed,
         }
 
         if attempt < ACKED_ORDER_PROBE_ATTEMPTS {
@@ -8338,11 +8620,12 @@ async fn check_unapplied_create(
         return Ok(true);
     }
 
-    // The nonce was consumed by this transaction or by one the adapter did not sign here, so
-    // only the transaction itself can settle the create.
+    // The nonce was consumed by this transaction or by one the adapter did not sign here, so it
+    // proves nothing. The transaction itself still can.
     match probe_acked_create_tx(probe, context, ACKED_ORDER_PROBE_ATTEMPTS + 1).await? {
         ControlFlow::Break(Some(venue_order_id)) => {
-            bind_create_receipt(probe, context, venue_order_id, !probe.order.is_post_only());
+            let accept = !probe.order.is_post_only() && !probe.rests_alone();
+            bind_create_receipt(probe, context, venue_order_id, accept);
         }
         ControlFlow::Break(None) => {}
         ControlFlow::Continue(_) => log::warn!(
@@ -8395,76 +8678,21 @@ fn reject_unapplied_create(
     }
 }
 
-async fn probe_acked_create_report(
-    probe: &AckedOrderProbe,
-    context: &AckedOrderProbeContext,
-    attempt: usize,
-) -> bool {
-    let AckedOrderProbe {
-        order,
-        client_order_index,
-        nonce,
-        ..
-    } = probe;
-
-    let client_order_id = order.client_order_id();
-
-    let report = match lookup_create_order_status_report(
-        &context.http_client,
-        &context.registry,
-        &context.credential,
-        context.account_id,
-        order.instrument_id(),
-        client_order_id,
-        *client_order_index,
-        *nonce,
-        &context.dispatch,
-        context.clock,
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(e) => {
-            log::warn!(
-                "Lighter acknowledged create order lookup failed for {client_order_id} on attempt {attempt}: {e:?}",
-            );
-            None
-        }
-    };
-
-    if let Some(report) = report {
-        let _events = context.dispatch.order_events.lock();
-        if context
-            .dispatch
-            .order_identity(&client_order_id)
-            .is_some_and(|identity| {
-                !identity.report_fills_covered(&report, &[]) || identity.has_publication()
-            })
-        {
-            return false;
-        }
-
-        if context.dispatch.observe_create_submission(
-            &client_order_id,
-            *client_order_index,
-            *nonce,
-            report.venue_order_id,
-        ) {
-            context.dispatch.seed_accepted_from_report(&report);
-            context.emitter.send_order_status_report(report);
-        }
-
-        return true;
-    }
-
-    false
+/// What a transaction lookup says of a create that it does not settle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateTx {
+    /// The venue does not list the transaction.
+    Unlisted,
+    Executed,
+    /// The lookup failed, or its answer proves nothing.
+    Unclear,
 }
 
 async fn probe_acked_create_tx(
     probe: &AckedOrderProbe,
     context: &AckedOrderProbeContext,
     attempt: usize,
-) -> anyhow::Result<ControlFlow<Option<VenueOrderId>, bool>> {
+) -> anyhow::Result<ControlFlow<Option<VenueOrderId>, CreateTx>> {
     let AckedOrderProbe {
         order,
         client_order_index,
@@ -8481,13 +8709,13 @@ async fn probe_acked_create_tx(
     let tx = match context.http_client.get_tx(tx_hash.clone()).await {
         Ok(tx) => tx,
         Err(LighterHttpError::Venue { code: 21500, .. }) => {
-            return Ok(ControlFlow::Continue(false));
+            return Ok(ControlFlow::Continue(CreateTx::Unlisted));
         }
         Err(e) => {
             log::warn!(
                 "Lighter acknowledged create transaction lookup failed for {client_order_id} on attempt {attempt}: {e}",
             );
-            return Ok(ControlFlow::Continue(false));
+            return Ok(ControlFlow::Continue(CreateTx::Unclear));
         }
     };
 
@@ -8499,7 +8727,7 @@ async fn probe_acked_create_tx(
                 LighterTxStatus::Failed | LighterTxStatus::Executed
             ))
     {
-        return Ok(ControlFlow::Continue(false));
+        return Ok(ControlFlow::Continue(CreateTx::Unclear));
     }
 
     validate_acked_create_tx(
@@ -8532,7 +8760,7 @@ async fn probe_acked_create_tx(
         });
 
     if unanswered_execution && event.is_err() {
-        return Ok(ControlFlow::Continue(false));
+        return Ok(ControlFlow::Continue(CreateTx::Unclear));
     }
 
     let event = event.unwrap_or_default();
@@ -8563,14 +8791,17 @@ async fn probe_acked_create_tx(
 
     if unanswered_execution {
         let receipt = parse_create_receipt(probe, context, &tx.event_info)?;
-        return Ok(
-            receipt.map_or(ControlFlow::Continue(true), |venue_order_id| {
-                ControlFlow::Break(Some(venue_order_id))
-            }),
-        );
+        return Ok(receipt.map_or(
+            ControlFlow::Continue(CreateTx::Executed),
+            |venue_order_id| ControlFlow::Break(Some(venue_order_id)),
+        ));
     }
 
-    Ok(ControlFlow::Continue(executed))
+    Ok(ControlFlow::Continue(if executed {
+        CreateTx::Executed
+    } else {
+        CreateTx::Unclear
+    }))
 }
 
 fn apply_create_receipt_status(
@@ -8800,6 +9031,11 @@ struct AckedOrderProbe {
 }
 
 impl AckedOrderProbe {
+    /// Whether the order can rest and belongs to no group, so its client index identifies it.
+    fn rests_alone(&self) -> bool {
+        !is_ioc_order(&self.order) && !is_grouped_order(&self.order)
+    }
+
     fn for_query(
         cmd: &QueryOrder,
         dispatch: &WsDispatchState,
@@ -12172,9 +12408,9 @@ async fn query_unanswered_create(
         match probe_acked_create_tx(probe, context, 1).await? {
             ControlFlow::Break(Some(id)) => id,
             ControlFlow::Break(None) => return Ok(()),
-            ControlFlow::Continue(executed) => {
+            ControlFlow::Continue(tx) => {
                 // Without its transaction, only the nonce rules can settle the create
-                if !executed {
+                if tx != CreateTx::Executed {
                     let deadline = unapplied_create_deadline(probe, context.clock.get_time_ns());
                     check_unapplied_create(probe, context, deadline).await?;
                 }
@@ -12192,7 +12428,7 @@ async fn query_unanswered_create(
     )?
     .with_terminal_only();
 
-    let Some(mut order) = collect_order(
+    let Some(order) = collect_order(
         &context.http_client,
         &context.registry,
         &context.credential,
@@ -12229,25 +12465,13 @@ async fn query_unanswered_create(
         Vec::new()
     };
 
-    if !bind_create_receipt(probe, context, venue_order_id, false) {
+    let (market_index, order_index) = (order.market_index, order.order_index);
+
+    if !publish_created_order(probe, order, &trades, context) {
         return Ok(());
     }
 
-    // Route the terminal row by the receipt-verified numeric client index
-    order.client_order_id = order.client_order_index.to_string();
-    dispatch_lighter_order(
-        &order,
-        &context.dispatch,
-        &context.emitter,
-        &context.registry,
-        context.account_id,
-        context.emitter.trader_id(),
-        context.clock.get_time_ns(),
-    );
-
-    if filled {
-        dispatch_terminal_trades(&trades, cmd.client_order_id, venue_order_id, context);
-    } else {
+    if !filled {
         let exhausted = context
             .dispatch
             .terminals_pending
@@ -12258,12 +12482,7 @@ async fn query_unanswered_create(
         if exhausted {
             tokio::time::timeout(
                 TERMINAL_RECOVERY_TIMEOUT,
-                recover_terminal_trades(
-                    order.market_index,
-                    order.order_index,
-                    cmd.client_order_id,
-                    context,
-                ),
+                recover_terminal_trades(market_index, order_index, cmd.client_order_id, context),
             )
             .await
             .context("Lighter retained IOC terminal trades timed out")??;
@@ -12271,6 +12490,41 @@ async fn query_unanswered_create(
     }
 
     Ok(())
+}
+
+/// Publishes the looked-up order of a create and its fills as the account stream would. Returns
+/// whether the order belongs to the create.
+fn publish_created_order(
+    probe: &AckedOrderProbe,
+    mut order: LighterOrder,
+    trades: &[LighterTrade],
+    context: &AckedOrderProbeContext,
+) -> bool {
+    let venue_order_id = VenueOrderId::new(&order.order_id);
+
+    if !bind_create_receipt(probe, context, venue_order_id, false) {
+        return false;
+    }
+
+    let client_order_id = probe.order.client_order_id();
+
+    // The stream can report the order while its trades are read. An open row is older then.
+    if order.status.is_terminal() || !context.dispatch.accepted_was_emitted(&client_order_id) {
+        // Route the row by its verified numeric client index
+        order.client_order_id = order.client_order_index.to_string();
+        dispatch_lighter_order(
+            &order,
+            &context.dispatch,
+            &context.emitter,
+            &context.registry,
+            context.account_id,
+            context.emitter.trader_id(),
+            context.clock.get_time_ns(),
+        );
+    }
+
+    dispatch_terminal_trades(trades, client_order_id, venue_order_id, context);
+    true
 }
 
 fn create_trades_cover_fill(
@@ -12303,7 +12557,12 @@ fn create_trades_cover_fill(
         }
     }
 
-    Ok(quantity == order.filled_base_amount)
+    // An open order can fill further before its trades are read
+    Ok(if order.status.is_terminal() {
+        quantity == order.filled_base_amount
+    } else {
+        quantity >= order.filled_base_amount
+    })
 }
 
 async fn collect_order_for_report(
@@ -28264,13 +28523,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pending(LighterTxStatus::Pending, ControlFlow::Continue(false))]
-    #[case::executed(LighterTxStatus::Executed, ControlFlow::Continue(true))]
+    #[case::pending(LighterTxStatus::Pending, ControlFlow::Continue(CreateTx::Unclear))]
+    #[case::executed(LighterTxStatus::Executed, ControlFlow::Continue(CreateTx::Executed))]
     #[case::failed(LighterTxStatus::Failed, ControlFlow::Break(None))]
     #[tokio::test]
     async fn acknowledged_create_probe_handles_empty_returned_signatures(
         #[case] status: LighterTxStatus,
-        #[case] expected: ControlFlow<Option<VenueOrderId>, bool>,
+        #[case] expected: ControlFlow<Option<VenueOrderId>, CreateTx>,
     ) {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
@@ -34667,10 +34926,8 @@ mod tests {
     #[case::cancel_deferred(1, 1)]
     #[case::query_partial(0, 2)]
     #[case::cancel_partial(1, 2)]
-    #[case::create_partial(2, 2)]
     #[case::query_queued_fill(0, 3)]
     #[case::cancel_queued_fill(1, 3)]
-    #[case::create_queued_fill(2, 3)]
     #[tokio::test]
     async fn terminal_blocks_http_order_publication(#[case] route: u8, #[case] phase: u8) {
         let (mut client, cache, mut rx) = create_execution_client();
@@ -34786,20 +35043,6 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(client.dispatch.pending_cancel_nonce(&id), Some((0, 12)));
-        } else if route == 2 {
-            let cached = cache.borrow().order(&id).unwrap().clone();
-
-            let probe = AckedOrderProbe {
-                order: Box::new(cached),
-                client_order_index: index,
-                connection_epoch: Some(0),
-                nonce: TEST_SUBMISSION_NONCE,
-                api_key_index: TEST_API_KEY_INDEX,
-                tx_hash: "create-probe".to_string(),
-                submitted_at: UnixNanos::default(),
-            };
-
-            assert!(!probe_acked_create_report(&probe, &acked_probe_context(&client), 1).await);
         } else {
             client
                 .query_order(QueryOrder::new(
