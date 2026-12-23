@@ -15,6 +15,8 @@
 
 //! Python bindings for Lighter configuration.
 
+use std::num::NonZeroUsize;
+
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
 use nautilus_model::identifiers::{AccountId, Venue};
 use nautilus_network::websocket::TransportBackend;
@@ -132,6 +134,7 @@ impl LighterExecutionClientConfig {
         maker_private_key = None,
         separate_maker_ws = false,
         redundant_account_ws = false,
+        ws_connection_candidates = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -158,6 +161,7 @@ impl LighterExecutionClientConfig {
         maker_private_key: Option<String>,
         separate_maker_ws: bool,
         redundant_account_ws: bool,
+        ws_connection_candidates: Option<NonZeroUsize>,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -180,6 +184,8 @@ impl LighterExecutionClientConfig {
             maker_private_key: maker_private_key.map(SecretString::from),
             separate_maker_ws,
             redundant_account_ws,
+            ws_connection_candidates: ws_connection_candidates
+                .unwrap_or(defaults.ws_connection_candidates),
             base_url_http,
             base_url_ws,
             proxy_url,

@@ -32,6 +32,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Debug,
     future::Future,
+    num::NonZeroUsize,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -685,7 +686,16 @@ impl LighterExecutionClient {
                 .map(|value| value.expose_secret().to_owned()),
         );
 
-        ws_client.with_socket_control(socket_factory.control(endpoint))
+        // The second account connection only listens, so its latency is not worth more connections
+        let candidates = if endpoint == USER_STREAMS_COPY_ENDPOINT {
+            NonZeroUsize::MIN
+        } else {
+            config.ws_connection_candidates
+        };
+
+        ws_client
+            .with_socket_control(socket_factory.control(endpoint))
+            .with_connection_candidates(candidates)
     }
 
     fn take_ws_client(&mut self) -> LighterWebSocketClient {
@@ -16037,6 +16047,7 @@ mod tests {
             maker_private_key: None,
             separate_maker_ws: false,
             redundant_account_ws: false,
+            ws_connection_candidates: NonZeroUsize::MIN,
             base_url_http: Some("http://127.0.0.1:1".to_string()),
             base_url_ws: Some("ws://127.0.0.1:1/stream".to_string()),
             proxy_url: None,

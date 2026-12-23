@@ -17,7 +17,7 @@
 
 use std::{
     fmt::Debug,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -46,8 +46,8 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        InitialConnectRetryPolicy, SubscriptionState, TransportBackend, WebSocketClient,
-        WebSocketConfig, channel_epoch_message_handler,
+        FastestConnectionPolicy, InitialConnectRetryPolicy, SubscriptionState, TransportBackend,
+        WebSocketClient, WebSocketConfig, channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -73,6 +73,8 @@ use crate::{
 
 const RECONNECT_JITTER_MS: u64 = 200;
 const RECONNECT_BACKOFF_FACTOR: f64 = 2.0;
+const CANDIDATE_PINGS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+const CANDIDATE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct SubscriptionArgs {
@@ -117,6 +119,7 @@ pub struct LighterWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    connection_candidates: NonZeroUsize,
 }
 
 #[derive(Debug)]
@@ -260,6 +263,7 @@ impl Clone for LighterWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            connection_candidates: self.connection_candidates,
         }
     }
 }
@@ -321,6 +325,7 @@ impl LighterWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            connection_candidates: NonZeroUsize::MIN,
         }
     }
 
@@ -335,6 +340,13 @@ impl LighterWebSocketClient {
     #[must_use]
     pub fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
+        self
+    }
+
+    /// Configures how many connections each connect or reconnect opens. The fastest is kept.
+    #[must_use]
+    pub fn with_connection_candidates(mut self, candidates: NonZeroUsize) -> Self {
+        self.connection_candidates = candidates;
         self
     }
 
@@ -520,6 +532,11 @@ impl LighterWebSocketClient {
             .epoch_handler(message_handler)
             .rate_limiter(ws_message_rate_limiter(self.url.expose()))
             .initial_connect_retry_policy(Self::initial_connect_retry_policy())
+            .fastest_connection(FastestConnectionPolicy {
+                candidates: self.connection_candidates,
+                pings: CANDIDATE_PINGS,
+                timeout: CANDIDATE_TIMEOUT,
+            })
             .cancellation_token(cancellation_token.clone())
             .maybe_state_sink(
                 self.socket_control

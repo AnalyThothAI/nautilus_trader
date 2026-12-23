@@ -37,7 +37,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     process::Command,
     rc::Rc,
@@ -1171,6 +1171,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         maker_private_key: None,
         separate_maker_ws: false,
         redundant_account_ws: false,
+        ws_connection_candidates: NonZeroUsize::MIN,
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/stream")),
         proxy_url: None,
@@ -20385,6 +20386,43 @@ async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_a
     assert_eq!(*state.tx_connections.lock().await, [1, 1]);
     client.disconnect().await.unwrap();
     assert!(client.session_tasks_finished());
+    await_connection_count(&state, 0).await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connection_candidates_leave_one_transaction_socket() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        ws_connection_candidates: NonZeroUsize::new(3).unwrap(),
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+
+    // Three were opened for the main socket and one for the connection that only listens
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    assert_eq!(state.connection_sequence.load(Ordering::Relaxed), 4);
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-CANDIDATE-1",
+        "281476929510601",
+    )
+    .await;
+    let main = state.tx_connections.lock().await[0];
+    assert_eq!(state.channels_of(main).await.len(), 6);
+    state.push_frame_to(main, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+
+    client.disconnect().await.unwrap();
     await_connection_count(&state, 0).await;
 }
 

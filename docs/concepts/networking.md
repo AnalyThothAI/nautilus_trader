@@ -273,6 +273,16 @@ Handler-mode builders accept an `InitialConnectRetryPolicy` for the initial conn
 builder makes one attempt. Retryable failures use the policy's backoff and jitter; permanent failures
 return before the attempt limit. Stream mode does not use this policy.
 
+They also accept a `FastestConnectionPolicy`. A load balancer can hand each connection to a
+different server, and the latency then differs for as long as the connection lives. With the policy,
+the first attempt of the initial connection and of each reconnect opens `candidates` connections,
+sends `pings` WebSocket pings on each, and keeps the one with the shortest round trip. Messages
+received during the measurement reach the handler in order. A retry opens one connection, and so does
+a reconnect once three attempts fall within two minutes. Each candidate waits for its own permit from
+a connection rate limiter before it dials, and is left out when it is not open within `timeout` of
+the first one. Without the policy, or with one candidate, the client opens a single connection and
+sends no extra ping.
+
 ### Transport backends
 
 The `WsTransport` abstraction normalizes text, binary, Ping, Pong, and Close frames together with

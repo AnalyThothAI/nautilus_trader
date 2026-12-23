@@ -1644,12 +1644,11 @@ Robinhood's dedicated rate-limit reference.
 | `/api/v1/orderBookOrders`              | 250 orders per side | Adapter aggregates these orders into L2 price levels.            |
 | `/api/v1/candles`                      | 500 rows            | Adapter caps REST bar pages at this venue maximum.               |
 | `/api/v1/fundings`                     | 750 rows            | Venue cap; adapter requests 100 rows per page.                   |
-| WebSocket connections                  | 255 / IP            | Venue limit.                                                     |
-| WebSocket subscriptions / connection   | 500                 | Venue limit.                                                     |
-| WebSocket subscriptions / IP           | 5,000               | Venue limit.                                                     |
-| WebSocket unique accounts / connection | 500                 | Venue limit.                                                     |
-| WebSocket unique accounts / IP         | 5,000               | Venue limit.                                                     |
-| WebSocket connections / minute         | 255                 | Venue limit.                                                     |
+| WebSocket connections                  | 50 / IP             | Venue limit of the default tier, which the adapter uses.         |
+| WebSocket handshakes                   | REST quota          | `GET /stream` weighs 90, or one request on the Standard limit.   |
+| WebSocket subscriptions / connection   | 1,000               | Venue limit.                                                     |
+| WebSocket subscriptions / IP           | 1,000               | Venue limit.                                                     |
+| WebSocket unique accounts / IP         | 200                 | Venue limit.                                                     |
 | WebSocket client messages / minute     | 200                 | Paces non-tx frames; heartbeat pings bypass it.                  |
 | WebSocket inflight messages            | 50 / IP             | Subscription gate allows 35 outstanding requests per connection. |
 | WebSocket `sendTxBatch` batch size     | 15 txs              | Adapter cap per request; larger commands split into batches.     |
@@ -1814,6 +1813,24 @@ delay still apply. The switch leaves the venue's maker-only key setting unchange
 
 With both key fields unset and the default connection mode, the main key signs every transaction.
 
+### Connection choice
+
+A connection reaches one of several venue servers and keeps it, and with it its latency, until it
+closes. Set `ws_connection_candidates` above 1 to open that many connections at once each time a
+socket that sends transactions connects or reconnects. The client pings each one three times over
+WebSocket, keeps the one with the shortest round trip, and closes the others.
+
+- It applies to the main socket and to the maker socket of `separate_maker_ws`. The second account
+  connection and the data client open one connection.
+- A candidate that is refused, or that lands on a server which is restarting, is dropped. The client
+  waits at most 250 ms for the slower handshakes and at most 250 ms for the pings.
+- A retry after a failed attempt opens one connection, and so does a reconnect once three attempts
+  fall within two minutes.
+- Pings are control frames, which carry no transaction.
+- Each opened connection spends [REST quota](#transport-limits) of the IP address, which all clients
+  on a host share. The adapter does not pace this, so leave room for the sockets that can reconnect
+  within one minute.
+
 ### Second account connection
 
 The venue at times delivers an order's updates late on one connection while it matches the order on
@@ -1889,6 +1906,7 @@ and the data client check field presence, including environment fallback; they d
 | `maker_api_key_index`           | `None`              | Optional second API key slot of the account; signs post-only creates, cancels, and modifies. See [maker API key](#maker-api-key).                   |
 | `separate_maker_ws`             | `false`             | Use a dedicated WebSocket for maker-key transactions. Requires a separate maker key.                                                                |
 | `redundant_account_ws`          | `false`             | Listen to the account's orders and trades on a second connection and use the first copy of each update.                                             |
+| `ws_connection_candidates`      | `1`                 | Connections opened each time a transaction socket connects; the fastest is kept. See [connection choice](#connection-choice).                       |
 | `maker_private_key`             | `None`              | Hex private key for `maker_api_key_index`.                                                                                                          |
 | `base_url_http`                 | `None`              | Optional REST URL override.                                                                                                                         |
 | `base_url_ws`                   | `None`              | Optional WebSocket URL override.                                                                                                                    |
