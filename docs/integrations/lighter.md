@@ -489,9 +489,10 @@ positive 31-bit index from Nautilus `ClientOrderId` and probes forward on collis
 orders without a client index.
 
 **Live queries**: use the venue order ID for active and terminal history. Before that ID is known,
-the derived client index can query only active orders. Assigning the caller's client order ID requires
-a registered binding to the selected index. Otherwise, reports use an exact venue binding's client
-order ID or the unique venue order ID as an external client order ID. Duplicate active matches fail as ambiguous.
+the derived client index can query only active orders. [Outcome recovery](#outcome-recovery) also finds
+orders that ended. Assigning the caller's client order ID requires a registered binding to the selected
+index. Otherwise, reports use an exact venue binding's client order ID or the unique venue order ID as an
+external client order ID. Duplicate active matches fail as ambiguous.
 
 **Restart recovery**: probed indexes cannot be re-derived. Before translating order and fill reports,
 reconciliation restores the actual client index through the cache's venue-order-ID mapping. The order
@@ -1106,8 +1107,27 @@ late fills and venue updates can apply. This follows the
 recovery in the adapter.
 
 Order updates and transaction lookups resolve creates and cancels. REST recovery makes up to three
-lookups at two-second intervals while the command, including an amend, remains current. Each lookup
-checks the transaction hash, type, account, API key, and original submission nonce.
+transaction lookups at two-second intervals while the command, including an amend, remains current.
+Each lookup checks the transaction hash, type, account, API key, and original submission nonce.
+
+An order that can rest and belongs to no group is also looked up by its client order index, because
+the account stream can go silent while creates and cancels still execute, and a reconnect lists
+active orders only. [`accountOrders`](https://docs.lighter.xyz/api/orders/accountorders) returns active
+orders, and ended ones that are among the 3,000 most recently updated orders of the account and no
+older than 24 hours. The adapter takes the one created since the submission, with a five-second margin
+for clock skew: the `nonce` of an order is its place in the book, not the nonce that signed its create.
+It publishes that order and its fills through the same path as the account stream.
+
+The first three order lookups run at two-second intervals. Later ones, and the transaction lookup that
+goes with each, run at a jittered interval that doubles from one minute to fifteen minutes, until the
+order is published, its create is rejected, or `accountOrders` would no longer list it had it ended.
+The adapter logs that last case as an error and retains the order for reconciliation.
+
+A [cancel before acceptance](#order-identification) counts as lost when a lookup finds the order open
+with that cancel pending and the next lookup, normally two seconds later, finds the same. The adapter
+then emits `OrderCancelRejected`, followed by `OrderAccepted` unless a fill has already accepted the
+order, so the strategy can cancel by venue order ID. The rejection has `reconciliation` set, as the
+adapter concludes it from the lookups and Lighter refused nothing.
 
 [Unresolved submissions](../concepts/execution/reconciliation.md#submission-recovery) stay `SUBMITTED`
 after retries. If any remain at [shutdown](../concepts/live.md#submission-recovery-at-shutdown),
@@ -1116,8 +1136,9 @@ after retries. If any remain at [shutdown](../concepts/live.md#submission-recove
 After an execution WebSocket reconnect, the adapter looks up `CreateOrder` transactions that received
 no `sendTx` response by their signed hashes. A confirmed failure emits `OrderRejected`. If an executed
 transaction's receipt identifies the order, the adapter emits `OrderAccepted` with the venue order ID.
-For post-only creates, the receipt supplies the venue order ID and the usual order updates determine
-acceptance. Grouped creates, subsequent order status, and fills recover through the usual execution paths.
+For creates that can rest, the receipt supplies only the venue order ID. The order can have been
+refused or have ended since, so order updates and lookups determine acceptance. Grouped creates,
+subsequent order status, and fills recover through the usual execution paths.
 
 The adapter also rejects an unanswered create after reconnect when a transaction update or receipt
 confirms that a different order transaction executed with the same account, API key, and signed nonce.
@@ -1126,7 +1147,9 @@ When transaction receipts are unavailable, a venue-confirmed order signed by ano
 the same nonce also proves the original create was not applied. An unanswered create may be rejected
 once its signed expiry (five minutes from signing) and a 30-second clock-skew margin have elapsed,
 and `nextNonce` still leaves its nonce unconsumed. If the nonce was consumed without an identifiable
-transaction, the adapter retains the order for reconciliation rather than guessing its outcome.
+transaction, an ungrouped create that can rest is rejected once a lookup after that time finds neither
+its order nor its transaction. Other creates are retained for reconciliation rather than guessing their
+outcome.
 If every leg of a group is still unresolved, the adapter rejects the legs together.
 
 While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered
@@ -1135,7 +1158,7 @@ order and recover its outcome. If the terminal row or a fully filled order's tra
 incomplete, the order stays in `SUBMITTED` for a later query.
 If an acknowledgement arrives after nonce recovery releases the transaction's nonce, the adapter
 uses its receipt probe to identify the order. If the probe exhausts its retries, later reports stay
-deferred until the venue order ID is known, for example from a private account update.
+deferred until the venue order ID is known, for example from a private account update or an order lookup.
 
 Resolved or superseded cancels stop their probes, including requests waiting for REST quota.
 When a cancel transaction executes, recovery retries missing or nonterminal order status within the same three lookups.

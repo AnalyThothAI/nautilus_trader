@@ -36,7 +36,7 @@ use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
 use nautilus_common::messages::execution::ModifyOrder;
 use nautilus_core::{
-    AtomicTime, UUID4, UnixNanos,
+    UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
     string::secret::SecretString,
 };
@@ -70,7 +70,9 @@ use crate::{
         },
     },
     signing::{auth_token::build_auth_token_for, nonce::NonceManager},
-    websocket::parse::{ParsedOrderEvent, parse_ws_order_status_report},
+    websocket::parse::{
+        ParsedOrderEvent, parse_optional_order_timestamp, parse_ws_order_status_report,
+    },
 };
 
 /// Default GTC order lifetime when the caller did not specify an
@@ -573,6 +575,16 @@ impl OrderIdentity {
             && binding.create_resolution == CreateResolution::Pending
     }
 
+    fn submission_is_unpublished(&self, client_order_index: i64, nonce: i64) -> bool {
+        if self.client_order_index != client_order_index || self.accepted_was_emitted() {
+            return false;
+        }
+
+        let binding = self.binding.lock();
+        binding.submission_nonce == Some(nonce)
+            && binding.create_resolution != CreateResolution::Rejected
+    }
+
     fn confirm_submission(&self, client_order_index: i64, nonce: i64) -> bool {
         if self.client_order_index != client_order_index {
             return false;
@@ -700,6 +712,14 @@ pub(crate) enum PendingSendTxKind {
     Other,
 }
 
+/// Whether the order takes what it can at once and never rests.
+pub(crate) fn is_ioc_order(order: &OrderAny) -> bool {
+    !order.is_post_only()
+        && (order.order_type() == OrderType::Market
+            || (order.order_type() == OrderType::Limit
+                && order.time_in_force() == TimeInForce::Ioc))
+}
+
 impl PendingSendTxKind {
     fn ioc_create(&self) -> Option<(&OrderAny, i64)> {
         let Self::Create {
@@ -710,11 +730,7 @@ impl PendingSendTxKind {
             return None;
         };
 
-        (!order.is_post_only()
-            && (order.order_type() == OrderType::Market
-                || (order.order_type() == OrderType::Limit
-                    && order.time_in_force() == TimeInForce::Ioc)))
-            .then_some((order.as_ref(), *client_order_index))
+        is_ioc_order(order).then_some((order.as_ref(), *client_order_index))
     }
 
     pub(crate) fn is_ioc_create_for(
@@ -2267,6 +2283,19 @@ impl WsDispatchState {
             .is_some_and(|identity| identity.submission_is_pending(client_order_index, nonce))
     }
 
+    /// Whether no order event was published yet for the create signed at `nonce`, even if the
+    /// venue is known to have applied it.
+    pub(crate) fn create_is_unpublished(
+        &self,
+        cloid: &ClientOrderId,
+        client_order_index: i64,
+        nonce: i64,
+    ) -> bool {
+        self.order_identities
+            .get(cloid)
+            .is_some_and(|identity| identity.submission_is_unpublished(client_order_index, nonce))
+    }
+
     /// An order, active or retired, whose create venue evidence confirmed was applied at
     /// `nonce` of `api_key_index` by a transaction other than `tx_hash`. Lighter applies one
     /// transaction per nonce of an API key, and each key counts its own nonces.
@@ -2538,12 +2567,12 @@ impl WsDispatchState {
     /// `OrderAccepted` for a locally submitted order before the typed
     /// WebSocket path receives a cancel, fill, or open frame. Marking here
     /// keeps that later typed path from synthesizing a second `OrderAccepted`.
+    /// It makes no event from a `PendingCancel` report, so that one marks nothing.
     pub(crate) fn seed_accepted_from_report(&self, report: &OrderStatusReport) {
         if !matches!(
             report.order_status,
             OrderStatus::Submitted
                 | OrderStatus::PendingUpdate
-                | OrderStatus::PendingCancel
                 | OrderStatus::Accepted
                 | OrderStatus::Triggered
                 | OrderStatus::PartiallyFilled
@@ -3367,67 +3396,58 @@ pub(crate) fn parse_http_order_to_report(
     }
 }
 
-/// Look up an acknowledged create by its exact client index and submission nonce.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exact create identity and report context cross the REST translation boundary"
-)]
-pub(crate) async fn lookup_create_order_status_report(
+/// Look up the order of a create by its client order index, for a create without a venue order ID.
+///
+/// `accountOrders` lists active orders and the latest that ended. An index can be used again once
+/// its order has ended, so only an order created from `not_before` on belongs to the create. The
+/// order's own `nonce` is its place in the book, not the nonce that signed it.
+///
+/// # Errors
+///
+/// Returns an error if the request fails, or if the index has orders but not exactly one created
+/// from `not_before` on.
+pub(crate) async fn lookup_created_order(
     http_client: &LighterHttpClient,
-    registry: &Arc<MarketRegistry>,
     credential: &Credential,
-    account_id: AccountId,
-    instrument_id: InstrumentId,
-    client_order_id: ClientOrderId,
+    market_index: i64,
     client_order_index: i64,
-    nonce: i64,
-    dispatch: &WsDispatchState,
-    clock: &'static AtomicTime,
-) -> anyhow::Result<Option<OrderStatusReport>> {
-    let market_index = registry
-        .market_index(&instrument_id)
-        .ok_or_else(|| anyhow::anyhow!("no Lighter market_index for instrument {instrument_id}"))?;
-    let auth = mint_auth_token(credential)?;
-
-    let query = Zeroizing::new(LighterAccountActiveOrdersQuery {
+    not_before: UnixNanos,
+) -> anyhow::Result<Option<LighterOrder>> {
+    let query = Zeroizing::new(LighterAccountOrdersQuery {
         authorization: None,
-        auth: Some(auth.clone()),
+        auth: Some(mint_auth_token(credential)?),
         account_index: credential.account_index(),
-        market_id: market_index,
+        client_order_indexes: vec![client_order_index],
     });
 
-    let active = http_client
-        .get_account_active_orders(&query)
+    let mut orders = http_client
+        .get_account_orders(&query)
         .await
-        .context("failed to fetch Lighter active orders")?;
+        .context("failed to fetch Lighter account orders")?
+        .orders;
 
-    let mut matches = active
-        .orders
-        .iter()
-        .filter(|order| order.client_order_index == client_order_index && order.nonce == nonce);
+    orders.retain(|order| {
+        order.client_order_index == client_order_index
+            && order.market_index == market_index
+            && order.owner_account_index == credential.account_index()
+    });
 
-    let Some(order) = matches.next() else {
+    if orders.is_empty() {
         return Ok(None);
-    };
+    }
 
+    orders.retain(|order| {
+        order.created_at > 0
+            && parse_optional_order_timestamp(order.created_at)
+                .is_ok_and(|created_at| created_at >= not_before)
+    });
     anyhow::ensure!(
-        matches.next().is_none(),
-        "ambiguous Lighter active-order lookup for client_order_index {client_order_index} and nonce {nonce}",
+        orders.len() == 1,
+        "{} Lighter orders with client_order_index {client_order_index} were created since its create",
+        orders.len(),
     );
 
-    let report =
-        parse_http_order_to_report(order, registry, account_id, clock.get_time_ns(), dispatch)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "failed to parse Lighter active order {} for acknowledged create",
-                    order.order_index,
-                )
-            })?;
-
-    let report = dispatch
-        .translate_order_cloid(report)
-        .with_client_order_id(client_order_id);
-    Ok(Some(dispatch.preserve_pending_order_status(report)))
+    Ok(orders.pop())
 }
 
 pub(crate) struct OrderReportLookup {
@@ -4801,7 +4821,6 @@ mod tests {
     #[rstest]
     #[case::submitted(OrderStatus::Submitted)]
     #[case::pending_update(OrderStatus::PendingUpdate)]
-    #[case::pending_cancel(OrderStatus::PendingCancel)]
     #[case::accepted(OrderStatus::Accepted)]
     #[case::triggered(OrderStatus::Triggered)]
     #[case::partially_filled(OrderStatus::PartiallyFilled)]
@@ -4830,9 +4849,11 @@ mod tests {
     }
 
     #[rstest]
-    fn seed_accepted_from_report_skips_rejected_report() {
+    #[case::rejected(OrderStatus::Rejected)]
+    #[case::pending_cancel(OrderStatus::PendingCancel)]
+    fn seed_accepted_from_report_skips_status_without_acceptance(#[case] status: OrderStatus) {
         let state = WsDispatchState::new();
-        let cid = cloid("REPORT-REJECTED");
+        let cid = cloid("REPORT-NOT-ACCEPTED");
         state.register_order_identity(
             cid,
             OrderIdentity::new(
@@ -4845,7 +4866,7 @@ mod tests {
         );
 
         let mut report = stub_open_order_status_report(cid.as_str());
-        report.order_status = OrderStatus::Rejected;
+        report.order_status = status;
         state.seed_accepted_from_report(&report);
 
         assert!(!state.accepted_was_emitted(&cid));
