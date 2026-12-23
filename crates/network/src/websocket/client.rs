@@ -197,14 +197,6 @@ struct ConnectionRateLimit {
     keys: Arc<[Ustr]>,
 }
 
-impl ConnectionRateLimit {
-    async fn await_connections(&self, count: usize) {
-        for _ in 0..count {
-            self.limiter.await_keys_ready(Some(&self.keys)).await;
-        }
-    }
-}
-
 #[derive(Default)]
 struct ConnectOptions {
     retry_policy: Option<InitialConnectRetryPolicy>,
@@ -422,7 +414,8 @@ impl WebSocketClientInner {
                 await_initial_connect_attempt(cancellation_token, async {
                     if let Some(rate_limit) = connection_rate_limit {
                         rate_limit
-                            .await_connections(connection_count(fastest))
+                            .limiter
+                            .await_keys_ready(Some(&rate_limit.keys))
                             .await;
                     }
 
@@ -434,6 +427,7 @@ impl WebSocketClientInner {
                         connect_timeout,
                         "connection",
                         fastest,
+                        connection_rate_limit.as_ref(),
                     )
                     .await
                 })
@@ -605,6 +599,9 @@ impl WebSocketClientInner {
     }
 
     /// Opens one connection, or keeps the fastest of several when a policy is given.
+    ///
+    /// The caller holds the permit of one connection. Each further candidate waits for its own
+    /// before it dials, so the connections reach the venue at the rate that the limiter allows.
     async fn establish(
         config: &WebSocketConfig,
         headers: &[(String, String)],
@@ -612,8 +609,18 @@ impl WebSocketClientInner {
         timeout: Duration,
         operation: &str,
         fastest: Option<FastestConnectionPolicy>,
+        rate_limit: Option<&ConnectionRateLimit>,
     ) -> Result<(MessageWriter, MessageReader), TransportError> {
-        let dial = || {
+        let dial = |candidate: usize| async move {
+            if candidate > 0
+                && let Some(rate_limit) = rate_limit
+            {
+                rate_limit
+                    .limiter
+                    .await_keys_ready(Some(&rate_limit.keys))
+                    .await;
+            }
+
             Self::connect_with_config(
                 config,
                 headers.to_vec(),
@@ -621,11 +628,12 @@ impl WebSocketClientInner {
                 timeout,
                 operation,
             )
+            .await
         };
 
         match fastest {
             Some(policy) => Box::pin(connect_fastest(&policy, dial)).await,
-            None => dial().await,
+            None => dial(0).await,
         }
     }
 
@@ -1136,10 +1144,6 @@ fn fastest_for_attempt(
     policy.filter(|policy| may_compare && policy.candidates.get() > 1)
 }
 
-fn connection_count(fastest: Option<FastestConnectionPolicy>) -> usize {
-    fastest.map_or(1, |policy| policy.candidates.get())
-}
-
 async fn await_initial_connect_attempt<F, T>(
     cancellation_token: &CancellationToken,
     attempt: F,
@@ -1517,7 +1521,8 @@ impl WebSocketClientInner {
 
         if let Some(rate_limit) = &self.connection_rate_limit {
             rate_limit
-                .await_connections(connection_count(fastest))
+                .limiter
+                .await_keys_ready(Some(&rate_limit.keys))
                 .await;
         }
 
@@ -1538,6 +1543,7 @@ impl WebSocketClientInner {
             self.connect_timeout,
             "reconnection",
             fastest,
+            self.connection_rate_limit.as_ref(),
         )
         .await?;
 
@@ -5681,7 +5687,7 @@ mod tests {
 #[cfg(not(all(feature = "simulation", madsim)))] // These tests drive real localhost sockets
 mod rust_tests {
     use std::{
-        num::{NonZeroU32, NonZeroUsize},
+        num::NonZeroUsize,
         pin::Pin,
         sync::{
             Arc, OnceLock,
@@ -6727,24 +6733,6 @@ mod rust_tests {
         assert_eq!(outcome, ReconnectOutcome::Reconnected);
         assert_eq!(accepted.load(Ordering::Relaxed), expected_connections);
         server.abort();
-    }
-
-    #[rstest]
-    #[tokio::test(start_paused = true)]
-    async fn test_each_candidate_takes_a_connection_permit() {
-        let key = Ustr::from("connection-attempt");
-        let quota = Quota::with_period(Duration::from_secs(1))
-            .unwrap()
-            .allow_burst(NonZeroU32::new(3).unwrap());
-        let rate_limit = ConnectionRateLimit {
-            limiter: Arc::new(RateLimiter::new_with_quota(None, vec![(key, quota)])),
-            keys: Arc::from([key]),
-        };
-
-        rate_limit.await_connections(3).await;
-        let next = rate_limit.await_connections(1);
-        tokio::pin!(next);
-        assert!(futures_util::poll!(&mut next).is_pending());
     }
 
     #[rstest]

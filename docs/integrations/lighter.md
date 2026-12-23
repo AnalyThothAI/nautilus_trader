@@ -1644,12 +1644,11 @@ Robinhood's dedicated rate-limit reference.
 | `/api/v1/orderBookOrders`              | 250 orders per side | Adapter aggregates these orders into L2 price levels.            |
 | `/api/v1/candles`                      | 500 rows            | Adapter caps REST bar pages at this venue maximum.               |
 | `/api/v1/fundings`                     | 750 rows            | Venue cap; adapter requests 100 rows per page.                   |
-| WebSocket connections                  | 255 / IP            | Venue limit.                                                     |
-| WebSocket subscriptions / connection   | 500                 | Venue limit.                                                     |
-| WebSocket subscriptions / IP           | 5,000               | Venue limit.                                                     |
-| WebSocket unique accounts / connection | 500                 | Venue limit.                                                     |
-| WebSocket unique accounts / IP         | 5,000               | Venue limit.                                                     |
-| WebSocket connections / minute         | 255                 | Venue limit.                                                     |
+| WebSocket connections                  | 50 / IP             | Venue limit of the default tier, which the adapter uses.         |
+| WebSocket handshakes                   | REST quota          | `GET /stream` weighs 90, or one request on the Standard limit.   |
+| WebSocket subscriptions / connection   | 1,000               | Venue limit.                                                     |
+| WebSocket subscriptions / IP           | 1,000               | Venue limit.                                                     |
+| WebSocket unique accounts / IP         | 200                 | Venue limit.                                                     |
 | WebSocket client messages / minute     | 200                 | Paces non-tx frames; heartbeat pings bypass it.                  |
 | WebSocket inflight messages            | 50 / IP             | Subscription gate allows 35 outstanding requests per connection. |
 | WebSocket `sendTxBatch` batch size     | 15 txs              | Adapter cap per request; larger commands split into batches.     |
@@ -1827,8 +1826,10 @@ WebSocket, keeps the one with the shortest round trip, and closes the others.
   waits at most 250 ms for the slower handshakes and at most 250 ms for the pings.
 - A retry after a failed attempt opens one connection, and so does a reconnect once three attempts
   fall within two minutes.
-- Pings are control frames, which carry no transaction. The venue counts each opened connection
-  against the per-minute limit of the IP address, which all clients on a host share.
+- Pings are control frames, which carry no transaction.
+- Each opened connection spends [REST quota](#transport-limits) of the IP address, which all clients
+  on a host share. The adapter does not pace this, so leave room for the sockets that can reconnect
+  within one minute.
 
 ### Second account connection
 

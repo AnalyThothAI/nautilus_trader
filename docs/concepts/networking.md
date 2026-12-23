@@ -278,9 +278,10 @@ different server, and the latency then differs for as long as the connection liv
 the first attempt of the initial connection and of each reconnect opens `candidates` connections,
 sends `pings` WebSocket pings on each, and keeps the one with the shortest round trip. Messages
 received during the measurement reach the handler in order. A retry opens one connection, and so does
-a reconnect once three attempts fall within two minutes. Each candidate takes its own permit from a
-connection rate limiter. Without the policy, or with one candidate, the client opens a single
-connection and sends no extra ping.
+a reconnect once three attempts fall within two minutes. Each candidate waits for its own permit from
+a connection rate limiter before it dials, and is left out when it is not open within `timeout` of
+the first one. Without the policy, or with one candidate, the client opens a single connection and
+sends no extra ping.
 
 ### Transport backends
 

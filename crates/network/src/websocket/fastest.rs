@@ -42,28 +42,29 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Halves = (MessageWriter, MessageReader);
 
-/// An open connection, what it received while it was measured, and its shortest round trip.
+/// An open connection and what it received while it was measured.
 struct Candidate {
     halves: Halves,
     received: VecDeque<Message>,
+    /// The shortest round trip, or `None` when a ping was not answered in time.
     round_trip: Option<Duration>,
 }
 
 /// Runs `dial` once for each candidate at the same time and returns the fastest connection.
 ///
-/// A candidate that fails or closes before it is measured is dropped. One that answers no ping in
-/// time ranks last, so a server that ignores pings still yields a connection. The first error is
-/// returned when every candidate fails.
+/// `dial` receives the number of the candidate, from zero. A candidate that fails or closes before
+/// it is measured is dropped. One that leaves a ping unanswered ranks last, so a server that ignores
+/// pings still yields a connection. The first error is returned when every candidate fails.
 pub(super) async fn connect_fastest<F, D>(
     policy: &FastestConnectionPolicy,
     dial: D,
 ) -> Result<Halves, TransportError>
 where
     F: Future<Output = Result<Halves, TransportError>>,
-    D: Fn() -> F,
+    D: Fn(usize) -> F,
 {
     let mut dials = (0..policy.candidates.get())
-        .map(|_| dial())
+        .map(dial)
         .collect::<FuturesUnordered<_>>();
     let mut open = Vec::with_capacity(policy.candidates.get());
     let mut first_error = None;
@@ -143,8 +144,9 @@ async fn measure(
     policy: &FastestConnectionPolicy,
 ) -> Result<Candidate, TransportError> {
     let mut received = VecDeque::new();
-    let mut round_trip = None;
     let pings = async {
+        let mut shortest = Duration::MAX;
+
         for sequence in 0..policy.pings.get() {
             let payload = Bytes::copy_from_slice(&sequence.to_be_bytes());
             let sent = Instant::now();
@@ -162,15 +164,15 @@ async fn measure(
                 }
             }
 
-            let elapsed = sent.elapsed();
-            round_trip = Some(round_trip.map_or(elapsed, |best: Duration| best.min(elapsed)));
+            shortest = shortest.min(sent.elapsed());
         }
-        Ok(())
+        Ok(shortest)
     };
 
-    if let Ok(result) = timeout(policy.timeout, pings).await {
-        result?;
-    }
+    let round_trip = match timeout(policy.timeout, pings).await {
+        Ok(shortest) => Some(shortest?),
+        Err(_) => None,
+    };
 
     Ok(Candidate {
         halves: (writer, reader),
@@ -242,6 +244,7 @@ impl Sink<Message> for Replayed {
 mod tests {
     use std::{
         num::{NonZeroU32, NonZeroUsize},
+        sync::Arc,
         time::Duration,
     };
 
@@ -260,9 +263,11 @@ mod tests {
             protocol::frame::{CloseFrame, coding::CloseCode},
         },
     };
+    use ustr::Ustr;
 
     use crate::{
         mode::ConnectionMode,
+        ratelimiter::{RateLimiter, quota::Quota},
         websocket::{
             FastestConnectionPolicy, InitialConnectRetryPolicy, TransportBackend, WebSocketClient,
             WebSocketConfig, channel_message_handler,
@@ -278,6 +283,8 @@ mod tests {
         Answer(u64),
         /// Completes the handshake and then reads nothing.
         Ignore,
+        /// Answers the first ping at once and then nothing.
+        Stall,
         /// Completes the handshake and closes, as a server does while it restarts.
         Restart,
         /// Closes before the handshake.
@@ -360,6 +367,12 @@ mod tests {
         let delay = match behavior {
             Behavior::Answer(delay) => Duration::from_millis(delay),
             Behavior::Ignore => {
+                std::future::pending::<()>().await;
+                return;
+            }
+            Behavior::Stall => {
+                _ = websocket.next().await;
+                _ = websocket.flush().await;
                 std::future::pending::<()>().await;
                 return;
             }
@@ -474,6 +487,7 @@ mod tests {
     #[case::restarting_server(vec![Behavior::Restart, Behavior::Answer(20)], "greeting 1")]
     #[case::refused(vec![Behavior::Refuse, Behavior::Answer(20)], "greeting 1")]
     #[case::no_pong_ranks_last(vec![Behavior::Ignore, Behavior::Answer(20)], "greeting 1")]
+    #[case::one_fast_pong_ranks_last(vec![Behavior::Stall, Behavior::Answer(20)], "greeting 1")]
     #[case::no_pong_at_all(vec![Behavior::Ignore, Behavior::Refuse], "greeting 0")]
     #[tokio::test]
     async fn test_candidate_that_cannot_be_measured(
@@ -511,6 +525,35 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case::one_permit(1)]
+    #[case::two_permits(2)]
+    #[tokio::test]
+    async fn test_candidates_without_a_connection_permit_are_left_out(#[case] permits: u32) {
+        let mut server = Server::start(vec![Behavior::Answer(1); 4]).await;
+        let (handler, _messages) = channel_message_handler();
+        let key = Ustr::from("connect");
+        let quota = Quota::with_period(Duration::from_secs(60))
+            .unwrap()
+            .allow_burst(NonZeroU32::new(permits).unwrap());
+        let limiter = RateLimiter::new_with_quota(None, vec![(key, quota)]);
+
+        let connect = WebSocketClient::builder()
+            .config(config(server.port, TransportBackend::default()))
+            .message_handler(handler)
+            .connection_rate_limiter(Arc::new(limiter))
+            .connection_rate_keys(Arc::from([key]))
+            .fastest_connection(policy(4))
+            .connect();
+        let client = timeout(LIMIT, connect).await.unwrap().unwrap();
+
+        assert_eq!(client.connection_mode(), ConnectionMode::Active);
+        server.accepted(permits as usize).await;
+        while let Ok(seen) = server.seen.try_recv() {
+            assert!(!matches!(seen, Seen::Accepted(_)), "{seen:?}");
+        }
     }
 
     #[rstest]

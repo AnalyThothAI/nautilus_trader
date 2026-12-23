@@ -461,15 +461,16 @@ pub struct InitialConnectRetryPolicy {
 /// The policy applies to the first attempt of the initial connection and of each reconnect. A retry
 /// opens one connection, and so does a reconnect once three attempts fall within two minutes, so an
 /// endpoint that refuses or drops connections is not asked for several at a time. Each candidate
-/// takes its own permit from a connection rate limiter.
+/// waits for its own permit from a connection rate limiter before it dials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastestConnectionPolicy {
     /// Connections opened at the same time. A value of 1 opens one connection without measuring it.
     pub candidates: NonZeroUsize,
-    /// Pings sent one after another on each connection. The shortest round trip counts.
+    /// Pings sent one after another on each connection. The shortest round trip counts, and a
+    /// connection that leaves one unanswered ranks last.
     pub pings: NonZeroUsize,
-    /// Maximum wait for the other handshakes after the first connection opens, and maximum time for
-    /// the pings that follow.
+    /// Maximum wait for the other connections after the first one opens, and maximum time for the
+    /// pings that follow.
     pub timeout: Duration,
 }
 
