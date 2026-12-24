@@ -4524,6 +4524,95 @@ async fn test_reconnect_applies_stop_loss_cancel_after_failed_resize() {
     client.disconnect().await.unwrap();
 }
 
+#[rstest]
+#[case::fill_first(true)]
+#[case::status_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partly_filled_ioc_closes_from_the_stream(#[case] fill_first: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut order = make_limit_order_with_flags("O-IOC-PART", TimeInForce::Ioc, false, false);
+    let cloid = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": [
+            {"filled": {"totalSz": "0.00004", "avgPx": "56730.0", "oid": 12345}},
+        ]}},
+    }));
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // The rows the venue streams, which lack `tif`
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let row = |status: &str, sz: &str| {
+        json!({
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "56730.0", "sz": sz, "oid": 12345,
+                "timestamp": ts_ms, "origSz": "0.0001", "cloid": cloid,
+            },
+            "status": status,
+            "statusTimestamp": ts_ms,
+        })
+    };
+    let mut fill = user_fill("BTC", 12345);
+    fill["px"] = json!("56730.0");
+    fill["sz"] = json!("0.00004");
+    fill["time"] = json!(ts_ms);
+    fill["cloid"] = cloid.clone();
+    let mut frames = [
+        json!({"channel": "user", "data": {"fills": [fill]}}),
+        order_updates_frame(&[row("open", "0.0001"), row("filled", "0.00006")]),
+    ];
+
+    if !fill_first {
+        frames.reverse();
+    }
+
+    for frame in frames {
+        state.stream_frames.send(frame).unwrap();
+    }
+
+    let events =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+    let [
+        OrderEventAny::Submitted(_),
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(_),
+        OrderEventAny::Canceled(_),
+    ] = events.as_slice()
+    else {
+        panic!("expected the fill, then the cancel of the remainder: {events:?}");
+    };
+
+    for event in events {
+        order.apply(event).unwrap();
+    }
+
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), Quantity::from("0.00004"));
+    assert_eq!(
+        client
+            .ws_dispatch_state()
+            .lookup_context(&order.client_order_id()),
+        None
+    );
+
+    client.disconnect().await.unwrap();
+}
+
 // History rows of a cancel-replace modify: the replacement leg open and the old leg canceled
 fn replaced_order_legs(
     client_order_id: ClientOrderId,

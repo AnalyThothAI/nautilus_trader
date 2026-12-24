@@ -105,7 +105,7 @@ use crate::{
         client::{HyperliquidWebSocketClient, PostRequestError},
         dispatch::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
-            dispatch_order_fill, promote_replacement_from_query, venue_oid,
+            dispatch_order_fill, has_canceled_remainder, promote_replacement_from_query, venue_oid,
         },
     },
 };
@@ -5176,13 +5176,16 @@ fn handle_execution_report(
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
         ExecutionReport::Order(order_report) => {
-            let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
+            let remainder_canceled = has_canceled_remainder(&order_report);
+            let is_filled_marker =
+                order_report.order_status == OrderStatus::Filled && !remainder_canceled;
             let is_terminal = order_report.order_status.is_closed();
             let client_order_id = order_report.client_order_id;
 
             let skip_terminal = match (order_report.order_status, order_report.filled_qty.is_zero())
             {
                 (OrderStatus::Canceled, _) | (OrderStatus::Rejected, false) => true,
+                (OrderStatus::Filled, _) => remainder_canceled,
                 (OrderStatus::Rejected, true) => {
                     !client_order_id.is_some_and(|id| dispatch_state.submission_pending(&id))
                 }
@@ -8057,6 +8060,79 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(_))
         ));
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for("O-HER-FILL")), None);
+    }
+
+    #[rstest]
+    #[case::marker_before_fills(0)]
+    #[case::marker_between_fills(1)]
+    #[case::marker_after_fills(2)]
+    fn test_handle_execution_report_partly_filled_marker_cancels_remainder(
+        #[case] fills_before_marker: usize,
+    ) {
+        // The venue marks a partly filled IOC order `filled` and reports its cancel nowhere else
+        let ws_client = make_ws_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
+        let cid = ClientOrderId::from("O-IOC-PART");
+        let cloid = cloid_for(cid.as_str());
+        state.register_context(test_context(cid));
+        ws_client.cache_cloid_mapping(cloid, cid);
+
+        let mut deliver = |report| {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws_client,
+                &make_http_client(),
+                &mut pending_cloids,
+                UnixNanos::default(),
+            )
+        };
+        let mut reports: Vec<_> = [("1", "0.00002"), ("2", "0.00003")]
+            .into_iter()
+            .map(|(trade_id, size)| {
+                ExecutionReport::Fill(make_fill_report_with_qty(
+                    Some(cid.as_str()),
+                    "111",
+                    trade_id,
+                    Quantity::from(size),
+                ))
+            })
+            .collect();
+        let mut marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
+        marker.filled_qty = Quantity::from("0.00005");
+        reports.insert(fills_before_marker, ExecutionReport::Order(marker));
+
+        for report in reports {
+            deliver(report);
+        }
+
+        let released = futures_util::FutureExt::now_or_never(state.recv_released_cancels())
+            .unwrap_or_default();
+        assert_eq!(released.len(), usize::from(fills_before_marker < 2));
+
+        for report in released {
+            deliver(ExecutionReport::Order(report));
+        }
+
+        let events = drain_events(&mut rx);
+        let [
+            ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+            ExecutionEvent::Order(OrderEventAny::Filled(first)),
+            ExecutionEvent::Order(OrderEventAny::Filled(second)),
+            ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
+        ] = events.as_slice()
+        else {
+            panic!("expected both fills, then the cancel: {events:?}");
+        };
+        assert_eq!(first.last_qty, Quantity::from("0.00002"));
+        assert_eq!(second.last_qty, Quantity::from("0.00003"));
+        assert_eq!(canceled.client_order_id, cid);
+        assert_eq!(canceled.venue_order_id, Some(VenueOrderId::from("111")));
+        assert_eq!(state.lookup_context(&cid), None);
+        assert_eq!(ws_client.get_cloid_mapping(&cloid), None);
     }
 
     #[rstest]
