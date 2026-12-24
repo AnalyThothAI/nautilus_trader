@@ -25,6 +25,7 @@ pub mod post;
 pub(crate) mod book;
 pub(crate) mod trades;
 
+mod heartbeat;
 mod l2;
 mod rate_limits;
 

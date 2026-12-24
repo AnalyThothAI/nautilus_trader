@@ -17,6 +17,7 @@
 
 use std::{
     net::SocketAddr,
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -58,6 +59,9 @@ const TEST_PING_PAYLOAD: &[u8] = b"test-server-ping";
 #[derive(Clone)]
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
+    opened: Arc<AtomicUsize>,
+    slow_connection: Option<usize>, // answers every other ping frame 80 ms late
+    subscribed_on: Arc<tokio::sync::Mutex<Vec<usize>>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<(String, Value)>>>, // (type, full subscription data)
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>, // (type, success)
@@ -74,6 +78,9 @@ impl Default for TestServerState {
     fn default() -> Self {
         Self {
             connection_count: Arc::new(tokio::sync::Mutex::new(0)),
+            opened: Arc::new(AtomicUsize::new(0)),
+            slow_connection: None,
+            subscribed_on: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             unsubscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             subscription_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -148,6 +155,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
         let mut count = state.connection_count.lock().await;
         *count += 1;
     }
+    let number = state.opened.fetch_add(1, Ordering::Relaxed);
+    let mut answer_late = false;
 
     if state.send_initial_ping.load(Ordering::Relaxed)
         && socket
@@ -193,6 +202,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     .unwrap_or("unknown");
 
                                 let should_fail = state.pop_fail_subscription(sub_type).await;
+                                state.subscribed_on.lock().await.push(number);
 
                                 if !should_fail {
                                     let mut subs = state.subscriptions.lock().await;
@@ -299,6 +309,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
             }
             Message::Ping(payload) => {
                 state.ping_count.fetch_add(1, Ordering::Relaxed);
+
+                if state.slow_connection == Some(number) {
+                    if answer_late {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    answer_late = !answer_late;
+                }
 
                 if socket.send(Message::Pong(payload)).await.is_err() {
                     break;
@@ -1163,6 +1180,86 @@ async fn test_multiple_subscriptions() {
     );
 
     client.disconnect().await.expect("close failed");
+}
+
+#[rstest]
+#[case::default(None)]
+#[case::one(Some(1))]
+#[tokio::test]
+async fn test_one_connection_is_not_measured(#[case] candidates: Option<usize>) {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let mut client = connect_client(&format!("ws://{addr}/ws"), None).await;
+    if let Some(candidates) = candidates {
+        client = client.with_connection_candidates(NonZeroUsize::new(candidates).unwrap());
+    }
+
+    client.connect().await.expect("connect failed");
+    wait_for_connection_count(&state, 1, Duration::from_secs(5)).await;
+    client.disconnect().await.expect("close failed");
+
+    assert_eq!(state.opened.load(Ordering::Relaxed), 1);
+    assert_eq!(state.ping_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_connection_candidates_leave_one_that_answers_in_time() {
+    let state = Arc::new(TestServerState {
+        slow_connection: Some(0),
+        ..Default::default()
+    });
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+    let mut client = connect_client(&ws_url, None)
+        .await
+        .with_connection_candidates(NonZeroUsize::new(3).unwrap());
+
+    client.connect().await.expect("connect failed");
+    client
+        .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+        .await
+        .expect("subscribe failed");
+    wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty()).await;
+    wait_for_connection_count(&state, 1, Duration::from_secs(5)).await;
+
+    assert_eq!(state.opened.load(Ordering::Relaxed), 3);
+    assert_eq!(state.ping_count.load(Ordering::Relaxed), 60);
+    let subscribed_on = state.subscribed_on.lock().await.clone();
+    assert!(matches!(subscribed_on[..], [1 | 2]), "{subscribed_on:?}");
+
+    client.disconnect().await.expect("close failed");
+    wait_for_connection_count(&state, 0, Duration::from_secs(5)).await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_connection_candidates_stay_within_the_venue_limit() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+    let mut first = connect_client(&ws_url, None)
+        .await
+        .with_connection_candidates(NonZeroUsize::new(5).unwrap());
+    let mut second = connect_client(&ws_url, None)
+        .await
+        .with_connection_candidates(NonZeroUsize::new(6).unwrap());
+
+    // One connection is open, but a reconnect may open five again
+    first.connect().await.expect("connect failed");
+    let error = second
+        .connect()
+        .await
+        .expect_err("only five slots are left");
+    assert_eq!(
+        error.to_string(),
+        "Hyperliquid allows at most 10 WebSocket connections per route",
+    );
+    assert_eq!(state.opened.load(Ordering::Relaxed), 5);
+
+    first.disconnect().await.expect("close failed");
+    second.connect().await.expect("connect failed");
+    second.disconnect().await.expect("close failed");
 }
 
 #[rstest]

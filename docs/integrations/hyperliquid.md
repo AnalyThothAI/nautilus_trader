@@ -1860,6 +1860,27 @@ Live data and execution clients publish `SocketStateChanged` on `hyperliquid-dat
 `hyperliquid-user-streams`. Both endpoints register a reconnect handle, so `reconnect_socket` can
 target them without cycling the containing client.
 
+### Connection choice
+
+A connection reaches one of several venue servers and keeps it until it closes. The servers have the
+same shortest round trip and differ in how many requests they answer late. Set
+`ws_connection_candidates` above 1 on a data or execution client to open that many connections each
+time its socket connects or reconnects. The client sends 20 WebSocket pings on each, 100 ms apart,
+keeps the one with the shortest mean round trip, and closes the others.
+
+- The clients of one process reserve all their candidates of the venue's
+  [ten connections](#enforced-limits), because each may reconnect at any time. A data and an execution
+  client can open five each. Other processes on the same IP address are not counted.
+- The choice adds two seconds to a connect or reconnect. The client waits at most one more second for
+  slower handshakes and one for missing answers.
+- A retry after a failed attempt opens one connection, and so does a reconnect once three attempts
+  fall within two minutes.
+- Pings are control frames, which carry no order.
+
+Every 20 heartbeats, about ten minutes, each client logs their fastest and mean round trip and how
+many were over 20 ms later than the fastest. This shows whether the server of a running connection
+still answers in time.
+
 ### Execution recovery after reconnect
 
 Resubscribing to `orderUpdates` and `userEvents` provides no snapshot, so the stream never delivers outage
@@ -2123,14 +2144,14 @@ origin, and proxy route match.
 | ----------------- | -----------: | ---------------------------------------------------------------- |
 | Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
-| Connections       |           10 | Simultaneous connections.                                        |
+| Connections       |           10 | Simultaneous connections, each client counted by its candidates. |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
 | Subscriptions     |        1,000 | Active and pending subscriptions.                                |
 | Unique users      |           10 | User-specific subscriptions; addresses match case-insensitively. |
 
 #### Reconnects and releases
 
-Automatic reconnects retain the logical connection slot and active subscription reservations.
+Automatic reconnects retain the logical connection slots and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
 or terminal handler exit releases the corresponding subscription reservations.
 
@@ -2196,6 +2217,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `stale_stream_max_targeted_resubscribes` | `3`       | Depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                            |
 | `book_snapshot_timeout_secs`             | `10`      | Initial, reconnect, and recovery snapshot wait in seconds; `0` disables deadlines.                   |
 | `book_feed`                              | `l2Book`  | Fixed book source: documented `l2Book` snapshots or the web application's compact `l2` feed.         |
+| `ws_connection_candidates`               | `1`       | Connections opened each time; the fastest is kept. See [connection choice](#connection-choice).      |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
@@ -2231,6 +2253,7 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
+| `ws_connection_candidates`      | `1`               | Connections opened each time the socket connects; the fastest is kept. See [connection choice](#connection-choice).                        |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |
 | `transport_backend`             | `Sockudo`         | WebSocket transport backend.                                                                                                               |
 

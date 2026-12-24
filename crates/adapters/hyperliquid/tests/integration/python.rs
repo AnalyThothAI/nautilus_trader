@@ -189,6 +189,39 @@ fn test_hyperliquid_book_feed_python_configuration() {
 }
 
 #[rstest]
+#[case::default(None, 1)]
+#[case::several(Some(4), 4)]
+fn test_hyperliquid_connection_candidates(
+    #[case] candidates: Option<usize>,
+    #[case] expected: usize,
+    #[values("HyperliquidDataClientConfig", "HyperliquidExecutionClientConfig")] config: &str,
+) {
+    Python::initialize();
+
+    Python::attach(|py| {
+        let module = register_hyperliquid_python_module(py);
+        let kwargs = PyDict::new(py);
+        kwargs
+            .set_item("ws_connection_candidates", candidates)
+            .unwrap();
+        let config = module
+            .getattr(config)
+            .unwrap()
+            .call((), Some(&kwargs))
+            .unwrap();
+
+        assert_eq!(
+            config
+                .getattr("ws_connection_candidates")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            expected
+        );
+    });
+}
+
+#[rstest]
 fn test_hyperliquid_data_config_accepts_instrument_provider() {
     Python::initialize();
 

@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
+    num::NonZeroUsize,
     str::FromStr,
     sync::{
         Arc,
@@ -54,8 +55,8 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        AuthTracker, FastestConnectionPolicy, SubscriptionState, TransportBackend, WebSocketClient,
+        WebSocketConfig, channel_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -109,6 +110,12 @@ use crate::{
 };
 
 const RESPONSE_STATUS_ERR: &str = "err";
+
+/// Two seconds of pings. The servers have the same shortest round trip and differ in how many
+/// requests they answer late, which takes several pings to see.
+const CANDIDATE_PINGS: NonZeroUsize = NonZeroUsize::new(20).unwrap();
+const CANDIDATE_PING_INTERVAL: Duration = Duration::from_millis(100);
+const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 static NEXT_WEBSOCKET_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -165,6 +172,7 @@ pub struct HyperliquidWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    connection_candidates: NonZeroUsize,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -201,6 +209,7 @@ impl Clone for HyperliquidWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            connection_candidates: self.connection_candidates,
         }
     }
 }
@@ -278,6 +287,7 @@ impl HyperliquidWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            connection_candidates: NonZeroUsize::MIN,
         }
     }
 
@@ -292,6 +302,13 @@ impl HyperliquidWebSocketClient {
     #[must_use]
     pub(crate) fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
+        self
+    }
+
+    /// Configures how many connections each connect or reconnect opens. The fastest is kept.
+    #[must_use]
+    pub fn with_connection_candidates(mut self, candidates: NonZeroUsize) -> Self {
+        self.connection_candidates = candidates;
         self
     }
 
@@ -313,8 +330,10 @@ impl HyperliquidWebSocketClient {
         }
 
         if self.connection_permit.lock().is_none() {
+            // A reconnect opens the candidates again, so their slots stay reserved
+            let slots = u32::try_from(self.connection_candidates.get()).unwrap_or(u32::MAX);
             let permit = Arc::clone(&self.rate_limits.connection_slots)
-                .try_acquire_owned()
+                .try_acquire_many_owned(slots)
                 .map_err(|_| {
                     anyhow::anyhow!(
                         "Hyperliquid allows at most {} WebSocket connections per route",
@@ -360,6 +379,12 @@ impl HyperliquidWebSocketClient {
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
+            .fastest_connection(FastestConnectionPolicy {
+                candidates: self.connection_candidates,
+                pings: CANDIDATE_PINGS,
+                ping_interval: Some(CANDIDATE_PING_INTERVAL),
+                timeout: CANDIDATE_TIMEOUT,
+            })
             .maybe_state_sink(
                 self.socket_control
                     .as_ref()

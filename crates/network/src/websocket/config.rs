@@ -458,6 +458,9 @@ pub struct InitialConnectRetryPolicy {
 /// balancer may hand each to a different server or path. The round trip of a WebSocket ping shows
 /// the difference before any application message is sent. Ping frames carry no application data.
 ///
+/// A server can be farther away, which every ping shows, or answer some requests late, which only
+/// the mean over several pings shows. `ping_interval` selects what is compared.
+///
 /// The policy applies to the first attempt of the initial connection and of each reconnect. A retry
 /// opens one connection, and so does a reconnect once three attempts fall within two minutes, so an
 /// endpoint that refuses or drops connections is not asked for several at a time. Each candidate
@@ -466,11 +469,16 @@ pub struct InitialConnectRetryPolicy {
 pub struct FastestConnectionPolicy {
     /// Connections opened at the same time. A value of 1 opens one connection without measuring it.
     pub candidates: NonZeroUsize,
-    /// Pings sent one after another on each connection. The shortest round trip counts, and a
-    /// connection that leaves one unanswered ranks last.
+    /// Pings sent on each connection. One that leaves a ping unanswered ranks last.
     pub pings: NonZeroUsize,
-    /// Maximum wait for the other connections after the first one opens, and maximum time for the
-    /// pings that follow.
+    /// Time from one ping to the next.
+    ///
+    /// With `None` each ping waits for the answer to the one before, and the shortest round trip
+    /// counts. With an interval the pings go out at that pace whether or not the earlier ones are
+    /// answered, and the mean round trip counts.
+    pub ping_interval: Option<Duration>,
+    /// Maximum wait for the other connections after the first one opens. Also the maximum time for
+    /// the pings that follow, which starts with the last ping when `ping_interval` is set.
     pub timeout: Duration,
 }
 
