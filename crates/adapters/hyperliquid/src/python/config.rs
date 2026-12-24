@@ -167,6 +167,7 @@ impl HyperliquidExecutionClientConfig {
         scheduled_cancel_timeout_secs = None,
         product_types = None,
         ws_connection_candidates = None,
+        void_unanswered_orders = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -191,6 +192,7 @@ impl HyperliquidExecutionClientConfig {
         scheduled_cancel_timeout_secs: Option<u64>,
         product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
         ws_connection_candidates: Option<NonZeroUsize>,
+        void_unanswered_orders: Option<bool>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -220,6 +222,8 @@ impl HyperliquidExecutionClientConfig {
             product_types: product_types.unwrap_or(defaults.product_types),
             ws_connection_candidates: ws_connection_candidates
                 .unwrap_or(defaults.ws_connection_candidates),
+            void_unanswered_orders: void_unanswered_orders
+                .unwrap_or(defaults.void_unanswered_orders),
         }
     }
 

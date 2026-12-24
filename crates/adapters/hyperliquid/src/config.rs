@@ -310,6 +310,15 @@ pub struct HyperliquidExecutionClientConfig {
     /// address, so every client reserves this many of them. A value of 1 opens a single connection.
     #[builder(default = NonZeroUsize::MIN)]
     pub ws_connection_candidates: NonZeroUsize,
+    /// If true, `QueryOrder` settles an order that never reached the venue, such as one sent on a
+    /// connection that had just died.
+    ///
+    /// When the venue neither answered nor knows the order, the client sends a `noop` with the
+    /// order's nonce. The venue processes a nonce once, so an accepted `noop` proves that the
+    /// order never executed and never will, and the client rejects it. When false, such an order
+    /// stays submitted.
+    #[builder(default)]
+    pub void_unanswered_orders: bool,
 }
 
 #[cfg(feature = "python")]
@@ -333,6 +342,7 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidExecutionClientConfig {
     transport_backend: TransportBackend,
     scheduled_cancel_timeout_secs: Option<u64>,
     ws_connection_candidates: NonZeroUsize,
+    void_unanswered_orders: bool,
 });
 
 impl Default for HyperliquidExecutionClientConfig {

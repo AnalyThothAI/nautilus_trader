@@ -126,6 +126,12 @@ struct TestServerState {
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     last_exchange_action: Arc<tokio::sync::Mutex<Option<Value>>>,
+    /// WebSocket post messages received, oldest first.
+    ws_posts: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    /// Leaves the next WebSocket post unanswered and its nonce unused.
+    drop_next_ws_post: Arc<std::sync::atomic::AtomicBool>,
+    /// Nonces of the processed WebSocket posts. The venue processes a nonce once.
+    used_nonces: Arc<tokio::sync::Mutex<AHashSet<u64>>>,
     scheduled_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     reject_next_order: Arc<std::sync::atomic::AtomicBool>,
     /// Returns a `status="ok"` envelope whose inner `statuses[0]` carries a
@@ -205,6 +211,9 @@ impl Default for TestServerState {
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             last_exchange_action: Arc::new(tokio::sync::Mutex::new(None)),
+            ws_posts: Arc::default(),
+            drop_next_ws_post: Arc::default(),
+            used_nonces: Arc::default(),
             scheduled_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reject_next_order: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inner_order_error_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -809,11 +818,8 @@ async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerS
 
 async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload: &Value) -> bool {
     let id = payload.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-    let Some(action) = payload
-        .get("request")
-        .and_then(|v| v.get("payload"))
-        .and_then(|v| v.get("action"))
-    else {
+    let request = payload.get("request").and_then(|v| v.get("payload"));
+    let Some(action) = request.and_then(|v| v.get("action")) else {
         let response = json!({
             "channel": "post",
             "data": {
@@ -842,6 +848,18 @@ async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload
     }
 
     *state.last_exchange_action.lock().await = Some(action.clone());
+    state.ws_posts.lock().await.push(payload.clone());
+
+    if state.drop_next_ws_post.swap(false, Ordering::Relaxed) {
+        return true;
+    }
+
+    if let Some(nonce) = request.and_then(|v| v["nonce"].as_u64())
+        && !state.used_nonces.lock().await.insert(nonce)
+    {
+        let response = json!({"status": "err", "response": format!("Invalid nonce: {nonce}")});
+        return send_ws_post_action_response(socket, id, response).await;
+    }
 
     if state.fail_next_exchange.swap(false, Ordering::Relaxed) {
         return send_ws_post_error_response(socket, id, "503 Service Unavailable").await;
@@ -949,6 +967,7 @@ async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload
                 "data": {}
             }
         }),
+        Some("noop") => json!({"status": "ok", "response": {"type": "default"}}),
         _ => json!({
             "status": "err",
             "response": {
@@ -4857,6 +4876,31 @@ async fn recv_order_events_until(
     })
     .await
     .expect("timed out waiting for recovered order events");
+
+    events
+}
+
+async fn first_ws_post(state: &TestServerState) -> Value {
+    wait_until_async(
+        || async { !state.ws_posts.lock().await.is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    state.ws_posts.lock().await[0].clone()
+}
+
+async fn drain_order_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    timeout: Duration,
+) -> Vec<OrderEventAny> {
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if let ExecutionEvent::Order(event) = event {
+            events.push(event);
+        }
+    }
 
     events
 }
@@ -8981,6 +9025,141 @@ async fn test_query_order_without_oid_queries_status_by_cloid(
     assert_eq!(status_requests[0]["oid"], json!(cloid));
     drop(requests);
 
+    client.disconnect().await.unwrap();
+}
+
+// A client that lost the post of its next orders. The venue knows no order.
+async fn lost_post_client(
+    void_unanswered_orders: bool,
+) -> (
+    TestServerState,
+    HyperliquidExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.order_status_response.lock().await = Some(json!({"status": "unknownOid"}));
+    state.drop_next_ws_post.store(true, Ordering::Relaxed);
+    let mut config = create_test_exec_config(start_mock_server(state.clone()).await);
+    config.void_unanswered_orders = void_unanswered_orders;
+    let (mut client, rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    (state, client, rx, cache)
+}
+
+// Waits for the lost post and returns its nonce, with the orders submitted in the cache
+async fn await_lost_post(
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    order_count: usize,
+) -> u64 {
+    for _ in 0..order_count {
+        let events =
+            recv_order_events_until(rx, |event| matches!(event, OrderEventAny::Submitted(_))).await;
+        cache.borrow_mut().update_order(&events[0]).unwrap();
+    }
+
+    let post = first_ws_post(state).await;
+    let request = &post["request"]["payload"];
+    assert_eq!(request["action"]["type"], "order");
+    request["nonce"].as_u64().unwrap()
+}
+
+// Every post after the lost one must be a `noop` under its nonce
+async fn assert_noops(state: &TestServerState, nonce: u64, expected_count: usize) {
+    let posts = state.ws_posts.lock().await;
+    assert_eq!(posts.len(), 1 + expected_count);
+
+    for post in &posts[1..] {
+        let request = &post["request"]["payload"];
+        assert_eq!(request["action"], json!({"type": "noop"}));
+        assert_eq!(request["nonce"], nonce);
+    }
+}
+
+#[rstest]
+#[case::never_arrived(true, false, 1, true)]
+#[case::arrived(true, true, 2, false)]
+#[case::disabled(false, false, 0, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_voids_the_nonce_of_an_unanswered_order(
+    #[case] enabled: bool,
+    #[case] arrived: bool,
+    #[case] expected_noops: usize,
+    #[case] expected_rejection: bool,
+) {
+    let (state, mut client, mut rx, cache) = lost_post_client(enabled).await;
+    let order = make_limit_order("O-LOST");
+    let client_order_id = order.client_order_id();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+    let nonce = await_lost_post(&state, &mut rx, &cache, 1).await;
+
+    if arrived {
+        state.used_nonces.lock().await.insert(nonce);
+    }
+
+    for _ in 0..2 {
+        client
+            .query_order(make_query_order_cmd(client_order_id, None))
+            .unwrap();
+    }
+
+    let events = drain_order_events(&mut rx, Duration::from_millis(700)).await;
+
+    if expected_rejection {
+        let [OrderEventAny::Rejected(event)] = events.as_slice() else {
+            panic!("expected one rejection: {events:?}");
+        };
+        assert_eq!(event.client_order_id, client_order_id);
+        assert_eq!(event.reason.as_str(), "Order never reached the venue");
+        assert!(!event.due_post_only);
+    } else {
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    assert_noops(&state, nonce, expected_noops).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_voids_an_unanswered_batch_once() {
+    let (state, mut client, mut rx, cache) = lost_post_client(true).await;
+    let orders = [make_limit_order("O-LOST-1"), make_limit_order("O-LOST-2")];
+    let list = add_priority_order_list(&cache, &orders, Params::default());
+    client.submit_order_list(list).unwrap();
+    let nonce = await_lost_post(&state, &mut rx, &cache, orders.len()).await;
+
+    for order in &orders {
+        client
+            .query_order(make_query_order_cmd(order.client_order_id(), None))
+            .unwrap();
+    }
+
+    let events = drain_order_events(&mut rx, Duration::from_millis(700)).await;
+    let rejected: AHashSet<_> = events
+        .iter()
+        .map(|event| match event {
+            OrderEventAny::Rejected(event) => event.client_order_id,
+            event => panic!("expected rejections only: {event:?}"),
+        })
+        .collect();
+    assert_eq!(events.len(), orders.len());
+    assert_eq!(
+        rejected,
+        orders.iter().map(Order::client_order_id).collect()
+    );
+
+    assert_noops(&state, nonce, 1).await;
     client.disconnect().await.unwrap();
 }
 

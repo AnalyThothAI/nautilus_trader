@@ -72,7 +72,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ahash::AHashMap;
@@ -252,7 +255,20 @@ pub struct WsDispatchState {
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
+    // Posts that create orders and have no answer yet, by each order they create
+    unanswered_posts: DashMap<ClientOrderId, Arc<UnansweredPost>>,
     clearing: AtomicBool,
+}
+
+/// A post that creates orders and that the venue has not answered.
+#[derive(Debug)]
+pub(crate) struct UnansweredPost {
+    /// The nonce the post was signed under.
+    pub(crate) nonce: u64,
+    /// Whether the venue accepted a `noop` under this nonce, which it processes only once: the
+    /// post never executed and never will. Locked while such a `noop` is out, so that one settles
+    /// every order of the post.
+    pub(crate) void: tokio::sync::Mutex<bool>,
 }
 
 impl Default for WsDispatchState {
@@ -276,6 +292,7 @@ impl Default for WsDispatchState {
             pending_corrective: DashMap::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
+            unanswered_posts: DashMap::new(),
             clearing: AtomicBool::new(false),
         }
     }
@@ -332,6 +349,37 @@ impl WsDispatchState {
         self.pending_submission_rejections
             .remove(client_order_id)
             .map(|(_, report)| report)
+    }
+
+    /// Records the post that creates these orders until the venue answers it.
+    pub(crate) fn track_post(&self, client_order_ids: &[ClientOrderId], nonce: u64) {
+        let post = Arc::new(UnansweredPost {
+            nonce,
+            void: tokio::sync::Mutex::new(false),
+        });
+
+        for client_order_id in client_order_ids {
+            self.unanswered_posts
+                .insert(*client_order_id, Arc::clone(&post));
+        }
+    }
+
+    /// Forgets the post that creates these orders: its outcome is known.
+    pub(crate) fn clear_post(&self, client_order_ids: &[ClientOrderId]) {
+        for client_order_id in client_order_ids {
+            self.unanswered_posts.remove(client_order_id);
+        }
+    }
+
+    /// Returns the post that creates the order while the venue has not answered it.
+    #[must_use]
+    pub(crate) fn unanswered_post(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Option<Arc<UnansweredPost>> {
+        self.unanswered_posts
+            .get(client_order_id)
+            .map(|post| Arc::clone(&post))
     }
 
     /// Refreshes the tracked price for a modify ack when the new report
@@ -709,6 +757,7 @@ impl WsDispatchState {
             .lock()
             .remove(client_order_id);
         self.pending_rejections.lock().remove(client_order_id);
+        self.unanswered_posts.remove(client_order_id);
     }
 
     fn evict_if_full(&self, set: &DashSet<ClientOrderId>) {

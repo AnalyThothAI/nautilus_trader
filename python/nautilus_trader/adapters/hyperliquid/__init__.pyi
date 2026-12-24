@@ -172,6 +172,8 @@ class HyperliquidExecutionClientConfig:
     @property
     def ws_connection_candidates(self) -> int: ...
     @property
+    def void_unanswered_orders(self) -> bool: ...
+    @property
     def has_proxy_url(self) -> bool: ...
     def __new__(
         cls,
@@ -196,6 +198,7 @@ class HyperliquidExecutionClientConfig:
         scheduled_cancel_timeout_secs: int | None = None,
         product_types: typing.Sequence[HyperliquidProductType] | None = None,
         ws_connection_candidates: int | None = None,
+        void_unanswered_orders: bool | None = None,
     ) -> HyperliquidExecutionClientConfig: ...
 
 @typing.final
