@@ -176,11 +176,13 @@ impl HyperliquidDataClient {
             proxy_url,
             config.book_feed,
         );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
-            client_id,
-            Some(*HYPERLIQUID_VENUE),
-            DATA_STREAMS_ENDPOINT,
-        ));
+        let ws_client = ws_client
+            .with_socket_control(SocketControl::new(
+                client_id,
+                Some(*HYPERLIQUID_VENUE),
+                DATA_STREAMS_ENDPOINT,
+            ))
+            .with_connection_candidates(config.ws_connection_candidates);
         let mut stream_health_monitor = MarketDataStreamHealthMonitor::new(
             Duration::from_secs(config.stale_stream_receive_timeout_secs),
             Duration::from_secs(config.stale_stream_warning_cooldown_secs),

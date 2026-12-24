@@ -535,6 +535,7 @@ impl LighterWebSocketClient {
             .fastest_connection(FastestConnectionPolicy {
                 candidates: self.connection_candidates,
                 pings: CANDIDATE_PINGS,
+                ping_interval: None,
                 timeout: CANDIDATE_TIMEOUT,
             })
             .cancellation_token(cancellation_token.clone())

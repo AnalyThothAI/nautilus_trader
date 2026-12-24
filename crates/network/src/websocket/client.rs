@@ -6697,10 +6697,12 @@ mod rust_tests {
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicUsize::new(0));
         let server_accepted = Arc::clone(&accepted);
+
         let server = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 server_accepted.fetch_add(1, Ordering::Relaxed);
+
                 tokio::spawn(async move {
                     let mut websocket = accept_async(stream).await.unwrap();
                     while let Some(Ok(_)) = websocket.next().await {}
@@ -6718,6 +6720,7 @@ mod rust_tests {
         inner.fastest_connection = Some(FastestConnectionPolicy {
             candidates: NonZeroUsize::new(3).unwrap(),
             pings: NonZeroUsize::MIN,
+            ping_interval: None,
             timeout: Duration::from_secs(1),
         });
         inner.reconnect_attempt_count = cycle_attempts;

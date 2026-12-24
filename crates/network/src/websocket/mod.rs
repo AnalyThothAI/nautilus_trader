@@ -51,8 +51,9 @@
 //! # Choosing a connection
 //!
 //! An optional [`FastestConnectionPolicy`] opens several connections for the first attempt of the
-//! initial connection and of each reconnect, and keeps the one with the shortest Ping round trip.
-//! Messages read during the measurement are delivered before those still on the wire.
+//! initial connection and of each reconnect, and keeps the one with the shortest Ping round trip,
+//! or the shortest mean of several paced Pings. Messages read during the measurement are delivered
+//! before those still on the wire.
 //!
 //! # Reconnection and sends
 //!

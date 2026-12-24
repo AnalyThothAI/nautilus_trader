@@ -473,11 +473,13 @@ impl HyperliquidExecutionClient {
             config.transport_backend,
             proxy_url,
         );
-        ws_client = ws_client.with_socket_control(SocketControl::new(
-            core.client_id,
-            Some(*HYPERLIQUID_VENUE),
-            USER_STREAMS_ENDPOINT,
-        ));
+        ws_client = ws_client
+            .with_socket_control(SocketControl::new(
+                core.client_id,
+                Some(*HYPERLIQUID_VENUE),
+                USER_STREAMS_ENDPOINT,
+            ))
+            .with_connection_candidates(config.ws_connection_candidates);
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
         let clock = get_atomic_clock_realtime();

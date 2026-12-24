@@ -18,6 +18,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -33,7 +34,7 @@ use super::{
 use crate::{
     dst::{
         self,
-        time::{Instant, timeout},
+        time::{Instant, sleep_until, timeout},
     },
     transport::{BoxedWsTransport, Message, TransportError},
 };
@@ -46,7 +47,7 @@ type Halves = (MessageWriter, MessageReader);
 struct Candidate {
     halves: Halves,
     received: VecDeque<Message>,
-    /// The shortest round trip, or `None` when a ping was not answered in time.
+    /// The round trip that counts, or `None` when a ping was not answered in time.
     round_trip: Option<Duration>,
 }
 
@@ -120,13 +121,15 @@ where
         return Err(first_error.unwrap_or(TransportError::ConnectionClosed));
     };
     log::info!(
-        "Keeping the fastest of {} WebSocket connections, ping round trips (ms): {round_trips}",
+        "Keeping the fastest of {} WebSocket connections, {}ping round trips (ms): {round_trips}",
         policy.candidates,
+        policy.ping_interval.map_or("", |_| "mean "),
     );
 
     let slower = measured
         .map(|candidate| candidate.halves)
         .collect::<Vec<_>>();
+
     if !slower.is_empty() {
         dst::task::spawn(async move {
             join_all(slower.into_iter().map(|(mut writer, _reader)| async move {
@@ -144,41 +147,105 @@ async fn measure(
     policy: &FastestConnectionPolicy,
 ) -> Result<Candidate, TransportError> {
     let mut received = VecDeque::new();
-    let pings = async {
-        let mut shortest = Duration::MAX;
-
-        for sequence in 0..policy.pings.get() {
-            let payload = Bytes::copy_from_slice(&sequence.to_be_bytes());
-            let sent = Instant::now();
-            writer.send(Message::Ping(payload.clone())).await?;
-
-            loop {
-                match reader.next().await {
-                    Some(Ok(Message::Pong(echo))) if echo == payload => break,
-                    Some(Ok(Message::Close(frame))) => {
-                        return Err(TransportError::ClosedByPeer(frame));
-                    }
-                    Some(Ok(message)) => received.push_back(message),
-                    Some(Err(e)) => return Err(e),
-                    None => return Err(TransportError::ConnectionClosed),
-                }
-            }
-
-            shortest = shortest.min(sent.elapsed());
+    let halves = (&mut writer, &mut reader);
+    let round_trip = match policy.ping_interval {
+        None => {
+            let pings = shortest_round_trip(halves, &mut received, policy.pings);
+            timeout(policy.timeout, pings).await
         }
-        Ok(shortest)
-    };
-
-    let round_trip = match timeout(policy.timeout, pings).await {
-        Ok(shortest) => Some(shortest?),
-        Err(_) => None,
+        Some(interval) => {
+            let count = u32::try_from(policy.pings.get()).unwrap_or(u32::MAX);
+            let last_ping = interval.saturating_mul(count - 1);
+            let pings = mean_round_trip(halves, &mut received, count, interval);
+            timeout(last_ping.saturating_add(policy.timeout), pings).await
+        }
     };
 
     Ok(Candidate {
         halves: (writer, reader),
         received,
-        round_trip,
+        round_trip: round_trip.ok().transpose()?,
     })
+}
+
+/// Sends each ping after the answer to the one before.
+async fn shortest_round_trip(
+    (writer, reader): (&mut MessageWriter, &mut MessageReader),
+    received: &mut VecDeque<Message>,
+    pings: NonZeroUsize,
+) -> Result<Duration, TransportError> {
+    let mut shortest = Duration::MAX;
+
+    for sequence in 0..pings.get() {
+        let payload = Bytes::copy_from_slice(&sequence.to_be_bytes());
+        let sent = Instant::now();
+        writer.send(Message::Ping(payload.clone())).await?;
+
+        loop {
+            match next_message(reader).await? {
+                Message::Pong(echo) if echo == payload => break,
+                message => received.push_back(message),
+            }
+        }
+
+        shortest = shortest.min(sent.elapsed());
+    }
+
+    Ok(shortest)
+}
+
+/// Sends the pings at a fixed pace, so a late answer does not hold back the next ping.
+async fn mean_round_trip(
+    (writer, reader): (&mut MessageWriter, &mut MessageReader),
+    received: &mut VecDeque<Message>,
+    pings: u32,
+    interval: Duration,
+) -> Result<Duration, TransportError> {
+    let mut sequence = 0;
+    let mut next_ping = Instant::now();
+    let mut unanswered = VecDeque::new();
+    let mut total = Duration::ZERO;
+
+    while sequence < pings || !unanswered.is_empty() {
+        tokio::select! {
+            biased;
+            () = sleep_until(next_ping), if sequence < pings => {
+                let payload = Bytes::copy_from_slice(&sequence.to_be_bytes());
+                unanswered.push_back((payload.clone(), Instant::now()));
+                writer.send(Message::Ping(payload)).await?;
+                sequence += 1;
+                next_ping += interval;
+            }
+            message = next_message(reader) => {
+                let message = message?;
+                let answered = match &message {
+                    Message::Pong(echo) => unanswered.iter().position(|(payload, _)| payload == echo),
+                    _ => None,
+                };
+                let Some(latest) = answered else {
+                    received.push_back(message);
+                    continue;
+                };
+
+                // A server may answer only the latest of the pings it has read (RFC 6455, 5.5.3)
+                let now = Instant::now();
+                total += unanswered
+                    .drain(..=latest)
+                    .map(|(_, sent)| now - sent)
+                    .sum::<Duration>();
+            }
+        }
+    }
+
+    Ok(total / pings)
+}
+
+async fn next_message(reader: &mut MessageReader) -> Result<Message, TransportError> {
+    match reader.next().await {
+        Some(Ok(Message::Close(frame))) => Err(TransportError::ClosedByPeer(frame)),
+        Some(message) => message,
+        None => Err(TransportError::ConnectionClosed),
+    }
 }
 
 impl Candidate {
@@ -244,17 +311,19 @@ impl Sink<Message> for Replayed {
 mod tests {
     use std::{
         num::{NonZeroU32, NonZeroUsize},
+        pin::Pin,
         sync::Arc,
+        task::{Context, Poll},
         time::Duration,
     };
 
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::{Sink, SinkExt, Stream, StreamExt};
     use rstest::rstest;
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::mpsc,
         task::{self, JoinHandle},
-        time::{sleep, timeout},
+        time::{Instant, sleep, timeout},
     };
     use tokio_tungstenite::{
         accept_async,
@@ -265,9 +334,11 @@ mod tests {
     };
     use ustr::Ustr;
 
+    use super::measure;
     use crate::{
         mode::ConnectionMode,
         ratelimiter::{RateLimiter, quota::Quota},
+        transport::{BoxedWsTransport, Message, TransportError},
         websocket::{
             FastestConnectionPolicy, InitialConnectRetryPolicy, TransportBackend, WebSocketClient,
             WebSocketConfig, channel_message_handler,
@@ -281,6 +352,8 @@ mod tests {
     enum Behavior {
         /// Answers each ping after this many milliseconds.
         Answer(u64),
+        /// Answers every other ping after this many milliseconds and the rest at once.
+        LateAtTimes(u64),
         /// Completes the handshake and then reads nothing.
         Ignore,
         /// Answers the first ping at once and then nothing.
@@ -317,6 +390,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (seen_tx, seen) = mpsc::unbounded_channel();
+
             let task = task::spawn(async move {
                 for (number, behavior) in behaviors.into_iter().enumerate() {
                     let (stream, _) = listener.accept().await.unwrap();
@@ -364,8 +438,9 @@ mod tests {
             .send(WsMessage::text(format!("greeting {number}")))
             .await;
 
-        let delay = match behavior {
-            Behavior::Answer(delay) => Duration::from_millis(delay),
+        let mut delays = match behavior {
+            Behavior::Answer(delay) => [delay; 2],
+            Behavior::LateAtTimes(delay) => [0, delay],
             Behavior::Ignore => {
                 std::future::pending::<()>().await;
                 return;
@@ -384,14 +459,16 @@ mod tests {
                 _ = websocket.close(Some(frame)).await;
                 return;
             }
-        };
+        }
+        .map(Duration::from_millis);
 
         while let Some(Ok(message)) = websocket.next().await {
             match message {
                 // The library queues the pong and writes it on the next read
                 WsMessage::Ping(_) => {
                     _ = seen.send(Seen::Ping(number));
-                    sleep(delay).await;
+                    sleep(delays[0]).await;
+                    delays.reverse();
                 }
                 WsMessage::Text(text) if text.as_str() == "disconnect" => return,
                 WsMessage::Text(text) => _ = seen.send(Seen::Text(number, text.to_string())),
@@ -405,6 +482,7 @@ mod tests {
         FastestConnectionPolicy {
             candidates: NonZeroUsize::new(candidates).unwrap(),
             pings: NonZeroUsize::new(2).unwrap(),
+            ping_interval: None,
             timeout: Duration::from_millis(500),
         }
     }
@@ -510,6 +588,128 @@ mod tests {
     }
 
     #[rstest]
+    #[case::shortest_round_trip(None, "greeting 0")]
+    #[case::mean_round_trip(Some(Duration::from_millis(20)), "greeting 1")]
+    #[tokio::test]
+    async fn test_ping_interval_compares_the_mean(
+        #[case] ping_interval: Option<Duration>,
+        #[case] greeting: &str,
+    ) {
+        let server = Server::start(vec![Behavior::LateAtTimes(80), Behavior::Answer(15)]).await;
+        let (handler, mut messages) = channel_message_handler();
+
+        let _client = WebSocketClient::builder()
+            .config(config(server.port, TransportBackend::default()))
+            .message_handler(handler)
+            .fastest_connection(FastestConnectionPolicy {
+                pings: NonZeroUsize::new(4).unwrap(),
+                ping_interval,
+                ..policy(2)
+            })
+            .connect()
+            .await
+            .unwrap();
+
+        assert_eq!(next_text(&mut messages).await, greeting);
+    }
+
+    /// A connection to a server that a test plays itself, so that paused time makes round trips
+    /// exact.
+    struct Played {
+        written: mpsc::UnboundedSender<(Instant, Message)>,
+        incoming: mpsc::UnboundedReceiver<Message>,
+    }
+
+    impl Stream for Played {
+        type Item = Result<Message, TransportError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.incoming.poll_recv(cx).map(|message| message.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for Played {
+        type Error = TransportError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.written
+                .send((Instant::now(), item))
+                .map_err(|_| TransportError::ConnectionClosed)
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // The server takes the pings one after another and spends the given time on each. `None` leaves
+    // a ping to the answer of a later one.
+    #[rstest]
+    #[case::on_time([Some(10), Some(20), Some(30)], Some(20))]
+    #[case::late_answer_delays_the_next_ones([Some(250), Some(10), Some(10)], Some(160))]
+    #[case::one_answer_for_two_pings([None, Some(20), Some(10)], Some(50))]
+    #[case::last_answer_missing([Some(10), Some(10), None], None)]
+    #[tokio::test(start_paused = true)]
+    async fn test_mean_round_trip_of_paced_pings(
+        #[case] answers: [Option<u64>; 3],
+        #[case] expected_ms: Option<u64>,
+    ) {
+        let (written, mut pings) = mpsc::unbounded_channel();
+        let (outgoing, incoming) = mpsc::unbounded_channel();
+        let connection: BoxedWsTransport = Box::pin(Played { written, incoming });
+        let started = Instant::now();
+
+        let server = task::spawn(async move {
+            let mut sent_ms = Vec::new();
+
+            for answer in answers {
+                let (sent, Message::Ping(payload)) = pings.recv().await.unwrap() else {
+                    panic!("only pings are expected");
+                };
+                sent_ms.push((sent - started).as_millis());
+
+                if let Some(delay) = answer {
+                    sleep(Duration::from_millis(delay)).await;
+                    outgoing.send(Message::Pong(payload)).unwrap();
+                }
+            }
+            (sent_ms, outgoing)
+        });
+
+        let policy = FastestConnectionPolicy {
+            pings: NonZeroUsize::new(3).unwrap(),
+            ping_interval: Some(Duration::from_millis(100)),
+            ..policy(2)
+        };
+        let candidate = measure(connection.split(), &policy).await.unwrap();
+
+        assert_eq!(candidate.round_trip, expected_ms.map(Duration::from_millis));
+        assert!(candidate.received.is_empty());
+        let (sent_ms, _outgoing) = server.await.unwrap();
+        assert_eq!(sent_ms, [0, 100, 200]);
+        if expected_ms.is_none() {
+            assert_eq!(started.elapsed(), Duration::from_millis(700));
+        }
+    }
+
+    #[rstest]
     #[case::refused(Behavior::Refuse)]
     #[case::restarting(Behavior::Restart)]
     #[tokio::test]
@@ -612,6 +812,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(server.accepted(5).await, [0, 1, 2, 3, 4]);
+
         loop {
             let text = next_text(&mut messages).await;
             if text.starts_with("greeting") {
@@ -620,6 +821,7 @@ mod tests {
             }
         }
         sleep(Duration::from_millis(50)).await;
+
         while let Ok(seen) = server.seen.try_recv() {
             assert!(
                 !matches!(seen, Seen::Accepted(_) | Seen::Ping(4)),

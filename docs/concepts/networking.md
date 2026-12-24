@@ -283,6 +283,11 @@ a connection rate limiter before it dials, and is left out when it is not open w
 the first one. Without the policy, or with one candidate, the client opens a single connection and
 sends no extra ping.
 
+Each ping follows the answer to the one before, and the shortest round trip of a connection counts,
+which finds the nearest server. With `ping_interval` the pings go out at that pace whether or not the
+earlier ones are answered, and the mean counts, which also finds a server that answers part of its
+requests late.
+
 ### Transport backends
 
 The `WsTransport` abstraction normalizes text, binary, Ping, Pong, and Close frames together with
