@@ -448,16 +448,16 @@ when flat positions are omitted from the reports. See
 
 #### Unanswered orders
 
-An order sent on a connection that has just died gets no answer, and it stays submitted until the
+An order sent on a connection that has just died gets no answer, and it stays in flight until the
 stream or a lookup reports it. If it never reached the venue, nothing ever does.
 
 Set `void_unanswered_orders` on the execution client to settle such an order. When `QueryOrder` finds
-no match for an order that is still submitted and unanswered, the client sends a `noop` with the
-order's nonce. The venue processes a nonce once:
+no match for an unanswered order, with or without a pending cancel, the client sends a `noop` with
+the order's nonce. The venue processes a nonce once:
 
 - **Accepted**: The order never executed and never will. The client emits `OrderRejected` with the
   reason `Order never reached the venue`. One `noop` settles every order of the same request.
-- **Refused or unanswered**: The order may have executed. It stays submitted, and the next
+- **Refused or unanswered**: The order may have executed. It stays in flight, and the next
   `QueryOrder` tries again.
 
 #### Reduce-only fill quantity
