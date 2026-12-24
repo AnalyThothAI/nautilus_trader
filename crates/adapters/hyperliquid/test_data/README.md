@@ -55,6 +55,14 @@ The inputs retain decimal trailing zeros for limit orders, trigger orders, and f
 modifications. The vectors use nonce `1680000000000` and the deterministic key already used by the
 Rust signing tests. They are generated offline rather than captured from the venue.
 
+### Order priority fee serialization
+
+`order_priority_signing.json` contains synthetic JSON, named MessagePack, connection IDs, and
+signature vectors for order actions with a priority fee: one IOC, one reduce-only IOC, and a batch
+of two post-only orders. They are generated offline with `order_wires_to_order_action`,
+`action_hash`, and `sign_l1_action` from `hyperliquid-python-sdk` 0.24.1, and use the same nonce and
+key as `order_decimal_signing.json`.
+
 ## Capturing New Test Data
 
 ### HTTP Data

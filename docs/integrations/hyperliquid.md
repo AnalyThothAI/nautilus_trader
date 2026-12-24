@@ -1296,6 +1296,30 @@ Post-only orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that wo
 are rejected and emit `OrderRejected`.
 :::
 
+### Priority fees
+
+A [priority fee](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/priority-fees)
+makes Hyperliquid process an `IOC` order sooner and moves a new post-only order ahead in the queue at
+its price. The venue burns the fee in HYPE from the account's undelegated staking balance. Set the
+rate per submission with `priority_fee_bps` in `SubmitOrder.params` or `SubmitOrderList.params`, in
+basis points of notional. Without the parameter the adapter sends no priority fee.
+
+- **Value**: A number or a decimal string, positive, at most `10000` (100%), with at most four
+  decimal places.
+- **Orders**: Every order in the submission must be `IOC`, or every order must be `post_only` and
+  not `reduce_only`. Market orders count as `IOC`. Triggers, bracket orders, and HIP-4 outcomes
+  cannot carry a priority fee.
+- **Charge**: The venue charges `IOC` orders on their filled notional, and post-only orders on their
+  resting notional when they are placed, whether or not they fill later.
+
+An invalid value or an ineligible order emits `OrderDenied` for every order in the submission.
+The adapter never rounds the rate or drops the fee.
+
+:::warning
+Order responses, fills, and account updates do not report the priority fee, so commissions and
+account balances in Nautilus exclude it. Track it from the submitted rate and the filled notional.
+:::
+
 ### Order operations
 
 | Operation         | Perpetuals | Spot | Notes                                          |

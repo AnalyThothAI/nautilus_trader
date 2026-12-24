@@ -1,0 +1,203 @@
+{
+  "oracle": "hyperliquid-python-sdk 0.24.1, order_wires_to_order_action, action_hash and sign_l1_action",
+  "nonce": 1680000000000,
+  "cases": [
+    {
+      "name": "ioc",
+      "input": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.902",
+            "s": "7.51",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdef"
+          }
+        ],
+        "grouping": {
+          "p": 90000
+        }
+      },
+      "action": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.902",
+            "s": "7.51",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdef"
+          }
+        ],
+        "grouping": {
+          "p": 90000
+        }
+      },
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a161ce0001adcaa162c3a170a633392e393032a173a4372e3531a172c2a17481a56c696d697481a3746966a3496f63a163d92230783031323334353637383961626364656630313233343536373839616263646566a867726f7570696e6781a170ce00015f90",
+      "connection_id": "213cc6e114bd29499caf27328d9459231149bba07f9a2f5f427ef9a47a88db8c",
+      "mainnet_signature": {
+        "r": "0xafd893c11e38547ad9fc2aa23025ef52579a1346d092e33edecbb2a3b2eca744",
+        "s": "0x2210ec98585f70a1a9b2bb069762292e4b499d2468305fff9b651865f15832d0",
+        "v": 27
+      },
+      "testnet_signature": {
+        "r": "0x4b45416640df2de8b735d6cdfa88afdac91e96896335216caf9099cfa09b1e69",
+        "s": "0x4d5db3ada3fc8b27659e09f250b1ded475da58cfa0ac35046a73cb334d54b301",
+        "v": 27
+      }
+    },
+    {
+      "name": "reduce_only_ioc",
+      "input": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": false,
+            "p": "39.82",
+            "s": "7.51",
+            "r": true,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf0"
+          }
+        ],
+        "grouping": {
+          "p": 1200
+        }
+      },
+      "action": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": false,
+            "p": "39.82",
+            "s": "7.51",
+            "r": true,
+            "t": {
+              "limit": {
+                "tif": "Ioc"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf0"
+          }
+        ],
+        "grouping": {
+          "p": 1200
+        }
+      },
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a161ce0001adcaa162c2a170a533392e3832a173a4372e3531a172c3a17481a56c696d697481a3746966a3496f63a163d92230783031323334353637383961626364656630313233343536373839616263646630a867726f7570696e6781a170cd04b0",
+      "connection_id": "96b2a22460caf16f5740101ba66d7f74f8034f61a916abedafef476ae916f4ae",
+      "mainnet_signature": {
+        "r": "0x2bcd4a0309537a813d132e988222fb3ed34ea82190f9573ceb5c9f3b49b3303e",
+        "s": "0x7c6209463be3aa8b6f5e6f14a84201bc8949e88a84ceb502241d6cb344905165",
+        "v": 27
+      },
+      "testnet_signature": {
+        "r": "0x47a8c30ab0273a827e928ca0e86f3ec23d0c3d6f7d8a282eade842d1b2a36208",
+        "s": "0x57d23a6b8c2ca09d11385e3813552718eb0938aea97c774ec3dd79b21e1d8d3d",
+        "v": 28
+      }
+    },
+    {
+      "name": "post_only_batch",
+      "input": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.86",
+            "s": "7.52",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf1"
+          },
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.84",
+            "s": "7.53",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf2"
+          }
+        ],
+        "grouping": {
+          "p": 65
+        }
+      },
+      "action": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.86",
+            "s": "7.52",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf1"
+          },
+          {
+            "a": 110026,
+            "b": true,
+            "p": "39.84",
+            "s": "7.53",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x0123456789abcdef0123456789abcdf2"
+          }
+        ],
+        "grouping": {
+          "p": 65
+        }
+      },
+      "msgpack": "83a474797065a56f72646572a66f72646572739287a161ce0001adcaa162c3a170a533392e3836a173a4372e3532a172c2a17481a56c696d697481a3746966a3416c6fa163d9223078303132333435363738396162636465663031323334353637383961626364663187a161ce0001adcaa162c3a170a533392e3834a173a4372e3533a172c2a17481a56c696d697481a3746966a3416c6fa163d92230783031323334353637383961626364656630313233343536373839616263646632a867726f7570696e6781a17041",
+      "connection_id": "7a666e03af0aa8bdcc03981c3d4f6e82a945ea68b58b76a814193357e1fe7bef",
+      "mainnet_signature": {
+        "r": "0x61bfb83b02686a1103ab0470b4ccd1ae238636d1e2d1613486b28584229d0a2e",
+        "s": "0x534442f2aa638efc557d474d866d50d812a100c0d55a57bc93f117951c4d3180",
+        "v": 27
+      },
+      "testnet_signature": {
+        "r": "0x1e2effadebdd9ee6540d34ced0ffa85e02dad2cc0ec391c77f8a4ebc3537f931",
+        "s": "0x2de93fb7c53704c727c41192c59c545af6395aafcd5e86b1ff455f0c9ba84c54",
+        "v": 28
+      }
+    }
+  ]
+}

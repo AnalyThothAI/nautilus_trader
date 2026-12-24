@@ -221,10 +221,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::http::models::{
-        Cloid, HyperliquidExchangeAction, HyperliquidExchangeGrouping,
-        HyperliquidExchangeLimitParams, HyperliquidExchangeOrderKind,
-        HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTif,
+    use crate::{
+        common::testing::load_test_data,
+        http::models::{
+            Cloid, HyperliquidExchangeAction, HyperliquidExchangeGrouping,
+            HyperliquidExchangeLimitParams, HyperliquidExchangeOrderKind,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTif,
+        },
     };
 
     #[rstest]
@@ -345,16 +348,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case("limit")]
-    #[case("trigger")]
-    #[case("batch_modify")]
-    fn test_order_decimal_signing_matches_python_sdk(
+    #[case::limit("order_decimal_signing.json", "limit")]
+    #[case::trigger("order_decimal_signing.json", "trigger")]
+    #[case::batch_modify("order_decimal_signing.json", "batch_modify")]
+    #[case::priority_ioc("order_priority_signing.json", "ioc")]
+    #[case::priority_reduce_only_ioc("order_priority_signing.json", "reduce_only_ioc")]
+    #[case::priority_post_only_batch("order_priority_signing.json", "post_only_batch")]
+    fn test_order_signing_matches_python_sdk(
+        #[case] fixture: &str,
         #[case] case_name: &str,
         #[values(false, true)] is_testnet: bool,
     ) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../test_data/order_decimal_signing.json"))
-                .unwrap();
+        let fixture: serde_json::Value = load_test_data(fixture);
         let case = fixture["cases"]
             .as_array()
             .unwrap()
