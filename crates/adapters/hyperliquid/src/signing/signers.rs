@@ -354,6 +354,7 @@ mod tests {
     #[case::priority_ioc("order_priority_signing.json", "ioc")]
     #[case::priority_reduce_only_ioc("order_priority_signing.json", "reduce_only_ioc")]
     #[case::priority_post_only_batch("order_priority_signing.json", "post_only_batch")]
+    #[case::noop("noop_signing.json", "noop")]
     fn test_order_signing_matches_python_sdk(
         #[case] fixture: &str,
         #[case] case_name: &str,

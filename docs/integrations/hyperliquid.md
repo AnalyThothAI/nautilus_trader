@@ -438,11 +438,27 @@ when flat positions are omitted from the reports. See
    its acceptance arrived, such as a filled IOC order.
 
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
-  the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
-  returns no report unless its CLOID search failed.
+  the status lookup found no order. It does not establish absence either, because the lookup can
+  trail the chain by several seconds. `QueryOrder` emits no report, but can settle an
+  [unanswered order](#unanswered-orders); `GenerateOrderStatusReport` returns no report unless its
+  CLOID search failed.
 - **Errors**: `QueryOrder` logs lookup failures. `GenerateOrderStatusReport` returns status-lookup
   errors, and returns a failed CLOID search as an error when the status lookup finds no order, so
   reconciliation does not treat a failed lookup as an absent order.
+
+#### Unanswered orders
+
+An order sent on a connection that has just died gets no answer, and it stays submitted until the
+stream or a lookup reports it. If it never reached the venue, nothing ever does.
+
+Set `void_unanswered_orders` on the execution client to settle such an order. When `QueryOrder` finds
+no match for an order that is still submitted and unanswered, the client sends a `noop` with the
+order's nonce. The venue processes a nonce once:
+
+- **Accepted**: The order never executed and never will. The client emits `OrderRejected` with the
+  reason `Order never reached the venue`. One `noop` settles every order of the same request.
+- **Refused or unanswered**: The order may have executed. It stays submitted, and the next
+  `QueryOrder` tries again.
 
 #### Reduce-only fill quantity
 
@@ -1283,7 +1299,10 @@ cancels only the unfilled remainder. The venue marks such an order `filled`, giv
 canceled size as the remaining `sz`, and sends no `canceled` update.
 
 For tracked orders, a terminal rejection after a partial fill and a `filled` update with a
-canceled remainder both close the order with `OrderCanceled`. If the status reports fills that
+canceled remainder both close the order with `OrderCanceled`. So does the venue's answer to an IOC
+order that counts fewer fills than the order asked for. For a reduce-only order larger than the
+position, only the answer counts the fills right, because the update also counts what the venue
+[took off the order](#reduce-only-fill-quantity). If the status or the answer reports fills that
 have not arrived, the adapter waits for those fills before closing the order. Unique fills
 received after closure still reconcile with their venue quantities and commissions.
 :::
@@ -2259,6 +2278,7 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
 | `ws_connection_candidates`      | `1`               | Connections opened each time the socket connects; the fastest is kept. See [connection choice](#connection-choice).                        |
+| `void_unanswered_orders`        | `False`           | `QueryOrder` settles an order that never reached the venue. See [unanswered orders](#unanswered-orders).                                   |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |
 | `transport_backend`             | `Sockudo`         | WebSocket transport backend.                                                                                                               |
 

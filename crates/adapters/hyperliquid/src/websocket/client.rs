@@ -86,9 +86,9 @@ use crate::{
             HyperliquidExchangeCancelOrderRequest, HyperliquidExchangeGrouping,
             HyperliquidExchangeLimitParams, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeResponse,
-            HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
-            RESPONSE_STATUS_OK,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeRequest,
+            HyperliquidExchangeResponse, HyperliquidExchangeTif, HyperliquidExchangeTpSl,
+            HyperliquidExchangeTriggerParams, RESPONSE_STATUS_OK,
         },
         rate_limits::exec_action_weight,
     },
@@ -753,6 +753,14 @@ impl HyperliquidWebSocketClient {
             .await
     }
 
+    /// Posts a request that the caller signed, and whose nonce it therefore knows.
+    pub(crate) async fn post_signed_command(
+        &self,
+        request: HyperliquidExchangeRequest<HyperliquidExchangeAction>,
+    ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
+        self.post_signed(request, self.post_timeout).await
+    }
+
     async fn post_action_result(
         &self,
         signer: &HyperliquidHttpClient,
@@ -760,10 +768,18 @@ impl HyperliquidWebSocketClient {
         timeout: Duration,
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
-        let weight = exec_action_weight(action);
-        let payload = signer
+        let request = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
+        self.post_signed(request, timeout).await
+    }
+
+    async fn post_signed(
+        &self,
+        payload: HyperliquidExchangeRequest<HyperliquidExchangeAction>,
+        timeout: Duration,
+    ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
+        let weight = exec_action_weight(&payload.action);
         let response = self
             .send_post_request_result(PostRequest::Action { payload }, timeout)
             .await?;

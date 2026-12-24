@@ -128,7 +128,8 @@ use crate::{
         },
     },
     signing::{
-        HyperliquidActionType, HyperliquidEip712Signer, NonceManager, SignRequest, types::SignerId,
+        HyperliquidActionType, HyperliquidEip712Signer, NonceManager, SignRequest, TimeNonce,
+        types::SignerId,
     },
     websocket::messages::WsBasicOrderData,
 };
@@ -877,6 +878,16 @@ impl HyperliquidRawHttpClient {
         action: &HyperliquidExchangeAction,
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
+        self.sign_action(action, None, expires_after)
+    }
+
+    // Signs under `nonce`, or under the signer's next one
+    fn sign_action(
+        &self,
+        action: &HyperliquidExchangeAction,
+        nonce: Option<TimeNonce>,
+        expires_after: Option<u64>,
+    ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
         if matches!(action, HyperliquidExchangeAction::UsdClassTransfer { .. }) {
             return Err(Error::bad_request("Unsupported action: usdClassTransfer"));
         }
@@ -891,9 +902,11 @@ impl HyperliquidRawHttpClient {
             .as_ref()
             .ok_or_else(|| Error::auth("nonce manager missing"))?;
 
-        let signer_id = self.signer_id();
-        let time_nonce = nonce_manager.next(signer_id)?;
-        // No need to validate - next() guarantees a valid, unused nonce
+        let time_nonce = match nonce {
+            Some(nonce) => nonce,
+            // No need to validate - next() guarantees a valid, unused nonce
+            None => nonce_manager.next(self.signer_id())?,
+        };
 
         // L1 signing uses `action_bytes` only; skip the JSON value to save work
         let action_bytes = rmp_serde::to_vec_named(action)
@@ -2370,6 +2383,20 @@ impl HyperliquidHttpClient {
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
         self.inner.sign_action_exec_request(action, expires_after)
+    }
+
+    /// Signs a `noop` under the `nonce` of an earlier request.
+    ///
+    /// The venue processes a nonce once, so an accepted `noop` voids that request.
+    pub(crate) fn sign_noop(
+        &self,
+        nonce: u64,
+    ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
+        self.inner.sign_action(
+            &HyperliquidExchangeAction::Noop,
+            Some(TimeNonce::from_millis(i128::from(nonce))),
+            None,
+        )
     }
 
     /// Get metadata about available markets (low-level delegation).

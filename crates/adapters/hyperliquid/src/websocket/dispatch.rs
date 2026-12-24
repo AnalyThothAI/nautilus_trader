@@ -72,7 +72,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ahash::AHashMap;
@@ -183,9 +186,9 @@ impl ModifyChain {
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
 /// `released_cancels` until the WebSocket consumer loop applies them. A rejection, or a
 /// `FILLED` marker with a canceled remainder, waits for its undispatched fills, then
-/// releases the unfilled remainder through the same cancel queue. Fill totals are
-/// retained per venue order ID so fills on an earlier leg cannot satisfy a later leg's
-/// reported filled quantity.
+/// releases the unfilled remainder through the same cancel queue. So does the answer to
+/// the post of an IOC order that filled in part. Fill totals are retained per venue order
+/// ID so fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -252,7 +255,20 @@ pub struct WsDispatchState {
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
+    // Posts that create orders and have no answer yet, by each order they create
+    unanswered_posts: DashMap<ClientOrderId, Arc<UnansweredPost>>,
     clearing: AtomicBool,
+}
+
+/// A post that creates orders and that the venue has not answered.
+#[derive(Debug)]
+pub(crate) struct UnansweredPost {
+    /// The nonce the post was signed under.
+    pub(crate) nonce: u64,
+    /// Whether the venue accepted a `noop` under this nonce, which it processes only once: the
+    /// post never executed and never will. Locked while such a `noop` is out, so that one settles
+    /// every order of the post.
+    pub(crate) void: tokio::sync::Mutex<bool>,
 }
 
 impl Default for WsDispatchState {
@@ -276,6 +292,7 @@ impl Default for WsDispatchState {
             pending_corrective: DashMap::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
+            unanswered_posts: DashMap::new(),
             clearing: AtomicBool::new(false),
         }
     }
@@ -332,6 +349,37 @@ impl WsDispatchState {
         self.pending_submission_rejections
             .remove(client_order_id)
             .map(|(_, report)| report)
+    }
+
+    /// Records the post that creates these orders until the venue answers it.
+    pub(crate) fn track_post(&self, client_order_ids: &[ClientOrderId], nonce: u64) {
+        let post = Arc::new(UnansweredPost {
+            nonce,
+            void: tokio::sync::Mutex::new(false),
+        });
+
+        for client_order_id in client_order_ids {
+            self.unanswered_posts
+                .insert(*client_order_id, Arc::clone(&post));
+        }
+    }
+
+    /// Forgets the post that creates these orders: its outcome is known.
+    pub(crate) fn clear_post(&self, client_order_ids: &[ClientOrderId]) {
+        for client_order_id in client_order_ids {
+            self.unanswered_posts.remove(client_order_id);
+        }
+    }
+
+    /// Returns the post that creates the order while the venue has not answered it.
+    #[must_use]
+    pub(crate) fn unanswered_post(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Option<Arc<UnansweredPost>> {
+        self.unanswered_posts
+            .get(client_order_id)
+            .map(|post| Arc::clone(&post))
     }
 
     /// Refreshes the tracked price for a modify ack when the new report
@@ -624,9 +672,15 @@ impl WsDispatchState {
         true
     }
 
-    fn release_cancel(&self, client_order_id: &ClientOrderId, report: OrderStatusReport) {
+    /// Hands a terminal report to the WebSocket consumer loop, which applies it in turn with the
+    /// updates it receives.
+    pub(crate) fn release_cancel(
+        &self,
+        client_order_id: &ClientOrderId,
+        report: OrderStatusReport,
+    ) {
         log::debug!(
-            "Releasing held terminal report for {} on {client_order_id}: status={:?}",
+            "Releasing terminal report for {} on {client_order_id}: status={:?}",
             report.venue_order_id,
             report.order_status,
         );
@@ -709,6 +763,7 @@ impl WsDispatchState {
             .lock()
             .remove(client_order_id);
         self.pending_rejections.lock().remove(client_order_id);
+        self.unanswered_posts.remove(client_order_id);
     }
 
     fn evict_if_full(&self, set: &DashSet<ClientOrderId>) {
@@ -1523,6 +1578,10 @@ fn handle_rejected(
 
 // Holds a terminal report until the fills it counts have been dispatched. Returns whether this
 // report or an earlier one for the order is held.
+//
+// No marker of a canceled remainder counts fewer fills than its order has. Some count more, since
+// the venue also takes the size beyond the position off a reduce-only order. So the marker with
+// the lowest count is held, and one whose fills have been dispatched replaces it.
 fn park_until_filled(
     report: &OrderStatusReport,
     client_order_id: ClientOrderId,
@@ -1540,11 +1599,22 @@ fn park_until_filled(
         return true;
     }
 
+    if has_canceled_remainder(report) {
+        pending.remove(&client_order_id);
+        return false;
+    }
+
     pending.contains_key(&client_order_id)
 }
 
 fn retain_rejection_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
-    if report.venue_order_id != pending.venue_order_id || report.filled_qty >= pending.filled_qty {
+    let retains = if has_canceled_remainder(report) {
+        report.filled_qty <= pending.filled_qty
+    } else {
+        report.filled_qty >= pending.filled_qty
+    };
+
+    if report.venue_order_id != pending.venue_order_id || retains {
         *pending = report.clone();
     }
 }
