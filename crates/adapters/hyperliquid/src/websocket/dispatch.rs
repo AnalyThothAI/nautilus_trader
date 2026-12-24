@@ -181,10 +181,11 @@ impl ModifyChain {
 /// for `OrderAccepted`, `OrderTriggered`, and `OrderFilled` emissions, and
 /// carries the GH-3827 cancel-replace state (`cached_venue_order_ids` and
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
-/// `released_cancels` until the WebSocket consumer loop applies them. A rejection
-/// with undispatched fills waits for them, then releases the unfilled remainder
-/// through the same cancel queue. Fill totals are retained per venue order ID so
-/// fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
+/// `released_cancels` until the WebSocket consumer loop applies them. A rejection, or a
+/// `FILLED` marker with a canceled remainder, waits for its undispatched fills, then
+/// releases the unfilled remainder through the same cancel queue. Fill totals are
+/// retained per venue order ID so fills on an earlier leg cannot satisfy a later leg's
+/// reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -799,7 +800,9 @@ pub fn dispatch_order_event(
         OrderStatus::Rejected => {
             handle_rejected(report, client_order_id, &context, state, emitter, ts_init)
         }
-        OrderStatus::Filled => handle_filled_marker(client_order_id, state),
+        OrderStatus::Filled => {
+            handle_filled_marker(report, client_order_id, &context, state, emitter, ts_init)
+        }
         OrderStatus::PartiallyFilled => {
             // Fills come via `FillReport`; nothing to emit from the status path.
             DispatchOutcome::Tracked
@@ -1480,23 +1483,8 @@ fn handle_rejected(
         return DispatchOutcome::Skip;
     }
 
-    {
-        // Check and park atomically so the final fill cannot miss the pending rejection
-        let mut pending = state.pending_rejections.lock();
-        if !report.filled_qty.is_zero()
-            && filled_qty_for_venue(state, client_order_id, report.venue_order_id)
-                < report.filled_qty
-        {
-            pending
-                .entry(client_order_id)
-                .and_modify(|pending| retain_rejection_report(pending, report))
-                .or_insert_with(|| report.clone());
-            return DispatchOutcome::Skip;
-        }
-
-        if pending.contains_key(&client_order_id) {
-            return DispatchOutcome::Skip;
-        }
+    if park_until_filled(report, client_order_id, state) {
+        return DispatchOutcome::Skip;
     }
 
     if !report.filled_qty.is_zero()
@@ -1533,6 +1521,28 @@ fn handle_rejected(
     DispatchOutcome::Tracked
 }
 
+// Holds a terminal report until the fills it counts have been dispatched. Returns whether this
+// report or an earlier one for the order is held.
+fn park_until_filled(
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+) -> bool {
+    // Check and park atomically so the final fill cannot miss the pending report
+    let mut pending = state.pending_rejections.lock();
+    if !report.filled_qty.is_zero()
+        && filled_qty_for_venue(state, client_order_id, report.venue_order_id) < report.filled_qty
+    {
+        pending
+            .entry(client_order_id)
+            .and_modify(|pending| retain_rejection_report(pending, report))
+            .or_insert_with(|| report.clone());
+        return true;
+    }
+
+    pending.contains_key(&client_order_id)
+}
+
 fn retain_rejection_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
     if report.venue_order_id != pending.venue_order_id || report.filled_qty >= pending.filled_qty {
         *pending = report.clone();
@@ -1565,10 +1575,33 @@ fn claim_terminal_order(
     claimed
 }
 
+/// Whether a venue `FILLED` marker reports only part of its order as filled.
+///
+/// The venue marks an IOC order `filled` once it stops executing. The remaining size is what it
+/// canceled, and no other update reports that cancel.
+pub(crate) fn has_canceled_remainder(report: &OrderStatusReport) -> bool {
+    report.order_status == OrderStatus::Filled
+        && !report.filled_qty.is_zero()
+        && report.filled_qty < report.quantity
+}
+
 fn handle_filled_marker(
-    _client_order_id: ClientOrderId,
-    _state: &WsDispatchState,
+    report: &OrderStatusReport,
+    client_order_id: ClientOrderId,
+    context: &OrderContext,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
 ) -> DispatchOutcome {
+    // The reported fills usually arrive first. Otherwise the last of them releases the cancel.
+    if has_canceled_remainder(report) {
+        return if park_until_filled(report, client_order_id, state) {
+            DispatchOutcome::Skip
+        } else {
+            handle_canceled(report, client_order_id, context, state, emitter, ts_init)
+        };
+    }
+
     // A status-only `FILLED` marker does not carry fill data; the actual
     // `OrderFilled` is emitted from `dispatch_order_fill` when the matching
     // trade arrives. Do *not* set `filled_orders` here, otherwise the
