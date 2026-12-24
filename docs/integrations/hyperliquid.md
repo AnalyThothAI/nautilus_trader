@@ -1299,7 +1299,10 @@ cancels only the unfilled remainder. The venue marks such an order `filled`, giv
 canceled size as the remaining `sz`, and sends no `canceled` update.
 
 For tracked orders, a terminal rejection after a partial fill and a `filled` update with a
-canceled remainder both close the order with `OrderCanceled`. If the status reports fills that
+canceled remainder both close the order with `OrderCanceled`. So does the venue's answer to an IOC
+order that counts fewer fills than the order asked for. For a reduce-only order larger than the
+position, only the answer counts the fills right, because the update also counts what the venue
+[took off the order](#reduce-only-fill-quantity). If the status or the answer reports fills that
 have not arrived, the adapter waits for those fills before closing the order. Unique fills
 received after closure still reconcile with their venue quantities and commissions.
 :::

@@ -80,8 +80,8 @@ use crate::{
         enums::{HyperliquidAccountAbstraction, HyperliquidProductType},
         parse::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
-            extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
+            extract_immediate_fills, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_priority_fee_rate,
             resolve_priority_grouping,
         },
@@ -95,8 +95,8 @@ use crate::{
             HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
             HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeResponse,
-            HyperliquidExchangeTpSl, HyperliquidFills, HyperliquidOrderStatusEntry,
-            SpotClearinghouseState,
+            HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidFills,
+            HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
         parse::{FillCommissionError, derive_outcome_settlements},
     },
@@ -1257,7 +1257,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             );
 
             match rejection_route
-                .post_orders(&action, std::slice::from_ref(&order))
+                .post_orders(&action, std::slice::from_ref(&order), clock)
                 .await
             {
                 Ok(response) => {
@@ -4770,7 +4770,7 @@ async fn post_order_batch(
         task_spawner,
     );
 
-    match rejection_route.post_orders(&action, &orders).await {
+    match rejection_route.post_orders(&action, &orders, clock).await {
         Ok(response) => {
             let inner_errors = extract_inner_errors(&response);
             let ts = clock.get_time_ns();
@@ -5179,6 +5179,7 @@ impl PostRejectionRoute {
         &self,
         action: &HyperliquidExchangeAction,
         orders: &[OrderAny],
+        clock: &'static AtomicTime,
     ) -> Result<HyperliquidExchangeResponse, CommandFailure> {
         let request = self
             .http_client
@@ -5197,7 +5198,70 @@ impl PostRejectionRoute {
             self.dispatch_state.clear_post(&client_order_ids);
         }
 
+        if let Ok(response) = &result
+            && let HyperliquidExchangeAction::Order {
+                orders: requests, ..
+            } = action
+        {
+            self.end_partly_filled_iocs(orders, requests, response, clock.get_time_ns());
+        }
+
         result
+    }
+
+    // An IOC order ends at once, so the answer to its post counts every fill it will ever have.
+    // The stream does not: it can count size that the venue took off a reduce-only order as filled
+    fn end_partly_filled_iocs(
+        &self,
+        orders: &[OrderAny],
+        requests: &[HyperliquidExchangePlaceOrderRequest],
+        response: &HyperliquidExchangeResponse,
+        ts_init: UnixNanos,
+    ) {
+        let fills = extract_immediate_fills(response);
+        if fills.len() != orders.len() {
+            return;
+        }
+
+        for ((order, request), filled) in orders.iter().zip(requests).zip(fills) {
+            let client_order_id = order.client_order_id();
+            let is_ioc = matches!(
+                &request.kind,
+                HyperliquidExchangeOrderKind::Limit { limit }
+                    if limit.tif == HyperliquidExchangeTif::Ioc
+            );
+            let is_tracked = self
+                .dispatch_state
+                .lookup_context(&client_order_id)
+                .is_some();
+
+            let Some(filled) =
+                filled.filter(|filled| is_ioc && is_tracked && filled.total_sz < request.size)
+            else {
+                continue;
+            };
+            let Ok(filled_qty) = Quantity::from_decimal(filled.total_sz) else {
+                continue;
+            };
+
+            let report = OrderStatusReport::new(
+                self.emitter.account_id(),
+                order.instrument_id(),
+                Some(client_order_id),
+                VenueOrderId::from(filled.oid.to_string()),
+                Some(order.order_side()),
+                order.order_type(),
+                order.time_in_force(),
+                OrderStatus::Filled,
+                order.quantity(),
+                filled_qty,
+                ts_init,
+                ts_init,
+                ts_init,
+                None,
+            );
+            self.dispatch_state.release_cancel(&client_order_id, report);
+        }
     }
 
     // Settles an order that the venue neither answered nor knows. The lookups alone prove nothing,

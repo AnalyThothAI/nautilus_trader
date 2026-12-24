@@ -980,8 +980,8 @@ async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload
     send_ws_post_action_response(socket, id, response).await
 }
 
-async fn send_ws_post_action_response(socket: &mut WebSocket, id: u64, payload: Value) -> bool {
-    let response = json!({
+fn ws_post_action_response(id: u64, payload: &Value) -> Value {
+    json!({
         "channel": "post",
         "data": {
             "id": id,
@@ -990,7 +990,11 @@ async fn send_ws_post_action_response(socket: &mut WebSocket, id: u64, payload: 
                 "payload": payload
             }
         }
-    });
+    })
+}
+
+async fn send_ws_post_action_response(socket: &mut WebSocket, id: u64, payload: Value) -> bool {
+    let response = ws_post_action_response(id, &payload);
     socket
         .send(Message::Text(response.to_string().into()))
         .await
@@ -4554,69 +4558,90 @@ async fn test_reconnect_applies_stop_loss_cancel_after_failed_resize() {
     client.disconnect().await.unwrap();
 }
 
-#[rstest]
-#[case::fill_first(true)]
-#[case::status_first(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_partly_filled_ioc_closes_from_the_stream(#[case] fill_first: bool) {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state.clone()).await;
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
-    client.start().unwrap();
-    client.connect().await.unwrap();
+// The size 0.0001 the test order asks for, the size it fills, and the venue order ID it gets
+const IOC_FILLED: &str = "0.00004";
+const IOC_OID: u64 = 12345;
 
-    let mut order = make_limit_order_with_flags("O-IOC-PART", TimeInForce::Ioc, false, false);
-    let cloid = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
+// Submits an order whose post stays unanswered, and returns it with the ID of the post
+async fn submit_unanswered_order(
+    state: &TestServerState,
+    client: &HyperliquidExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    time_in_force: TimeInForce,
+    reduce_only: bool,
+) -> (OrderAny, u64) {
+    let order = make_limit_order_with_flags("O-IOC-PART", time_in_force, false, reduce_only);
     cache
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
         .unwrap();
-    *state.order_response_override.lock().await = Some(json!({
+    state.drop_next_ws_post.store(true, Ordering::Relaxed);
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+    let post = first_ws_post(state).await;
+    (order, post["id"].as_u64().unwrap())
+}
+
+// The answer to that post, for an order that filled in part
+fn ioc_answer_frame(post_id: u64) -> Value {
+    let answer = json!({
         "status": "ok",
         "response": {"type": "order", "data": {"statuses": [
-            {"filled": {"totalSz": "0.00004", "avgPx": "56730.0", "oid": 12345}},
+            {"filled": {"totalSz": IOC_FILLED, "avgPx": "56730.0", "oid": IOC_OID}},
         ]}},
-    }));
-    client.submit_order(make_submit_cmd(&order)).unwrap();
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    });
+    ws_post_action_response(post_id, &answer)
+}
 
-    // The rows the venue streams, which lack `tif`
-    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
-    let row = |status: &str, sz: &str| {
-        json!({
-            "order": {
-                "coin": "BTC", "side": "B", "limitPx": "56730.0", "sz": sz, "oid": 12345,
-                "timestamp": ts_ms, "origSz": "0.0001", "cloid": cloid,
-            },
-            "status": status,
-            "statusTimestamp": ts_ms,
-        })
-    };
-    let mut fill = user_fill("BTC", 12345);
+// A row of the order stream, which lacks `tif`
+fn ioc_row(order: &OrderAny, status: &str, remaining: &str, ts_ms: u64) -> Value {
+    let mut row = json!({
+        "order": {
+            "coin": "BTC", "side": "B", "limitPx": "56730.0", "sz": remaining, "oid": IOC_OID,
+            "timestamp": ts_ms, "origSz": "0.0001",
+            "cloid": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+        },
+        "status": status,
+        "statusTimestamp": ts_ms,
+    });
+
+    if order.is_reduce_only() {
+        row["order"]["reduceOnly"] = json!(true);
+    }
+    row
+}
+
+fn ioc_rows_frame(order: &OrderAny, remaining: &str, ts_ms: u64) -> Value {
+    order_updates_frame(&[
+        ioc_row(order, "open", "0.0001", ts_ms),
+        ioc_row(order, "filled", remaining, ts_ms),
+    ])
+}
+
+fn ioc_fill(order: &OrderAny, ts_ms: u64) -> Value {
+    let mut fill = user_fill("BTC", IOC_OID);
     fill["px"] = json!("56730.0");
-    fill["sz"] = json!("0.00004");
+    fill["sz"] = json!(IOC_FILLED);
     fill["time"] = json!(ts_ms);
-    fill["cloid"] = cloid.clone();
-    let mut frames = [
-        json!({"channel": "user", "data": {"fills": [fill]}}),
-        order_updates_frame(&[row("open", "0.0001"), row("filled", "0.00006")]),
-    ];
+    fill["cloid"] = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
 
-    if !fill_first {
-        frames.reverse();
+    if order.is_reduce_only() {
+        fill["dir"] = json!("Close Short");
     }
+    fill
+}
 
-    for frame in frames {
-        state.stream_frames.send(frame).unwrap();
-    }
+fn ioc_fill_frame(order: &OrderAny, ts_ms: u64) -> Value {
+    json!({"channel": "user", "data": {"fills": [ioc_fill(order, ts_ms)]}})
+}
 
+// Applies the events up to the cancel, which must follow the only fill
+async fn assert_remainder_canceled(
+    client: &HyperliquidExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &mut OrderAny,
+) {
     let events =
-        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
+        recv_order_events_until(rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
     let [
         OrderEventAny::Submitted(_),
         OrderEventAny::Accepted(_),
@@ -4632,21 +4657,125 @@ async fn test_partly_filled_ioc_closes_from_the_stream(#[case] fill_first: bool)
     }
 
     assert_eq!(order.status(), OrderStatus::Canceled);
-    assert_eq!(order.filled_qty(), Quantity::from("0.00004"));
+    assert_eq!(order.filled_qty(), Quantity::from(IOC_FILLED));
+    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("12345")));
     assert_eq!(
         client
             .ws_dispatch_state()
             .lookup_context(&order.client_order_id()),
         None
     );
+}
 
+#[rstest]
+#[case::fill_first(true)]
+#[case::status_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partly_filled_ioc_closes_from_the_stream(#[case] fill_first: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (mut order, _) =
+        submit_unanswered_order(&state, &client, &cache, TimeInForce::Ioc, false).await;
+
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let mut frames = [
+        ioc_fill_frame(&order, ts_ms),
+        ioc_rows_frame(&order, "0.00006", ts_ms),
+    ];
+
+    if !fill_first {
+        frames.reverse();
+    }
+
+    for frame in frames {
+        state.stream_frames.send(frame).unwrap();
+    }
+
+    assert_remainder_canceled(&client, &mut rx, &mut order).await;
     client.disconnect().await.unwrap();
 }
 
 // The venue shrinks a reduce-only order to the position before it matches. The remaining size of
-// its last row then counts from the position, and the stream cannot tell that the fills are complete
+// its last row then counts from the position, and only the answer tells that the fills are complete
 #[rstest]
-#[case::position_closed("0.0", OrderStatus::Filled, "0.00004")]
+#[case::partly_filled(false, "0.00006")]
+#[case::position_closed(true, "0.0")]
+#[case::position_closed_in_part(true, "0.00003")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partly_filled_ioc_closes_from_its_answer(
+    #[case] reduce_only: bool,
+    #[case] remaining: &str,
+    #[values([0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0])] arrival: [usize; 3],
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (mut order, post_id) =
+        submit_unanswered_order(&state, &client, &cache, TimeInForce::Ioc, reduce_only).await;
+
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let frames = [
+        ioc_answer_frame(post_id),
+        ioc_fill_frame(&order, ts_ms),
+        ioc_rows_frame(&order, remaining, ts_ms),
+    ];
+
+    for index in arrival {
+        state.stream_frames.send(frames[index].clone()).unwrap();
+        // The answer is handled on another task than the stream
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_remainder_canceled(&client, &mut rx, &mut order).await;
+    let late = drain_order_events(&mut rx, Duration::from_millis(100)).await;
+    assert!(late.is_empty(), "{late:?}");
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_partly_filled_resting_order_stays_open_after_its_answer() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (order, post_id) =
+        submit_unanswered_order(&state, &client, &cache, TimeInForce::Gtc, false).await;
+
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+
+    for frame in [
+        ioc_answer_frame(post_id),
+        order_updates_frame(&[ioc_row(&order, "open", "0.00006", ts_ms)]),
+        ioc_fill_frame(&order, ts_ms),
+    ] {
+        state.stream_frames.send(frame).unwrap();
+    }
+
+    let events = drain_order_events(&mut rx, Duration::from_millis(300)).await;
+    let [
+        OrderEventAny::Submitted(_),
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(_),
+    ] = events.as_slice()
+    else {
+        panic!("expected the fill and no cancel: {events:?}");
+    };
+    client.disconnect().await.unwrap();
+}
+
+// Without its answer, only a lookup tells that the fills of such an order are complete
+#[rstest]
+#[case::position_closed("0.0", OrderStatus::Filled, IOC_FILLED)]
 #[case::remainder_canceled("0.00003", OrderStatus::Canceled, "0.0001")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
@@ -4661,47 +4790,14 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
     add_test_perp_instrument_to_cache(&cache);
     client.start().unwrap();
     client.connect().await.unwrap();
-
-    let mut order = make_limit_order_with_flags("O-IOC-REDUCE", TimeInForce::Ioc, false, true);
-    let cloid = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .unwrap();
-    *state.order_response_override.lock().await = Some(json!({
-        "status": "ok",
-        "response": {"type": "order", "data": {"statuses": [
-            {"filled": {"totalSz": "0.00004", "avgPx": "56730.0", "oid": 12345}},
-        ]}},
-    }));
-    client.submit_order(make_submit_cmd(&order)).unwrap();
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    let (mut order, _) =
+        submit_unanswered_order(&state, &client, &cache, TimeInForce::Ioc, true).await;
 
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
-    let row = |status: &str, sz: &str| {
-        json!({
-            "order": {
-                "coin": "BTC", "side": "B", "limitPx": "56730.0", "sz": sz, "oid": 12345,
-                "timestamp": ts_ms, "origSz": "0.0001", "cloid": cloid, "reduceOnly": true,
-            },
-            "status": status,
-            "statusTimestamp": ts_ms,
-        })
-    };
-    let mut fill = user_fill("BTC", 12345);
-    fill["px"] = json!("56730.0");
-    fill["sz"] = json!("0.00004");
-    fill["time"] = json!(ts_ms);
-    fill["cloid"] = cloid.clone();
-    fill["dir"] = json!("Close Short");
 
     for frame in [
-        json!({"channel": "user", "data": {"fills": [fill]}}),
-        order_updates_frame(&[row("open", "0.0001"), row("filled", remaining)]),
+        ioc_fill_frame(&order, ts_ms),
+        ioc_rows_frame(&order, remaining, ts_ms),
     ] {
         state.stream_frames.send(frame).unwrap();
     }
@@ -4713,12 +4809,12 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
     }
     assert_eq!(order.status(), OrderStatus::PartiallyFilled);
 
-    let mut answer = row("filled", remaining);
+    let mut answer = ioc_row(&order, "filled", remaining, ts_ms);
     answer["order"]["tif"] = json!("Ioc");
     answer["order"]["orderType"] = json!("Limit");
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await = Some(json!({"status": "order", "order": answer}));
-    *state.user_fills_response.lock().await = Some(json!([fill]));
+    *state.user_fills_response.lock().await = Some(json!([ioc_fill(&order, ts_ms)]));
     client
         .query_order(make_query_order_cmd(
             order.client_order_id(),
@@ -4749,7 +4845,7 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
 
     assert_eq!(order.status(), expected_status);
     assert_eq!(order.quantity(), Quantity::from(expected_qty));
-    assert_eq!(order.filled_qty(), Quantity::from("0.00004"));
+    assert_eq!(order.filled_qty(), Quantity::from(IOC_FILLED));
 
     client.disconnect().await.unwrap();
 }

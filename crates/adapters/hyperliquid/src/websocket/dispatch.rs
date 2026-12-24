@@ -186,9 +186,9 @@ impl ModifyChain {
 /// `pending_modify_keys`). Cancels released from a modify chain queue in
 /// `released_cancels` until the WebSocket consumer loop applies them. A rejection, or a
 /// `FILLED` marker with a canceled remainder, waits for its undispatched fills, then
-/// releases the unfilled remainder through the same cancel queue. Fill totals are
-/// retained per venue order ID so fills on an earlier leg cannot satisfy a later leg's
-/// reported filled quantity.
+/// releases the unfilled remainder through the same cancel queue. So does the answer to
+/// the post of an IOC order that filled in part. Fill totals are retained per venue order
+/// ID so fills on an earlier leg cannot satisfy a later leg's reported filled quantity.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -672,9 +672,15 @@ impl WsDispatchState {
         true
     }
 
-    fn release_cancel(&self, client_order_id: &ClientOrderId, report: OrderStatusReport) {
+    /// Hands a terminal report to the WebSocket consumer loop, which applies it in turn with the
+    /// updates it receives.
+    pub(crate) fn release_cancel(
+        &self,
+        client_order_id: &ClientOrderId,
+        report: OrderStatusReport,
+    ) {
         log::debug!(
-            "Releasing held terminal report for {} on {client_order_id}: status={:?}",
+            "Releasing terminal report for {} on {client_order_id}: status={:?}",
             report.venue_order_id,
             report.order_status,
         );
@@ -1572,6 +1578,10 @@ fn handle_rejected(
 
 // Holds a terminal report until the fills it counts have been dispatched. Returns whether this
 // report or an earlier one for the order is held.
+//
+// No marker of a canceled remainder counts fewer fills than its order has. Some count more, since
+// the venue also takes the size beyond the position off a reduce-only order. So the marker with
+// the lowest count is held, and one whose fills have been dispatched replaces it.
 fn park_until_filled(
     report: &OrderStatusReport,
     client_order_id: ClientOrderId,
@@ -1589,11 +1599,22 @@ fn park_until_filled(
         return true;
     }
 
+    if has_canceled_remainder(report) {
+        pending.remove(&client_order_id);
+        return false;
+    }
+
     pending.contains_key(&client_order_id)
 }
 
 fn retain_rejection_report(pending: &mut OrderStatusReport, report: &OrderStatusReport) {
-    if report.venue_order_id != pending.venue_order_id || report.filled_qty >= pending.filled_qty {
+    let retains = if has_canceled_remainder(report) {
+        report.filled_qty <= pending.filled_qty
+    } else {
+        report.filled_qty >= pending.filled_qty
+    };
+
+    if report.venue_order_id != pending.venue_order_id || retains {
         *pending = report.clone();
     }
 }

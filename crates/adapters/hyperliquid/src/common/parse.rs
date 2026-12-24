@@ -90,12 +90,13 @@ use crate::{
     },
     http::models::{
         ClearinghouseState, Cloid, HyperliquidExchangeCancelByCloidRequest,
-        HyperliquidExchangeCancelStatus, HyperliquidExchangeGrouping,
-        HyperliquidExchangeLimitParams, HyperliquidExchangeModifyStatus,
-        HyperliquidExchangeOrderKind, HyperliquidExchangeOrderStatus,
-        HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeResponse,
-        HyperliquidExchangeResponseData, HyperliquidExchangeTif, HyperliquidExchangeTpSl,
-        HyperliquidExchangeTriggerParams, RESPONSE_STATUS_OK, SpotClearinghouseState,
+        HyperliquidExchangeCancelStatus, HyperliquidExchangeFilledInfo,
+        HyperliquidExchangeGrouping, HyperliquidExchangeLimitParams,
+        HyperliquidExchangeModifyStatus, HyperliquidExchangeOrderKind,
+        HyperliquidExchangeOrderStatus, HyperliquidExchangePlaceOrderRequest,
+        HyperliquidExchangeResponse, HyperliquidExchangeResponseData, HyperliquidExchangeTif,
+        HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams, RESPONSE_STATUS_OK,
+        SpotClearinghouseState,
     },
     websocket::messages::TrailingOffsetType,
 };
@@ -858,6 +859,31 @@ pub fn extract_inner_errors(response: &HyperliquidExchangeResponse) -> Vec<Optio
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Extracts what each order of a placement filled at once from its response.
+///
+/// Returns a `Vec` with one item per order: `None` for an order that rests, waits or failed.
+/// Returns an empty vec if the response cannot be parsed or answers another action.
+pub(crate) fn extract_immediate_fills(
+    response: &HyperliquidExchangeResponse,
+) -> Vec<Option<HyperliquidExchangeFilledInfo>> {
+    let HyperliquidExchangeResponse::Status { response, .. } = response else {
+        return Vec::new();
+    };
+    let Ok(HyperliquidExchangeResponseData::Order { data }) =
+        serde_json::from_value(response.clone())
+    else {
+        return Vec::new();
+    };
+
+    data.statuses
+        .into_iter()
+        .map(|status| match status {
+            HyperliquidExchangeOrderStatus::Filled { filled } => Some(filled),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Extracts error message from a Hyperliquid exchange response.
