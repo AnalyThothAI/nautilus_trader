@@ -563,6 +563,19 @@ impl HyperliquidRawHttpClient {
         self.send_info_request(&request).await
     }
 
+    /// Get user fills from `start_time` on (Unix milliseconds, inclusive), oldest first.
+    ///
+    /// The venue returns at most 2,000 of them.
+    pub async fn info_user_fills_by_time(
+        &self,
+        user: &str,
+        start_time: u64,
+    ) -> Result<HyperliquidFills> {
+        let request = InfoRequest::user_fills_by_time(user, start_time);
+        let response = self.send_info_request(&request).await?;
+        serde_json::from_value(response).map_err(Error::Serde)
+    }
+
     /// Get order status for a user.
     pub async fn info_order_status(&self, user: &str, oid: u64) -> Result<HyperliquidOrderStatus> {
         let request = InfoRequest::order_status(user, oid);
@@ -2155,6 +2168,17 @@ impl HyperliquidHttpClient {
     /// Get user fills (trading history).
     pub async fn info_user_fills(&self, user: &str) -> Result<HyperliquidFills> {
         self.inner.info_user_fills(user).await
+    }
+
+    /// Get user fills from `start_time` on (Unix milliseconds, inclusive), oldest first.
+    ///
+    /// The venue returns at most 2,000 of them.
+    pub async fn info_user_fills_by_time(
+        &self,
+        user: &str,
+        start_time: u64,
+    ) -> Result<HyperliquidFills> {
+        self.inner.info_user_fills_by_time(user, start_time).await
     }
 
     pub(crate) async fn info_query_order_fills(

@@ -2959,8 +2959,9 @@ fn finish_order_fill_recovery(
 }
 
 // Mass status clamps a reduce-only report to its fills from its own fill sweep. The
-// single-order lookups have no fills, so fetch them under the same rules; a failed fetch, a
-// history at the venue cap, or an incomplete history leaves the venue report as it is
+// single-order lookups have no fills, so fetch those since the order under the same rules; a
+// failed fetch, a history at the venue cap, or an incomplete history leaves the venue report as
+// it is
 async fn clamp_reduce_only_report_to_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
@@ -2971,7 +2972,11 @@ async fn clamp_reduce_only_report_to_fills(
     }
 
     let venue_order_id = report.venue_order_id;
-    let fills_response = match http_client.info_user_fills(account_address).await {
+    // Started at the order, the read stays below the cap an active account's history is always at
+    let fills_response = match http_client
+        .info_user_fills_by_time(account_address, report.ts_accepted.as_millis())
+        .await
+    {
         Ok(fills) => fills,
         Err(e) => {
             log::warn!(
