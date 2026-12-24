@@ -2958,7 +2958,7 @@ fn finish_order_fill_recovery(
     anyhow::bail!("waiting for recovered fills to apply for {id}");
 }
 
-// Mass status clamps a reduce-only `Filled` report to its fills from its own fill sweep. The
+// Mass status clamps a reduce-only report to its fills from its own fill sweep. The
 // single-order lookups have no fills, so fetch them under the same rules; a failed fetch, a
 // history at the venue cap, or an incomplete history leaves the venue report as it is
 async fn clamp_reduce_only_report_to_fills(
@@ -2966,7 +2966,7 @@ async fn clamp_reduce_only_report_to_fills(
     account_address: &str,
     report: &mut OrderStatusReport,
 ) {
-    if report.order_status != OrderStatus::Filled || !report.reduce_only {
+    if !report.reduce_only || !may_count_unexecuted_size(report) {
         return;
     }
 
@@ -3012,17 +3012,27 @@ fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOr
     totals
 }
 
-// The venue reports a reduce-only order `filled` with nothing remaining once it closes the
-// position, even when the position was smaller than the order, so the row's filled quantity
-// exceeds the order's fills and the core would try to infer the missing fill. Clamp such a
-// `Filled` report to its fills. Other orders are left alone and logged, since a shortfall there
-// is not a known venue shape.
+// Whether size the venue took off the order would count as filled in this report
+fn may_count_unexecuted_size(report: &OrderStatusReport) -> bool {
+    match report.order_status {
+        OrderStatus::Filled => true,
+        OrderStatus::Canceled => report.reduce_only && !report.filled_qty.is_zero(),
+        _ => false,
+    }
+}
+
+// The venue shrinks a reduce-only order to the position, and only the remaining size shows it.
+// The row's filled quantity then exceeds the order's fills and the core would try to infer the
+// missing fill. This holds for an order the venue reports `filled` with nothing remaining once
+// it closes the position, and for one that ends with a canceled remainder. Clamp such a report
+// to its fills. Other orders are left alone and logged, since a shortfall there is not a known
+// venue shape.
 fn clamp_filled_reports_to_fills(
     reports: &mut [OrderStatusReport],
     fill_totals: &AHashMap<(InstrumentId, VenueOrderId), Decimal>,
 ) {
     for report in reports {
-        if report.order_status != OrderStatus::Filled {
+        if !may_count_unexecuted_size(report) {
             continue;
         }
 
@@ -3058,7 +3068,10 @@ fn clamp_filled_reports_to_fills(
             report.venue_order_id,
             report.quantity,
         );
-        report.quantity = filled_qty;
+        // A canceled remainder keeps the order open past its fills until the cancel closes it
+        if report.order_status == OrderStatus::Filled {
+            report.quantity = filled_qty;
+        }
         report.filled_qty = filled_qty;
     }
 }
