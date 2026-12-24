@@ -316,7 +316,7 @@ pub struct HyperliquidExecutionClientConfig {
     /// When the venue neither answered nor knows the order, the client sends a `noop` with the
     /// order's nonce. The venue processes a nonce once, so an accepted `noop` proves that the
     /// order never executed and never will, and the client rejects it. When false, such an order
-    /// stays submitted.
+    /// stays in flight.
     #[builder(default)]
     pub void_unanswered_orders: bool,
 }

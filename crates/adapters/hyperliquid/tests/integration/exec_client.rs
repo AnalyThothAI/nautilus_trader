@@ -9188,6 +9188,7 @@ async fn test_query_order_voids_the_nonce_of_an_unanswered_order(
     #[case] arrived: bool,
     #[case] expected_noops: usize,
     #[case] expected_rejection: bool,
+    #[values(false, true)] cancel_pending: bool,
 ) {
     let (state, mut client, mut rx, cache) = lost_post_client(enabled).await;
     let order = make_limit_order("O-LOST");
@@ -9201,6 +9202,22 @@ async fn test_query_order_voids_the_nonce_of_an_unanswered_order(
 
     if arrived {
         state.used_nonces.lock().await.insert(nonce);
+    }
+
+    if cancel_pending {
+        let event = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            Some(AccountId::from("HYPERLIQUID-001")),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            None,
+        ));
+        cache.borrow_mut().update_order(&event).unwrap();
     }
 
     for _ in 0..2 {
@@ -9218,6 +9235,8 @@ async fn test_query_order_voids_the_nonce_of_an_unanswered_order(
         assert_eq!(event.client_order_id, client_order_id);
         assert_eq!(event.reason.as_str(), "Order never reached the venue");
         assert!(!event.due_post_only);
+        let order = cache.borrow_mut().update_order(&events[0]).unwrap();
+        assert_eq!(order.status(), OrderStatus::Rejected);
     } else {
         assert!(events.is_empty(), "{events:?}");
     }

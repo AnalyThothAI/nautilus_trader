@@ -182,13 +182,14 @@ impl HyperliquidExecutionClient {
         self.pending_tasks.all_finished()
     }
 
-    // The order while the venue has not accepted it, with the route that would reject it
+    // The order while it is in flight and the venue has not accepted it, with the route that would
+    // reject it. A cancel can be pending, since a dead connection loses it together with the order
     fn unaccepted_order(
         &self,
         client_order_id: &ClientOrderId,
     ) -> Option<(OrderAny, PostRejectionRoute)> {
         let order = self.core.cache().order(client_order_id)?.clone();
-        if order.status() != OrderStatus::Submitted {
+        if !order.is_inflight() || order.venue_order_id().is_some() {
             return None;
         }
 
