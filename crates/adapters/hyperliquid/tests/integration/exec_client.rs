@@ -63,7 +63,10 @@ use nautilus_execution::engine::ExecutionEngine;
 use nautilus_hyperliquid::{
     HyperliquidHttpClient, HyperliquidWebSocketClient,
     common::{
-        consts::{HYPERLIQUID_CLIENT_ID, HYPERLIQUID_VENUE, NAUTILUS_BUILDER_ADDRESS},
+        consts::{
+            HYPERLIQUID_CLIENT_ID, HYPERLIQUID_PRIORITY_FEE_BPS_PARAM, HYPERLIQUID_VENUE,
+            NAUTILUS_BUILDER_ADDRESS,
+        },
         enums::{HyperliquidEnvironment, HyperliquidProductType},
         parse::make_fill_trade_id,
     },
@@ -11101,6 +11104,246 @@ async fn test_submit_market_order_uses_resolved_slippage_from_params() {
         price > 55_000.0,
         "params override should produce a much wider limit; got {price}",
     );
+
+    client.disconnect().await.unwrap();
+}
+
+fn make_limit_order_with_flags(
+    id: &str,
+    time_in_force: TimeInForce,
+    post_only: bool,
+    reduce_only: bool,
+) -> OrderAny {
+    OrderAny::Limit(LimitOrder::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("S-001"),
+        InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT),
+        ClientOrderId::from(id),
+        OrderSide::Buy,
+        Quantity::from("0.0001"),
+        Price::from("56730.0"),
+        time_in_force,
+        None,
+        post_only,
+        reduce_only,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ))
+}
+
+fn priority_fee_params(value: Value) -> Params {
+    Params::new([(HYPERLIQUID_PRIORITY_FEE_BPS_PARAM.to_string(), value)].into())
+}
+
+fn add_priority_order_list(
+    cache: &Rc<RefCell<Cache>>,
+    orders: &[OrderAny],
+    params: Params,
+) -> SubmitOrderList {
+    for order in orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+
+    let strategy_id = StrategyId::from("S-001");
+    SubmitOrderList::new(
+        TraderId::from("TESTER-001"),
+        Some(*HYPERLIQUID_CLIENT_ID),
+        strategy_id,
+        OrderList::new(
+            OrderListId::from("priority-list"),
+            InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT),
+            strategy_id,
+            orders.iter().map(Order::client_order_id).collect(),
+            UnixNanos::default(),
+        ),
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        Some(params),
+        UUID4::new(),
+        UnixNanos::default(),
+        None, // correlation_id
+    )
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_sends_priority_fee() {
+    let state = TestServerState::default();
+    let last_action = state.last_exchange_action.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let order = make_limit_order_with_flags("O-PRIORITY-IOC", TimeInForce::Ioc, false, false);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client
+        .submit_order(make_submit_cmd_with_params(
+            &order,
+            priority_fee_params(json!("9")),
+        ))
+        .unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let action = last_action
+        .lock()
+        .await
+        .clone()
+        .expect("an order action should have been sent");
+    assert_eq!(action["grouping"], json!({"p": 90_000}));
+    assert_eq!(action["orders"][0]["t"], json!({"limit": {"tif": "Ioc"}}));
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::gtc(TimeInForce::Gtc, json!(9), "requires ungrouped orders")]
+#[case::too_precise(TimeInForce::Ioc, json!("8.00001"), "at most four decimal places")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_denies_unsupported_priority_fee(
+    #[case] time_in_force: TimeInForce,
+    #[case] value: Value,
+    #[case] expected_reason: &str,
+) {
+    let state = TestServerState::default();
+    let exchange_count = state.exchange_request_count.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let order = make_limit_order_with_flags("O-PRIORITY-DENIED", time_in_force, false, false);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client
+        .submit_order(make_submit_cmd_with_params(
+            &order,
+            priority_fee_params(value),
+        ))
+        .unwrap();
+
+    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].0, order.client_order_id());
+    assert!(
+        denied[0].1.contains(expected_reason),
+        "reason: {}",
+        denied[0].1
+    );
+    assert_eq!(*exchange_count.lock().await, 0);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_list_sends_priority_fee() {
+    let state = TestServerState::default();
+    let last_action = state.last_exchange_action.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let orders = ["O-PRIORITY-A", "O-PRIORITY-B"]
+        .map(|id| make_limit_order_with_flags(id, TimeInForce::Gtc, true, false));
+    let cmd = add_priority_order_list(&cache, &orders, priority_fee_params(json!("0.0065")));
+
+    client.submit_order_list(cmd).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let action = last_action
+        .lock()
+        .await
+        .clone()
+        .expect("an order action should have been sent");
+    assert_eq!(action["grouping"], json!({"p": 65}));
+    assert_eq!(action["orders"].as_array().unwrap().len(), 2);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::bracket(true)]
+#[case::ioc_and_post_only(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_list_denies_unsupported_priority_fee(#[case] bracket: bool) {
+    let state = TestServerState::default();
+    let exchange_count = state.exchange_request_count.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let params = priority_fee_params(json!(9));
+    let cmd = if bracket {
+        let (mut cmd, ..) = add_normal_tpsl_bracket(&cache);
+        cmd.params = Some(params);
+        cmd
+    } else {
+        let orders = [
+            make_limit_order_with_flags("O-PRIORITY-A", TimeInForce::Ioc, false, false),
+            make_limit_order_with_flags("O-PRIORITY-B", TimeInForce::Gtc, true, false),
+        ];
+        add_priority_order_list(&cache, &orders, params)
+    };
+    let expected = cmd
+        .order_list
+        .client_order_ids
+        .iter()
+        .copied()
+        .collect::<AHashSet<_>>();
+
+    client.submit_order_list(cmd).unwrap();
+
+    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied_ids = denied.iter().map(|(cid, _)| *cid).collect::<AHashSet<_>>();
+    assert_eq!(denied.len(), expected.len());
+    assert_eq!(denied_ids, expected);
+    assert!(
+        denied
+            .iter()
+            .all(|(_, reason)| reason.contains("requires ungrouped orders"))
+    );
+    assert_eq!(*exchange_count.lock().await, 0);
 
     client.disconnect().await.unwrap();
 }

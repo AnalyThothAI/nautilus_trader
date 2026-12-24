@@ -898,7 +898,7 @@ pub enum HyperliquidExchangeTpSl {
     Sl,
 }
 
-/// Order grouping strategy for linked TP/SL orders in exchange endpoint.
+/// Grouping of the orders in one exchange action: linked TP/SL orders or a shared priority fee.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HyperliquidExchangeGrouping {
     /// No grouping semantics.
@@ -911,6 +911,9 @@ pub enum HyperliquidExchangeGrouping {
     /// Position-level TP/SL grouping.
     #[serde(rename = "positionTpsl")]
     PositionTpsl,
+    /// Priority fee rate in units of 1e-8 of notional (`10_000` per basis point).
+    #[serde(rename = "p")]
+    Priority(u32),
 }
 
 /// Order kind specification for the `t` field in exchange endpoint order requests.
@@ -1205,7 +1208,7 @@ pub enum HyperliquidExchangeAction {
     Order {
         /// List of orders to place.
         orders: Vec<HyperliquidExchangePlaceOrderRequest>,
-        /// Grouping strategy for TP/SL orders.
+        /// TP/SL grouping or priority fee of the orders.
         #[serde(default)]
         grouping: HyperliquidExchangeGrouping,
         /// Optional builder code for attribution.

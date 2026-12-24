@@ -74,6 +74,9 @@ pub const HYPERLIQUID_POST_ONLY_WOULD_MATCH: &str =
     "Post only order would have immediately matched";
 pub const HYPERLIQUID_BUILDER_FEE_NOT_APPROVED: &str = "Builder fee has not been approved";
 
+/// Submission params key for a priority fee rate in basis points of notional.
+pub const HYPERLIQUID_PRIORITY_FEE_BPS_PARAM: &str = "priority_fee_bps";
+
 /// Hyperliquid supported order types.
 ///
 /// # Notes

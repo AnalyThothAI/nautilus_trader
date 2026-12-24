@@ -82,7 +82,8 @@ use crate::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
             order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins,
+            parse_combined_account_balances_and_margins, parse_priority_fee_rate,
+            resolve_priority_grouping,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -1175,8 +1176,25 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
+        let grouping = match parse_priority_fee_rate(cmd.params.as_ref()).and_then(|rate| {
+            resolve_priority_grouping(
+                HyperliquidExchangeGrouping::Na,
+                rate,
+                std::slice::from_ref(&hyperliquid_order),
+            )
+        }) {
+            Ok(grouping) => grouping,
+            Err(e) => {
+                let reason = submission_validation_reason(&e, ToString::to_string);
+
+                self.emitter.emit_order_denied(&order, &reason);
+                return Ok(());
+            }
+        };
+
         log::debug!(
-            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}",
+            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}, \
+             grouping={grouping:?}",
             order.client_order_id(),
             order.order_type(),
             order.order_side(),
@@ -1202,7 +1220,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
-                grouping: HyperliquidExchangeGrouping::Na,
+                grouping,
                 builder,
             };
             let rejection_route = PostRejectionRoute::new(
@@ -1319,6 +1337,24 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let grouping = match parse_priority_fee_rate(cmd.params.as_ref()).and_then(|rate| {
+            resolve_priority_grouping(
+                determine_order_list_grouping(&valid_orders),
+                rate,
+                &hyperliquid_orders,
+            )
+        }) {
+            Ok(grouping) => grouping,
+            Err(e) => {
+                let reason = submission_validation_reason(&e, ToString::to_string);
+
+                for order in &valid_orders {
+                    self.emitter.emit_order_denied(order, &reason);
+                }
+                return Ok(());
+            }
+        };
+
         let task_spawner = match self.pending_tasks.spawner() {
             Ok(spawner) => spawner,
             Err(e) => {
@@ -1338,7 +1374,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
         let denied_orders = valid_orders.clone();
 
-        let grouping = determine_order_list_grouping(&valid_orders);
         log::debug!("Order list grouping: {grouping:?}");
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);

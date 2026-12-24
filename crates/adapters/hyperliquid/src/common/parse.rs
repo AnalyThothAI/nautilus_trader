@@ -63,7 +63,7 @@ pub use nautilus_core::serialization::{
     deserialize_vec_decimal_from_str, serialize_decimal_as_str, serialize_optional_decimal_as_str,
     serialize_vec_decimal_as_str,
 };
-use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
+use nautilus_core::{Params, UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
     data::{bar::BarType, quote::QuoteTick},
     enums::{
@@ -75,10 +75,12 @@ use nautilus_model::{
     orders::{Order, any::OrderAny},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use serde_json::Value;
 
 use crate::{
     common::{
+        consts::HYPERLIQUID_PRIORITY_FEE_BPS_PARAM,
         enums::{
             HyperliquidAccountAbstraction,
             HyperliquidBarInterval::{self, *},
@@ -1246,6 +1248,80 @@ pub(crate) fn determine_order_list_grouping(orders: &[OrderAny]) -> HyperliquidE
     }
 }
 
+/// Units of the exchange priority fee rate per basis point. The venue divides the rate by 1e8.
+const PRIORITY_FEE_RATE_PER_BPS: i64 = 10_000;
+
+/// Reads the priority fee rate requested in submission params, in units of 1e-8 of notional.
+///
+/// The value is a number or a decimal string in basis points.
+///
+/// # Errors
+///
+/// Returns an error if the value is not a positive rate of at most 100% with at most four decimal
+/// places. Rounding it would change what the order pays and where it ranks in the block.
+pub(crate) fn parse_priority_fee_rate(params: Option<&Params>) -> anyhow::Result<Option<u32>> {
+    let Some(value) = params.and_then(|params| params.get(HYPERLIQUID_PRIORITY_FEE_BPS_PARAM))
+    else {
+        return Ok(None);
+    };
+
+    let bps = match value {
+        Value::String(text) => Decimal::from_str_exact(text).ok(),
+        Value::Number(number) => Decimal::from_str_exact(&number.to_string()).ok(),
+        _ => None,
+    };
+
+    bps.filter(|bps| *bps > Decimal::ZERO && *bps <= Decimal::from(10_000))
+        .map(|bps| bps * Decimal::from(PRIORITY_FEE_RATE_PER_BPS))
+        .filter(|rate| rate.fract().is_zero())
+        .and_then(|rate| rate.to_u32())
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "`{HYPERLIQUID_PRIORITY_FEE_BPS_PARAM}` must be positive, at most 10000 and have \
+                 at most four decimal places, was {value}"
+            )
+        })
+}
+
+/// Adds a requested priority fee to the grouping of an order action.
+///
+/// # Errors
+///
+/// Returns an error if the action has a TP/SL grouping, if its orders are neither all IOC nor all
+/// post-only without reduce-only, or if one of them is for a HIP-4 outcome.
+pub(crate) fn resolve_priority_grouping(
+    grouping: HyperliquidExchangeGrouping,
+    rate: Option<u32>,
+    orders: &[HyperliquidExchangePlaceOrderRequest],
+) -> anyhow::Result<HyperliquidExchangeGrouping> {
+    let Some(rate) = rate else {
+        return Ok(grouping);
+    };
+
+    let all_orders = |tif: HyperliquidExchangeTif| {
+        orders.iter().all(|order| {
+            matches!(&order.kind, HyperliquidExchangeOrderKind::Limit { limit } if limit.tif == tif)
+        })
+    };
+    let eligible = all_orders(HyperliquidExchangeTif::Ioc)
+        || (all_orders(HyperliquidExchangeTif::Alo) && orders.iter().all(|o| !o.reduce_only));
+
+    anyhow::ensure!(
+        eligible && grouping == HyperliquidExchangeGrouping::Na,
+        "`{HYPERLIQUID_PRIORITY_FEE_BPS_PARAM}` requires ungrouped orders that are all IOC, or all \
+         post-only and not reduce-only"
+    );
+    anyhow::ensure!(
+        orders
+            .iter()
+            .all(|order| !HyperliquidAssetId(order.asset).is_outcome()),
+        "`{HYPERLIQUID_PRIORITY_FEE_BPS_PARAM}` is not supported for HIP-4 outcomes"
+    );
+
+    Ok(HyperliquidExchangeGrouping::Priority(rate))
+}
+
 pub(crate) fn is_false_or_none(value: &Option<bool>) -> bool {
     // Hyperliquid rejects cancel actions hashed with an explicit false fast flag
     *value != Some(true)
@@ -1266,8 +1342,131 @@ mod tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
 
     use super::*;
+
+    fn priority_params(value: Value) -> Params {
+        Params::new([(HYPERLIQUID_PRIORITY_FEE_BPS_PARAM.to_string(), value)].into())
+    }
+
+    fn limit_request(
+        tif: HyperliquidExchangeTif,
+        reduce_only: bool,
+    ) -> HyperliquidExchangePlaceOrderRequest {
+        HyperliquidExchangePlaceOrderRequest {
+            asset: 110_026,
+            is_buy: true,
+            price: dec!(39.902),
+            size: dec!(7.51),
+            reduce_only,
+            kind: HyperliquidExchangeOrderKind::Limit {
+                limit: HyperliquidExchangeLimitParams { tif },
+            },
+            cloid: None,
+        }
+    }
+
+    #[rstest]
+    #[case::integer(json!(9), 90_000)]
+    #[case::number(json!(8.5), 85_000)]
+    #[case::string(json!("8.021"), 80_210)]
+    #[case::trailing_zeros(json!("9.00000"), 90_000)]
+    #[case::smallest(json!("0.0001"), 1)]
+    #[case::largest(json!(10_000), 100_000_000)]
+    fn test_parse_priority_fee_rate(#[case] value: Value, #[case] expected: u32) {
+        let rate = parse_priority_fee_rate(Some(&priority_params(value))).unwrap();
+        assert_eq!(rate, Some(expected));
+    }
+
+    #[rstest]
+    #[case::zero(json!(0))]
+    #[case::negative(json!("-9"))]
+    #[case::fifth_decimal_place(json!("8.00001"))]
+    #[case::above_maximum(json!("10000.0001"))]
+    #[case::beyond_decimal(json!("79228162514264337593543950336"))]
+    #[case::text(json!("fast"))]
+    #[case::boolean(json!(true))]
+    #[case::null(Value::Null)]
+    fn test_parse_priority_fee_rate_rejects_invalid_value(#[case] value: Value) {
+        let error = parse_priority_fee_rate(Some(&priority_params(value))).unwrap_err();
+        assert!(error.to_string().starts_with("`priority_fee_bps` must be"));
+    }
+
+    #[rstest]
+    fn test_parse_priority_fee_rate_absent() {
+        let other = Params::new([("market_order_slippage_bps".to_string(), json!(50))].into());
+        assert_eq!(parse_priority_fee_rate(None).unwrap(), None);
+        assert_eq!(parse_priority_fee_rate(Some(&other)).unwrap(), None);
+    }
+
+    #[rstest]
+    #[case::ioc(vec![limit_request(HyperliquidExchangeTif::Ioc, false)])]
+    #[case::reduce_only_ioc(vec![
+        limit_request(HyperliquidExchangeTif::Ioc, true),
+        limit_request(HyperliquidExchangeTif::Ioc, false),
+    ])]
+    #[case::post_only(vec![
+        limit_request(HyperliquidExchangeTif::Alo, false),
+        limit_request(HyperliquidExchangeTif::Alo, false),
+    ])]
+    fn test_resolve_priority_grouping(#[case] orders: Vec<HyperliquidExchangePlaceOrderRequest>) {
+        let na = HyperliquidExchangeGrouping::Na;
+        let paid = resolve_priority_grouping(na, Some(90_000), &orders).unwrap();
+        assert_eq!(paid, HyperliquidExchangeGrouping::Priority(90_000));
+        assert_eq!(resolve_priority_grouping(na, None, &orders).unwrap(), na);
+    }
+
+    #[rstest]
+    #[case::gtc(
+        HyperliquidExchangeGrouping::Na,
+        vec![limit_request(HyperliquidExchangeTif::Gtc, false)],
+    )]
+    #[case::reduce_only_post_only(
+        HyperliquidExchangeGrouping::Na,
+        vec![limit_request(HyperliquidExchangeTif::Alo, true)],
+    )]
+    #[case::mixed(
+        HyperliquidExchangeGrouping::Na,
+        vec![
+            limit_request(HyperliquidExchangeTif::Ioc, false),
+            limit_request(HyperliquidExchangeTif::Alo, false),
+        ],
+    )]
+    #[case::trigger(
+        HyperliquidExchangeGrouping::Na,
+        vec![HyperliquidExchangePlaceOrderRequest {
+            kind: HyperliquidExchangeOrderKind::Trigger {
+                trigger: HyperliquidExchangeTriggerParams {
+                    is_market: true,
+                    trigger_px: dec!(39),
+                    tpsl: HyperliquidExchangeTpSl::Sl,
+                },
+            },
+            ..limit_request(HyperliquidExchangeTif::Ioc, false)
+        }],
+    )]
+    #[case::tpsl_group(
+        HyperliquidExchangeGrouping::NormalTpsl,
+        vec![limit_request(HyperliquidExchangeTif::Ioc, false)],
+    )]
+    #[case::outcome(
+        HyperliquidExchangeGrouping::Na,
+        vec![HyperliquidExchangePlaceOrderRequest {
+            asset: HyperliquidAssetId::outcome(25, 0).to_raw(),
+            ..limit_request(HyperliquidExchangeTif::Ioc, false)
+        }],
+    )]
+    fn test_resolve_priority_grouping_rejects_ineligible_orders(
+        #[case] grouping: HyperliquidExchangeGrouping,
+        #[case] orders: Vec<HyperliquidExchangePlaceOrderRequest>,
+    ) {
+        let error = resolve_priority_grouping(grouping, Some(90_000), &orders).unwrap_err();
+        assert!(error.to_string().starts_with("`priority_fee_bps`"));
+
+        let unpaid = resolve_priority_grouping(grouping, None, &orders).unwrap();
+        assert_eq!(unpaid, grouping);
+    }
 
     #[rstest]
     fn test_make_fill_trade_id_is_stable() {
