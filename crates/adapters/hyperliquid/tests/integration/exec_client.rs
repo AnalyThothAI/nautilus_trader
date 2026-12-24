@@ -59,7 +59,9 @@ use nautilus_common::{
     testing::wait_until_async,
 };
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_execution::engine::ExecutionEngine;
+use nautilus_execution::{
+    engine::ExecutionEngine, reconciliation::generate_reconciliation_order_events,
+};
 use nautilus_hyperliquid::{
     HyperliquidHttpClient, HyperliquidWebSocketClient,
     common::{
@@ -4609,6 +4611,117 @@ async fn test_partly_filled_ioc_closes_from_the_stream(#[case] fill_first: bool)
             .lookup_context(&order.client_order_id()),
         None
     );
+
+    client.disconnect().await.unwrap();
+}
+
+// The venue shrinks a reduce-only order to the position before it matches. The remaining size of
+// its last row then counts from the position, and the stream cannot tell that the fills are complete
+#[rstest]
+#[case::position_closed("0.0", OrderStatus::Filled, "0.00004")]
+#[case::remainder_canceled("0.00003", OrderStatus::Canceled, "0.0001")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
+    #[case] remaining: &str,
+    #[case] expected_status: OrderStatus,
+    #[case] expected_qty: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut order = make_limit_order_with_flags("O-IOC-REDUCE", TimeInForce::Ioc, false, true);
+    let cloid = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": [
+            {"filled": {"totalSz": "0.00004", "avgPx": "56730.0", "oid": 12345}},
+        ]}},
+    }));
+    client.submit_order(make_submit_cmd(&order)).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let row = |status: &str, sz: &str| {
+        json!({
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "56730.0", "sz": sz, "oid": 12345,
+                "timestamp": ts_ms, "origSz": "0.0001", "cloid": cloid, "reduceOnly": true,
+            },
+            "status": status,
+            "statusTimestamp": ts_ms,
+        })
+    };
+    let mut fill = user_fill("BTC", 12345);
+    fill["px"] = json!("56730.0");
+    fill["sz"] = json!("0.00004");
+    fill["time"] = json!(ts_ms);
+    fill["cloid"] = cloid.clone();
+    fill["dir"] = json!("Close Short");
+
+    for frame in [
+        json!({"channel": "user", "data": {"fills": [fill]}}),
+        order_updates_frame(&[row("open", "0.0001"), row("filled", remaining)]),
+    ] {
+        state.stream_frames.send(frame).unwrap();
+    }
+
+    for event in
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await
+    {
+        order.apply(event).unwrap();
+    }
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+
+    let mut answer = row("filled", remaining);
+    answer["order"]["tif"] = json!("Ioc");
+    answer["order"]["orderType"] = json!("Limit");
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.order_status_response.lock().await = Some(json!({"status": "order", "order": answer}));
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    client
+        .query_order(make_query_order_cmd(
+            order.client_order_id(),
+            order.venue_order_id(),
+        ))
+        .unwrap();
+
+    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(500)).await;
+    let [report] = reports.as_slice() else {
+        panic!("expected one report: {reports:?}");
+    };
+    let instrument = cache
+        .borrow()
+        .instrument(&order.instrument_id())
+        .unwrap()
+        .clone();
+    let events = generate_reconciliation_order_events(
+        &order,
+        report,
+        Some(&instrument),
+        UnixNanos::from(ts_ms * 1_000_000),
+    );
+    assert_eq!(events.len(), 1, "no fill may be inferred: {events:?}");
+
+    for event in events {
+        order.apply(event).unwrap();
+    }
+
+    assert_eq!(order.status(), expected_status);
+    assert_eq!(order.quantity(), Quantity::from(expected_qty));
+    assert_eq!(order.filled_qty(), Quantity::from("0.00004"));
 
     client.disconnect().await.unwrap();
 }
@@ -13854,7 +13967,27 @@ async fn test_generate_mass_status_clamps_reduce_only_filled_report_to_fills(
 }
 
 #[rstest]
-#[case::canceled_order("canceled", "0.0005", true, "0.001", "0.0015")]
+#[case::canceled_order("canceled", "0.0005", "0.001")]
+#[case::canceled_remainder("filled", "0.0005", "0.0012")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_clamps_canceled_reduce_only_report_to_fills(
+    #[case] status: &str,
+    #[case] sz: &str,
+    #[case] fill_total: &str,
+) {
+    let history = capped_stop_history(status, sz, true);
+    let fills = json!([capped_stop_fill(fill_total, 1_754_000_001_000, 4)]);
+
+    let report = capped_stop_report(history, fills, None).await;
+
+    // The remainder was canceled, so the order keeps its size
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.quantity, Quantity::from("0.002"));
+    assert_eq!(report.filled_qty, Quantity::from(fill_total));
+}
+
+#[rstest]
+#[case::canceled_not_reduce_only("canceled", "0.0005", false, "0.001", "0.0015")]
 #[case::fills_cover_filled_qty("filled", "0.0", true, "0.0025", "0.002")]
 #[case::not_reduce_only("filled", "0.0", false, "0.0015", "0.002")]
 #[tokio::test(flavor = "multi_thread")]
@@ -14844,8 +14977,8 @@ async fn capped_stop_single_report(
 }
 
 // The single-order lookup must agree with mass status: a reduce-only stop the venue reports
-// `filled` past its fills is clamped to them when the fill history is complete, and every other
-// outcome keeps the venue quantity. Only a reduce-only `Filled` report requests fills
+// past its fills is clamped to them when the fill history is complete, and every other
+// outcome keeps the venue quantity. Only a reduce-only report with a filled size requests fills
 #[rstest]
 #[case::complete_fills(true, "filled", "0.0", SingleOrderFills::Complete, ("0.0015", "0.0015"), 1)]
 #[case::fills_at_venue_cap(true, "filled", "0.0", SingleOrderFills::AtVenueCap, ("0.002", "0.002"), 1)]
@@ -14853,7 +14986,12 @@ async fn capped_stop_single_report(
 #[case::fills_request_fails(true, "filled", "0.0", SingleOrderFills::RequestFails, ("0.002", "0.002"), 1)]
 #[case::no_fills(true, "filled", "0.0", SingleOrderFills::Empty, ("0.002", "0.002"), 1)]
 #[case::not_reduce_only(false, "filled", "0.0", SingleOrderFills::Complete, ("0.002", "0.002"), 0)]
-#[case::canceled(true, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 0)]
+#[case::canceled(true, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
+#[case::canceled_past_fills(true, "canceled", "0.0002", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
+#[case::remainder_past_fills(true, "filled", "0.0002", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
+#[case::remainder_at_venue_cap(true, "filled", "0.0002", SingleOrderFills::AtVenueCap, ("0.002", "0.0018"), 1)]
+#[case::canceled_unfilled(true, "canceled", "0.002", SingleOrderFills::Complete, ("0.002", "0"), 0)]
+#[case::remainder_not_reduce_only(false, "filled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 0)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_order_status_report_clamps_reduce_only_fill_to_fills(
     #[case] reduce_only: bool,

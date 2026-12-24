@@ -449,10 +449,13 @@ when flat positions are omitted from the reports. See
 Hyperliquid can report a reduce-only order as `filled` with nothing remaining once it closes a position
 smaller than the order. During startup mass status or a single-order `orderStatus` lookup, the adapter
 clamps such an order to its total fills. Thus, it closes `Filled` at a quantity smaller than the submitted
-size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
-Otherwise the adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
+size. A reduce-only order that ends with a canceled remainder counts what the venue took off it as filled in
+the same way. The adapter clamps its filled quantity too, and it closes `Canceled` at the submitted size. The
+clamp applies only when the `userFills` history is complete and under its 2,000-record limit. Otherwise the
+adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
 
-For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
+For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported with a filled
+quantity and either `Filled` or `Canceled`.
 `QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 
 #### Command and direct requests
