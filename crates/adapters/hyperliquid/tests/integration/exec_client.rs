@@ -486,7 +486,10 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 Json(json!({"status": "unknownOid"})).into_response()
             }
         }
-        "userFills" => handle_info_user_fills(&state).await,
+        "userFills" => handle_info_user_fills(&state, None).await,
+        "userFillsByTime" => {
+            handle_info_user_fills(&state, request_body["startTime"].as_u64()).await
+        }
         "historicalOrders" => {
             if state
                 .fail_historical_orders_count
@@ -565,7 +568,7 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
     }
 }
 
-async fn handle_info_user_fills(state: &TestServerState) -> Response {
+async fn handle_info_user_fills(state: &TestServerState, start_time: Option<u64>) -> Response {
     if state.pause_next_user_fills.swap(false, Ordering::AcqRel) {
         state.info_started.notify_one();
         state.info_release.notified().await;
@@ -585,11 +588,17 @@ async fn handle_info_user_fills(state: &TestServerState) -> Response {
             .into_response();
     }
 
-    if let Some(body) = state.user_fills_response.lock().await.clone() {
-        Json(body).into_response()
-    } else {
-        Json(json!([])).into_response()
+    let mut body = state
+        .user_fills_response
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| json!([]));
+
+    if let (Some(start_time), Some(rows)) = (start_time, body.as_array_mut()) {
+        rows.retain(|row| row["time"].as_u64() >= Some(start_time));
     }
+    Json(body).into_response()
 }
 
 async fn handle_exchange(
@@ -4858,7 +4867,7 @@ async fn history_reads(info_requests: &tokio::sync::Mutex<Vec<Value>>) -> Vec<St
         .await
         .iter()
         .filter_map(|request| request["type"].as_str())
-        .filter(|kind| matches!(*kind, "historicalOrders" | "userFills"))
+        .filter(|kind| matches!(*kind, "historicalOrders" | "userFills" | "userFillsByTime"))
         .map(String::from)
         .collect()
 }
@@ -14908,6 +14917,7 @@ async fn test_modify_order_missing_asset_emits_denial() {
 #[derive(Clone, Copy, Debug)]
 enum SingleOrderFills {
     Complete,
+    AfterFullHistory,
     AtVenueCap,
     Incomplete,
     RequestFails,
@@ -14921,8 +14931,13 @@ fn single_order_fills(kind: SingleOrderFills) -> Value {
     ]);
 
     match kind {
-        SingleOrderFills::AtVenueCap => {
+        SingleOrderFills::AfterFullHistory => {
             let template = user_fill("ETH", 1);
+            pad_to_venue_cap(&mut fills, &template, &["oid"]);
+        }
+        SingleOrderFills::AtVenueCap => {
+            let mut template = user_fill("ETH", 1);
+            template["time"] = json!(1_754_000_002_000_u64);
             pad_to_venue_cap(&mut fills, &template, &["oid"]);
         }
         SingleOrderFills::Incomplete => {
@@ -14940,11 +14955,11 @@ async fn user_fills_reads(state: &TestServerState) -> usize {
     history_reads(&state.info_requests)
         .await
         .iter()
-        .filter(|kind| *kind == "userFills")
+        .filter(|kind| *kind == "userFillsByTime")
         .count()
 }
 
-// Returns the lookup's report and how many userFills requests it made
+// Returns the lookup's report and how many fill requests it made
 async fn capped_stop_single_report(
     status_row: Value,
     fills: SingleOrderFills,
@@ -14981,6 +14996,7 @@ async fn capped_stop_single_report(
 // outcome keeps the venue quantity. Only a reduce-only report with a filled size requests fills
 #[rstest]
 #[case::complete_fills(true, "filled", "0.0", SingleOrderFills::Complete, ("0.0015", "0.0015"), 1)]
+#[case::fills_after_full_history(true, "filled", "0.0", SingleOrderFills::AfterFullHistory, ("0.0015", "0.0015"), 1)]
 #[case::fills_at_venue_cap(true, "filled", "0.0", SingleOrderFills::AtVenueCap, ("0.002", "0.002"), 1)]
 #[case::incomplete_fills(true, "filled", "0.0", SingleOrderFills::Incomplete, ("0.002", "0.002"), 1)]
 #[case::fills_request_fails(true, "filled", "0.0", SingleOrderFills::RequestFails, ("0.002", "0.002"), 1)]
@@ -14989,6 +15005,7 @@ async fn capped_stop_single_report(
 #[case::canceled(true, "canceled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
 #[case::canceled_past_fills(true, "canceled", "0.0002", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
 #[case::remainder_past_fills(true, "filled", "0.0002", SingleOrderFills::Complete, ("0.002", "0.0015"), 1)]
+#[case::remainder_after_full_history(true, "filled", "0.0002", SingleOrderFills::AfterFullHistory, ("0.002", "0.0015"), 1)]
 #[case::remainder_at_venue_cap(true, "filled", "0.0002", SingleOrderFills::AtVenueCap, ("0.002", "0.0018"), 1)]
 #[case::canceled_unfilled(true, "canceled", "0.002", SingleOrderFills::Complete, ("0.002", "0"), 0)]
 #[case::remainder_not_reduce_only(false, "filled", "0.0005", SingleOrderFills::Complete, ("0.002", "0.0015"), 0)]

@@ -451,11 +451,12 @@ smaller than the order. During startup mass status or a single-order `orderStatu
 clamps such an order to its total fills. Thus, it closes `Filled` at a quantity smaller than the submitted
 size. A reduce-only order that ends with a canceled remainder counts what the venue took off it as filled in
 the same way. The adapter clamps its filled quantity too, and it closes `Canceled` at the submitted size. The
-clamp applies only when the `userFills` history is complete and under its 2,000-record limit. Otherwise the
+clamp applies only when the fill history is complete and under the venue's 2,000-record limit. Otherwise the
 adapter keeps the venue's quantity, and reconciliation can infer the missing fill.
 
-For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported with a filled
-quantity and either `Filled` or `Canceled`.
+Mass status reads the whole `userFills` history. A single-order lookup reads `userFillsByTime` from the
+order's own time, so an account with more than 2,000 fills behind it keeps the clamp. It does so only for a
+reduce-only order reported with a filled quantity and either `Filled` or `Canceled`.
 `QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 
 #### Command and direct requests
