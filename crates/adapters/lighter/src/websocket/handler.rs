@@ -42,7 +42,9 @@ use nautilus_live::book::{
     snapshot::{PendingSnapshot, SnapshotGate},
 };
 use nautilus_model::{
-    identifiers::AccountId, instruments::InstrumentAny, reports::PositionStatusReport,
+    identifiers::AccountId,
+    instruments::{Instrument, InstrumentAny},
+    reports::PositionStatusReport,
     types::Currency,
 };
 use nautilus_network::{
@@ -59,6 +61,7 @@ use zeroize::Zeroize;
 
 use super::{
     account_state::LighterAccountStateReconciler,
+    client::AccountSession,
     error::LighterWsError,
     messages::{
         AccountStream, ExecutionReport, LighterAsset, LighterBinaryOptionMarketStatsFrame,
@@ -68,9 +71,10 @@ use super::{
         SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
-        parse_ws_bar, parse_ws_binary_option_position_status_report, parse_ws_funding_rate_update,
-        parse_ws_index_price_update, parse_ws_mark_price_update, parse_ws_position_status_report,
-        parse_ws_quote_tick, parse_ws_spot_index_price_update, parse_ws_trade_tick,
+        match_order, parse_ws_bar, parse_ws_binary_option_position_status_report,
+        parse_ws_funding_rate_update, parse_ws_index_price_update, parse_ws_mark_price_update,
+        parse_ws_position_status_report, parse_ws_quote_tick, parse_ws_spot_index_price_update,
+        parse_ws_trade_tick,
     },
 };
 use crate::{
@@ -171,11 +175,13 @@ pub enum HandlerCommand {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
     SendTxBatch {
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
         response_tx: tokio::sync::oneshot::Sender<Result<(), LighterWsError>>,
     },
 }
@@ -459,7 +465,13 @@ impl FeedHandler {
         &self,
         payload: String,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
+        // Quota, nonce and handler queues may have outlived the account connection.
+        if account_session.is_some_and(|session| !session.is_current()) {
+            return Err(SendError::ConnectionChanged.into());
+        }
+
         if let Some(client) = &self.inner {
             match client
                 .send_text_on_connection(payload, None, connection_epoch)
@@ -529,6 +541,7 @@ impl FeedHandler {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let request = LighterWsRequest::SendTx {
             data: super::messages::LighterWsSendTx {
@@ -545,7 +558,10 @@ impl FeedHandler {
                     payload.len(),
                 );
 
-                match self.send_once(payload, connection_epoch).await {
+                match self
+                    .send_once(payload, connection_epoch, account_session)
+                    .await
+                {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         log::debug!("Error dispatching Lighter sendTx (tx_type={tx_type}): {e}");
@@ -689,9 +705,9 @@ impl FeedHandler {
                         HandlerCommand::SetExecutionContext { account_id, account_index } => {
                             self.exec_account = Some((account_id, account_index));
                         }
-                        HandlerCommand::SendTxBatch { data, connection_epoch, response_tx } => {
+                        HandlerCommand::SendTxBatch { data, connection_epoch, account_session, response_tx } => {
                             let result = match serde_json::to_string(&LighterWsRequest::SendTxBatch { data }) {
-                                Ok(payload) => self.send_once(payload, connection_epoch).await,
+                                Ok(payload) => self.send_once(payload, connection_epoch, account_session).await,
                                 Err(e) => Err(LighterWsError::Client(format!("failed to serialize Lighter sendTxBatch: {e}"))),
                             };
                             let _ = response_tx.send(result);
@@ -701,10 +717,11 @@ impl FeedHandler {
                             tx_type,
                             tx_info,
                             connection_epoch,
+                            account_session,
                             response_tx,
                         } => {
                             let result = self
-                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch)
+                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch, account_session)
                                 .await;
 
                             if response_tx.send(result).is_err() {
@@ -1311,6 +1328,7 @@ impl FeedHandler {
                 true,
                 Some(send_tx_rejected_from_error_body(
                     error,
+                    SendTxResponseMetadata::from_json(value),
                     SendTxRejectionSource::Ack,
                     Some(tx_hash),
                 )),
@@ -1569,7 +1587,10 @@ impl FeedHandler {
                 ));
                 msgs
             }
-            LighterWsFrame::AccountAllTrades { ref trades, .. } => {
+            LighterWsFrame::AccountAllTrades { mut trades, .. } => {
+                for matches in trades.values_mut() {
+                    matches.sort_by_key(match_order);
+                }
                 let mut msgs = self.handle_account_trades(trades.values().flatten(), ts_init);
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Trades,
@@ -1578,11 +1599,16 @@ impl FeedHandler {
             }
             LighterWsFrame::AccountAllPositionsSnapshot {
                 ref positions,
+                transaction_time,
                 ref bo_positions,
                 ..
             } => {
-                let mut msgs =
-                    self.handle_account_positions(positions, ts_init, PositionFrameType::Snapshot);
+                let mut msgs = self.handle_account_positions(
+                    positions,
+                    transaction_time,
+                    ts_init,
+                    PositionFrameType::Snapshot,
+                );
 
                 if let Some(msg) = self.handle_account_bo_positions(
                     bo_positions.as_ref(),
@@ -1599,11 +1625,16 @@ impl FeedHandler {
             }
             LighterWsFrame::AccountAllPositions {
                 ref positions,
+                transaction_time,
                 ref bo_positions,
                 ..
             } => {
-                let mut msgs =
-                    self.handle_account_positions(positions, ts_init, PositionFrameType::Update);
+                let mut msgs = self.handle_account_positions(
+                    positions,
+                    transaction_time,
+                    ts_init,
+                    PositionFrameType::Update,
+                );
 
                 if let Some(msg) = self.handle_account_bo_positions(
                     bo_positions.as_ref(),
@@ -2023,12 +2054,21 @@ impl FeedHandler {
 
         match parse_ws_quote_tick(ticker, instrument.value(), timestamp, ts_init) {
             Ok(Some(quote)) => vec![NautilusWsMessage::Quote(quote)],
-            Ok(None) => {
-                log::debug!(
-                    "Skipping Lighter ticker for market_index={market_index}: one-sided book",
-                );
-                Vec::new()
-            }
+            Ok(None) => match crate::common::parse::parse_millis_to_nanos(timestamp) {
+                Ok(ts_event) => vec![NautilusWsMessage::QuoteUnavailable(
+                    crate::data_types::LighterQuoteUnavailable {
+                        instrument_id: instrument.id(),
+                        ts_event,
+                        ts_init,
+                    },
+                )],
+                Err(e) => {
+                    log::error!(
+                        "Invalid Lighter ticker timestamp for market_index={market_index}: {e}"
+                    );
+                    Vec::new()
+                }
+            },
             Err(e) => {
                 log::error!("Error parsing Lighter ticker frame: {e}");
                 Vec::new()
@@ -2400,6 +2440,7 @@ impl FeedHandler {
     fn handle_account_positions(
         &self,
         positions: &AHashMap<Ustr, LighterPosition>,
+        transaction_time: Option<i64>,
         ts_init: UnixNanos,
         frame_type: PositionFrameType,
     ) -> Vec<NautilusWsMessage> {
@@ -2455,12 +2496,14 @@ impl FeedHandler {
                 vec![NautilusWsMessage::PositionSnapshot {
                     reports,
                     skipped_market_ids,
+                    transaction_time,
                 }]
             }
             PositionFrameType::Update => vec![NautilusWsMessage::PositionUpdate {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                transaction_time,
             }],
         }
     }
@@ -2730,7 +2773,7 @@ fn parse_send_tx_batch_response(
     value: &serde_json::Value,
     id: Option<&str>,
 ) -> Option<NautilusWsMessage> {
-    let body = value.get("error").unwrap_or(value);
+    let body = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
     let code = body.get("code").and_then(|v| v.as_i64());
 
     let (Some(id), Some(code)) = (id, code) else {
@@ -2758,16 +2801,12 @@ fn parse_send_tx_batch_response(
 fn parse_send_tx_response(value: &serde_json::Value) -> Option<NautilusWsMessage> {
     let code = value.get("code").and_then(|v| v.as_u64());
     match code {
-        Some(200) => {
-            log::debug!("Lighter WebSocket sendTx ack: {value}");
-
-            Some(NautilusWsMessage::SendTxAck {
-                connection_epoch: 0,
-                tx_hash: response_tx_hash(value),
-                code: 200,
-                metadata: SendTxResponseMetadata::from_json(value),
-            })
-        }
+        Some(200) => Some(NautilusWsMessage::SendTxAck {
+            connection_epoch: 0,
+            tx_hash: response_tx_hash(value),
+            code: 200,
+            metadata: SendTxResponseMetadata::from_json(value),
+        }),
         Some(code) => {
             if code == LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED {
                 log_integrator_not_approved();
@@ -2775,6 +2814,7 @@ fn parse_send_tx_response(value: &serde_json::Value) -> Option<NautilusWsMessage
 
             Some(send_tx_rejected_from_error_body(
                 value,
+                SendTxResponseMetadata::from_json(value),
                 SendTxRejectionSource::Ack,
                 response_tx_hash(value),
             ))
@@ -2815,7 +2855,12 @@ fn handle_bare_control_error(
             None
         };
 
-        send_tx_rejected_from_error_body(error, SendTxRejectionSource::BareError, tx_hash)
+        send_tx_rejected_from_error_body(
+            error,
+            SendTxResponseMetadata::from_json(value),
+            SendTxRejectionSource::BareError,
+            tx_hash,
+        )
     });
 
     (true, rejected)
@@ -2823,6 +2868,7 @@ fn handle_bare_control_error(
 
 fn send_tx_rejected_from_error_body(
     error: &serde_json::Value,
+    metadata: SendTxResponseMetadata,
     source: SendTxRejectionSource,
     tx_hash: Option<String>,
 ) -> NautilusWsMessage {
@@ -2839,6 +2885,7 @@ fn send_tx_rejected_from_error_body(
         code,
         message,
         tx_hash,
+        metadata,
     }
 }
 
@@ -4086,8 +4133,10 @@ mod tests {
                     reports,
                     closed_market_ids,
                     skipped_market_ids,
+                    transaction_time: told,
                 } => {
                     assert!(positions);
+                    assert_eq!(*told, Some(transaction_time));
                     assert_eq!(reports.len(), 1);
                     assert_eq!(reports[0].quantity, Quantity::from(amount));
                     assert_eq!(reports[0].ts_last, ts_init);
@@ -4126,6 +4175,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -4153,6 +4203,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -4184,6 +4235,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(closed_market_ids.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -4210,6 +4262,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(reports.is_empty());
                 assert!(skipped_market_ids.is_empty());
@@ -4236,6 +4289,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert_eq!(skipped_market_ids, &[999]);
                 assert!(reports.is_empty());
@@ -4261,6 +4315,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert_eq!(skipped_market_ids, &[0]);
                 assert!(reports.is_empty());
@@ -4286,6 +4341,7 @@ mod tests {
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(reports.is_empty());
                 assert!(closed_market_ids.is_empty());
@@ -4333,6 +4389,7 @@ mod tests {
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 assert!(skipped_market_ids.is_empty());
                 assert_eq!(reports.len(), 1);
@@ -4442,6 +4499,7 @@ mod tests {
             predicted_execution_time_ms: Some(1_751_465_475),
             volume_quota_remaining: Some(122),
             remaining_send_tx: Some(9),
+            remaining_cancel_tx: None,
         },
     )]
     #[case::error(
@@ -4483,6 +4541,51 @@ mod tests {
     }
 
     #[rstest]
+    fn tx_resources_survive_connection_stamping_and_unknown_fields() {
+        let mut handler = make_handler_with_account();
+        let ack = serde_json::json!({
+            "type": "jsonapi/sendtx", "code": 200, "tx_hash": "0000abcd",
+            "remaining_send_tx": 0, "remaining_cancel_tx": "9",
+            "volume_quota_remaining": "unknown",
+        });
+        let batch = serde_json::json!({
+            "type": "jsonapi/sendtxbatch", "id": "tx-batch:abc", "code": 200,
+            "tx_hash": ["abc"], "error": null, "remaining_send_tx": 0,
+            "remaining_cancel_tx": 9,
+        });
+        let error = serde_json::json!({
+            "id": "tx:0000abcd", "remaining_send_tx": 0,
+            "error": {"code": 23000, "message": "throttled", "remaining_cancel_tx": 9},
+        });
+
+        for frame in [ack, batch, error] {
+            let (_, response) = handler.handle_control_value(&frame);
+            let (epoch, resources) = match response.unwrap().with_connection_epoch(5) {
+                NautilusWsMessage::SendTxAck {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxBatchResult {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                }
+                | NautilusWsMessage::SendTxRejected {
+                    connection_epoch,
+                    metadata: resources,
+                    ..
+                } => (connection_epoch, resources),
+                other => panic!("expected transaction response, was {other:?}"),
+            };
+            assert_eq!(epoch, 5);
+            assert_eq!(resources.remaining_send_tx, Some(0));
+            assert_eq!(resources.remaining_cancel_tx, Some(9));
+            assert_eq!(resources.volume_quota_remaining, None);
+        }
+    }
+
+    #[rstest]
     #[case::complete(
         serde_json::json!(1_751_465_474_i64),
         serde_json::json!(123),
@@ -4490,6 +4593,7 @@ mod tests {
             predicted_execution_time_ms: Some(1_751_465_474),
             volume_quota_remaining: Some(123),
             remaining_send_tx: Some(0),
+            remaining_cancel_tx: None,
         },
     )]
     #[case::malformed_optional_fields(
@@ -4608,6 +4712,7 @@ mod tests {
                 code,
                 message,
                 tx_hash,
+                metadata: _,
             } => {
                 assert_eq!(connection_epoch, 0);
                 assert_eq!(source, SendTxRejectionSource::Ack);
@@ -5503,6 +5608,7 @@ mod tests {
                 )
                 .unwrap(),
                 connection_epoch: 0,
+                account_session: None,
                 response_tx,
             })
             .unwrap();

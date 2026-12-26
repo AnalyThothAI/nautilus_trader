@@ -15,6 +15,8 @@
 
 //! Python bindings for Lighter configuration.
 
+use std::num::NonZeroUsize;
+
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
 use nautilus_model::identifiers::{AccountId, Venue};
 use nautilus_network::websocket::TransportBackend;
@@ -182,6 +184,13 @@ impl LighterExecutionClientConfig {
         use_gtd = true,
         scheduled_cancel_timeout_secs = None,
         binary_options = None,
+        cancel_quota_per_min = None,
+        maker_api_key_index = None,
+        maker_private_key = None,
+        separate_maker_ws = false,
+        guard_early_cancels = false,
+        redundant_account_ws = false,
+        ws_connection_candidates = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -204,6 +213,13 @@ impl LighterExecutionClientConfig {
         use_gtd: bool,
         scheduled_cancel_timeout_secs: Option<u64>,
         binary_options: Option<LighterBinaryOptionsConfig>,
+        cancel_quota_per_min: Option<u32>,
+        maker_api_key_index: Option<u8>,
+        maker_private_key: Option<String>,
+        separate_maker_ws: bool,
+        guard_early_cancels: bool,
+        redundant_account_ws: bool,
+        ws_connection_candidates: Option<NonZeroUsize>,
     ) -> PyResult<Self> {
         validate_execution_venue(venue).map_err(to_pyvalue_err)?;
         validate_execution_ws_url(base_url_ws.as_deref()).map_err(to_pyvalue_err)?;
@@ -225,6 +241,13 @@ impl LighterExecutionClientConfig {
             account_index,
             api_key_index,
             private_key: private_key.map(SecretString::from),
+            maker_api_key_index,
+            maker_private_key: maker_private_key.map(SecretString::from),
+            separate_maker_ws,
+            guard_early_cancels,
+            redundant_account_ws,
+            ws_connection_candidates: ws_connection_candidates
+                .unwrap_or(defaults.ws_connection_candidates),
             base_url_http,
             base_url_ws,
             proxy_url,
@@ -233,6 +256,8 @@ impl LighterExecutionClientConfig {
             market_order_slippage_bps,
             rest_quota_per_min,
             sendtx_quota_per_min,
+            cancel_quota_per_min,
+            tx_activity: None,
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             use_gtd,
             scheduled_cancel_timeout_secs,

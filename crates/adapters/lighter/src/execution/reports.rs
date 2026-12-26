@@ -46,7 +46,7 @@ use nautilus_model::{
     events::OrderEventAny,
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
@@ -82,9 +82,9 @@ use crate::{
     common::{
         credential::{Credential, scrub_auth},
         enums::LighterOrderStatus,
-        parse::parse_optional_millis_to_nanos,
         symbol::MarketRegistry,
     },
+    execution::probes::ACKED_ORDER_PROBE_ATTEMPTS,
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient},
         models::{LighterOrder, LighterTrade},
@@ -103,8 +103,8 @@ use crate::{
             parse_http_order_to_report,
         },
         parse::{
-            LighterCommissionError, parse_lighter_trade_id, parse_optional_order_timestamp,
-            parse_ws_fill_report, trade_venue_order_id,
+            LighterCommissionError, fill_execution_time, match_order, parse_lighter_trade_id,
+            parse_optional_order_timestamp, parse_ws_fill_report, trade_venue_order_id,
         },
     },
 };
@@ -548,6 +548,7 @@ impl LighterExecutionClient {
         cmd: &GenerateOrderStatusReports,
         fills: Option<&[FillReport]>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.recover_retained_iocs(cmd);
         let mut client = self.report_client();
         client.exclude_binary_options = fills.is_some() && self.binary_options_config().is_none();
         let sweep = client.collect_order_status_reports(cmd).await;
@@ -745,6 +746,83 @@ impl LighterExecutionClient {
 
         result
     }
+
+    /// Continue recovery at the ordinary open-order sweep cadence after fast probes expire.
+    /// Only locally tracked, still-active signed IOC identities are eligible.
+    pub(super) fn recover_retained_iocs(&self, cmd: &GenerateOrderStatusReports) {
+        if !cmd.open_only {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.ioc_recovery).try_lock_owned() else {
+            return;
+        };
+        let Some(context) = self.child_probe_context() else {
+            return;
+        };
+        let cache = self.core.cache();
+        let mut retained = self.retained_iocs.lock();
+        retained.retain(|cloid| {
+            cache
+                .order_ref(cloid)
+                .is_some_and(|order| !order.is_closed())
+        });
+        let mut ids = retained.clone();
+        drop(retained);
+        ids.extend(self.dispatch.terminals_pending.lock().iter().filter_map(
+            |(cloid, terminal)| (terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS).then_some(*cloid),
+        ));
+        let probes: Vec<_> = ids
+            .into_iter()
+            .filter_map(|cloid| {
+                let order = cache.order_ref(&cloid)?;
+                if order.is_closed()
+                    || order.account_id() != Some(self.core.account_id)
+                    || cmd
+                        .instrument_id
+                        .is_some_and(|id| id != order.instrument_id())
+                {
+                    return None;
+                }
+                let identity = self.dispatch.order_identities.get(&cloid)?;
+                let signed = identity.signed_ioc()?;
+                Some(AckedOrderProbe {
+                    order: Box::new(order.cloned()),
+                    client_order_index: identity.client_order_index,
+                    connection_epoch: None,
+                    nonce: signed.nonce,
+                    api_key_index: signed.api_key_index,
+                    tx_hash: signed.tx_hash,
+                    submitted_at: signed.submitted_at,
+                    expected_delay_ms: signed.expected_delay_ms,
+                })
+            })
+            .collect();
+        drop(cache);
+
+        if probes.is_empty() {
+            return;
+        }
+        self.spawn_task("retained IOC recovery", async move {
+            let _guard = guard;
+
+            for probe in probes {
+                let cmd = QueryOrder::new(
+                    probe.order.trader_id(), None, probe.order.strategy_id(),
+                    probe.order.instrument_id(), probe.order.client_order_id(), probe.order.venue_order_id(),
+                    UUID4::new(), context.clock.get_time_ns(), None, None,
+                );
+                tokio::select! {
+                    () = context.cancellation_token.cancelled() => return Ok(()),
+                    result = query_unanswered_create(&cmd, &probe, &context) => {
+                        if let Err(e) = result {
+                            log::warn!("Lighter IOC outcome unresolved for {}: {}", probe.order.client_order_id(), scrub_auth(&format!("{e:#}")));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
 }
 
 pub(super) struct LighterReportClient {
@@ -789,9 +867,10 @@ impl LighterReportClient {
         cmd: &QueryOrder,
         emitter: &ExecutionEventEmitter,
         child_context: Option<&AckedOrderProbeContext>,
+        cached: Option<OrderAny>,
     ) -> anyhow::Result<()> {
         if let Some(context) = child_context
-            && let Some(probe) = AckedOrderProbe::for_query(cmd, &self.dispatch)
+            && let Some(probe) = AckedOrderProbe::for_query(cmd, &self.dispatch, cached)
         {
             return query_unanswered_create(cmd, &probe, context).await;
         }
@@ -1604,8 +1683,7 @@ pub(super) async fn collect_fill_reports(
         let page_oldest = response
             .trades
             .iter()
-            .filter_map(|trade| u64::try_from(trade.timestamp).ok())
-            .map(|timestamp_ms| UnixNanos::from(timestamp_ms.saturating_mul(1_000_000)))
+            .filter_map(|trade| fill_execution_time(trade).ok())
             .min();
 
         if let Some(page_oldest) = page_oldest {
@@ -1649,6 +1727,9 @@ pub(super) async fn collect_fill_reports(
         }
     }
 
+    // A block can span multiple descending pages.
+    reports.sort_by_key(|(key, _)| *key);
+    let reports = reports.into_iter().map(|(_, r)| r).collect();
     Ok(FillSweep {
         reports,
         trade_metadata,
@@ -1759,7 +1840,7 @@ fn collect_fill_report_from_trade(
     exclude_binary_options: bool,
     trade_metadata: &mut AHashMap<TradeId, RestTradeMetadata>,
     markets: &mut BTreeSet<i64>,
-    reports: &mut Vec<FillReport>,
+    reports: &mut Vec<((i64, i64), FillReport)>,
     covers_window: &mut bool,
 ) -> anyhow::Result<()> {
     if exclude_binary_options
@@ -1772,10 +1853,8 @@ fn collect_fill_report_from_trade(
         return Ok(());
     }
 
-    let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
-        .ok()
-        .flatten()
-        .is_some_and(|ts| outside_report_window(ts, start, end));
+    let outside_window =
+        fill_execution_time(trade).is_ok_and(|ts| outside_report_window(ts, start, end));
 
     if is_binary_option_settlement_trade(registry, trade) {
         record_settlement_if_owned(dispatch, trade, Some(account_index));
@@ -1826,7 +1905,7 @@ fn collect_fill_report_from_trade(
     });
 
     markets.insert(trade.market_id);
-    reports.push(report);
+    reports.push((match_order(trade), report));
     Ok(())
 }
 
@@ -2028,10 +2107,17 @@ pub(super) fn execution_instruments_pending_with_events(
     let cache = core.cache();
     let mut pending = AHashSet::new();
     dispatch.any_order_identity(|cloid, identity, retired| {
-        if (identity.has_inferred_fills()
-            && cache.order(cloid).map_or(!retired, |order| {
-                !order.is_closed() || inferred_reconciliation_trade_ids(&order).is_err()
-            }))
+        let unresolved_ioc = !retired
+            && identity.signed_ioc().is_some()
+            && cache
+                .order_ref(cloid)
+                .is_none_or(|order| !order.is_closed());
+
+        if unresolved_ioc
+            || (identity.has_inferred_fills()
+                && cache.order(cloid).map_or(!retired, |order| {
+                    !order.is_closed() || inferred_reconciliation_trade_ids(&order).is_err()
+                }))
             || dispatch.has_pending_modify(cloid)
             || dispatch.terminals_pending.lock().contains_key(cloid)
             || events.get(cloid).is_some_and(|deferred| {
@@ -2782,6 +2868,22 @@ pub(super) fn restore_reconciled_order(
     }
 }
 
+/// By when the venue had executed a trade, in microseconds. A trade without an execution time had
+/// been executed when it was told, up to some hundred milliseconds after its block started. `None`
+/// for times the trade dispatch refuses, so that such a copy leaves no trace.
+pub(super) fn trade_executed_by(
+    trade: &crate::http::models::LighterTrade,
+    ts_init: UnixNanos,
+) -> Option<i64> {
+    let executed = fill_execution_time(trade).ok()?;
+    let by = if trade.transaction_time == 0 {
+        ts_init
+    } else {
+        executed
+    };
+    i64::try_from(by.as_u64().div_ceil(1_000)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2849,6 +2951,7 @@ mod tests {
             LighterProductType, LighterTriggerStatus,
         },
         config::LighterExecutionClientConfig,
+        execution::fixtures::TEST_API_KEY_INDEX,
         http::models::{LighterOrder, LighterOrders, LighterTrade},
         websocket::{
             dispatch::{
@@ -2895,7 +2998,9 @@ mod tests {
         register_test_instrument(&client, &cache);
         client.clock = &CLOCK;
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         let rig = dispatcher_rig("BOUNDED-ORDER");
         let mut order = dispatcher_test_order(&rig, LighterOrderStatus::Filled);
         let mut trade = dispatcher_test_trade(&rig, true);
@@ -2907,6 +3012,7 @@ mod tests {
         trade.bid_id = order.order_index;
         trade.bid_id_str = Some(order.order_id.clone());
         trade.timestamp = fill_millis;
+        trade.transaction_time = fill_millis * 1_000;
         trade.size = order.filled_base_amount;
         trade.usd_amount = order.filled_quote_amount;
         let venue_order_id = VenueOrderId::new(&order.order_id);
@@ -3667,7 +3773,7 @@ mod tests {
         let child_context = client.child_probe_context();
         client
             .order_report_client()
-            .query_order(&query_cmd, &client.emitter, child_context.as_ref())
+            .query_order(&query_cmd, &client.emitter, child_context.as_ref(), None)
             .await
             .unwrap();
         let query_events = drain_events(&mut rx);
@@ -4587,7 +4693,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -4654,7 +4760,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[]);
+            .replace_position_snapshot(std::slice::from_ref(&report), &[], &[], None);
 
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
@@ -4922,7 +5028,9 @@ mod tests {
         let later = later_order(rig.instrument_id, later_id);
         let later_index = if acceptance_pending {
             let index = client.dispatch.register_create_identity(&later).unwrap();
-            client.dispatch.mark_order_submission(&later_id, 21);
+            client
+                .dispatch
+                .mark_order_submission(&later_id, TEST_API_KEY_INDEX, 21, "tx-test");
             assert_eq!(
                 client
                     .dispatch
@@ -4949,10 +5057,12 @@ mod tests {
         first.size = Decimal::new(1, 3);
         first.usd_amount = first.size * first.price;
         first.timestamp -= 10;
+        first.transaction_time -= 10_000;
         let mut last = first.clone();
         last.trade_id += 1;
         last.trade_id_str = Some(last.trade_id.to_string());
         last.timestamp += 20;
+        last.transaction_time += 20_000;
         trade.trade_id += 2;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.bid_id = later_venue.as_str().parse().unwrap();
@@ -5212,7 +5322,9 @@ mod tests {
         }
 
         if first_live {
-            client.dispatch.mark_order_submission(&rig.cloid, 11);
+            client
+                .dispatch
+                .mark_order_submission(&rig.cloid, TEST_API_KEY_INDEX, 11, "tx-test");
             dispatch_lighter_trade(
                 &trade,
                 &client.dispatch,

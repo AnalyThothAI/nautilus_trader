@@ -1008,10 +1008,12 @@ fn take_covered_terminal(
         return None;
     }
 
+    // A retained signed IOC is never forced past fills its identity has not yet covered.
     let covered = if terminal.requires_complete_fills() {
         identity.filled_qty_with_deferred(&[]) == Some(terminal.order.filled_base_amount)
     } else {
-        force || identity.filled_qty() >= terminal.order.filled_base_amount
+        (force && identity.signed_ioc().is_none())
+            || identity.filled_qty() >= terminal.order.filled_base_amount
     };
 
     covered.then(|| {
@@ -1743,10 +1745,10 @@ mod tests {
             },
             probes::{
                 ACKED_ORDER_PROBE_ATTEMPTS, AckedOrderProbe, AckedOrderProbeContext,
-                confirm_modify_order, flush_modify_events, handle_account_tx,
-                probe_acked_create_report, recover_acked_action_report, recover_modify_from_order,
-                recover_terminal_modify, reject_modify_order, release_modify_events,
-                release_terminal_modify, resolve_acked_action,
+                confirm_modify_order, flush_modify_events, handle_account_tx, probe_resting_order,
+                recover_acked_action_report, recover_modify_from_order, recover_terminal_modify,
+                reject_modify_order, release_modify_events, release_terminal_modify,
+                resolve_acked_action,
             },
             reports::{
                 AppliedFillSubscription, FillSweep, cached_position_reports, defer_reconciled_fill,
@@ -2015,7 +2017,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&positions, &[], &[]);
+            .replace_position_snapshot(&positions, &[], &[], None);
         let mut external = frame.clone();
         external.order_index += 1;
         external.order_id = external.order_index.to_string();
@@ -2513,6 +2515,7 @@ mod tests {
         trade.trade_id += 1;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.timestamp += 1;
+        trade.transaction_time += 1_000;
 
         trade.size = if reduced {
             Decimal::new(20, 4)
@@ -3144,6 +3147,7 @@ mod tests {
             later.trade_id += 1;
             later.trade_id_str = Some(later.trade_id.to_string());
             later.timestamp += 1;
+            later.transaction_time += 1_000;
             later.size = Decimal::new(10, 4);
             later.usd_amount = later.size * later.price;
             rest_order.filled_base_amount += later.size;
@@ -3450,6 +3454,7 @@ mod tests {
             late.trade_id += 1;
             late.trade_id_str = Some(late.trade_id.to_string());
             late.timestamp += 1;
+            late.transaction_time += 1_000;
             late.size = Decimal::new(10, 4);
             late.usd_amount = late.size * late.price;
             order.filled_base_amount += late.size;
@@ -3594,6 +3599,7 @@ mod tests {
         trade.trade_id += 1;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.timestamp += 1;
+        trade.transaction_time += 1_000;
         trade.size = Decimal::new(10, 4);
         trade.usd_amount = trade.size * trade.price;
         dispatch_terminal_modify_test_trade(&rig, &trade, UnixNanos::from(4));
@@ -3640,6 +3646,7 @@ mod tests {
         last.trade_id += 1;
         last.trade_id_str = Some(last.trade_id.to_string());
         last.timestamp += 1;
+        last.transaction_time += 1_000;
         last.size = Decimal::new(10, 4);
         last.usd_amount = last.size * last.price;
         latest.filled_base_amount += last.size;
@@ -4895,9 +4902,12 @@ mod tests {
         let mut factory = test_order_factory();
         let cached = test_limit_order(&mut factory, instrument, id.as_str());
         let index = client.dispatch.register_create_identity(&cached).unwrap();
-        client
-            .dispatch
-            .mark_order_submission(&id, TEST_SUBMISSION_NONCE);
+        client.dispatch.mark_order_submission(
+            &id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         cache_accepted_order(&cache, cached, venue, Some(client_id()));
         client.dispatch.mark_accepted_emitted(id);
         let mut order = reconciliation_raw_order(index, venue, LighterOrderStatus::Canceled);
@@ -4962,7 +4972,19 @@ mod tests {
             }
         }
 
+        let created = order.clone();
         let app = Router::new()
+            .route(
+                "/api/v1/accountOrders",
+                get(move || {
+                    let order = created.clone();
+                    async move { axum::Json(serde_json::json!({"code":200,"orders":[order]})) }
+                }),
+            )
+            .route(
+                "/api/v1/trades",
+                get(|| async { axum::Json(serde_json::json!({"code":200,"trades":[]})) }),
+            )
             .route(
                 "/api/v1/accountActiveOrders",
                 get(|| async { axum::Json(serde_json::json!({"code":200,"orders":[]})) }),
@@ -5012,7 +5034,12 @@ mod tests {
                 expected_delay_ms: 0,
             };
 
-            assert!(!probe_acked_create_report(&probe, &acked_probe_context(&client), 1).await);
+            // Found at the venue, but the REST row alone cannot publish the fill.
+            assert!(
+                probe_resting_order(&probe, &acked_probe_context(&client), &mut None)
+                    .await
+                    .unwrap()
+            );
         } else {
             client
                 .query_order(QueryOrder::new(
@@ -5206,6 +5233,7 @@ mod tests {
         second.trade_id += 1;
         second.trade_id_str = Some(second.trade_id.to_string());
         second.timestamp += 1;
+        second.transaction_time += 1_000;
         second.size = Decimal::from_str("0.0010").unwrap();
         second.usd_amount = second.size * second.price;
         let second_id = parse_lighter_trade_id(&second).unwrap();
@@ -5244,7 +5272,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
         let server =
             serve_order_history(&mut client, frame, vec![first, second.clone(), second]).await;
         let mass = client.generate_mass_status(None).await.unwrap().unwrap();
@@ -5763,7 +5791,9 @@ mod tests {
                 .map_or(0, |entry| entry.fills.len()),
             0
         );
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         assert!(execution_instruments_pending(&client.core, &client.dispatch).is_empty());
 
         let command = GeneratePositionStatusReports::new(
@@ -6219,8 +6249,12 @@ mod tests {
             .price(Price::from("2352.74"))
             .build();
         let sell_index = rig.dispatch.register_create_identity(&sell_order).unwrap();
-        rig.dispatch
-            .mark_order_submission(&sell_id, TEST_SUBMISSION_NONCE + 1);
+        rig.dispatch.mark_order_submission(
+            &sell_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE + 1,
+            "tx-test",
+        );
         cache
             .borrow_mut()
             .add_order(sell_order, None, Some(client_id()), false)
@@ -6347,7 +6381,9 @@ mod tests {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         client.http_client = LighterHttpClient::new(
             LighterEnvironment::Testnet,
             Some(format!("http://{addr}")),
@@ -7039,7 +7075,9 @@ mod tests {
             .dispatch
             .seed_order_restorations(vec![cached.clone()]);
         client.dispatch.note_active_market(TEST_MARKET_INDEX);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         frame.status = status;
 
         frame.filled_base_amount = qty.as_decimal();

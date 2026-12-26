@@ -28,7 +28,7 @@ use nautilus_model::{
     events::{OrderAccepted, OrderEventAny, OrderFilled, OrderTriggered},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId},
     instruments::InstrumentAny,
-    orders::TRIGGERABLE_ORDER_TYPES,
+    orders::{Order, TRIGGERABLE_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
@@ -64,15 +64,20 @@ use super::{
 use crate::{
     collateral::CollateralOrderKey,
     common::{enums::LighterOrderStatus, symbol::MarketRegistry},
+    execution::{
+        account_copy_channels, reports::trade_executed_by, timing, timing::CreateSendTrace,
+    },
     http::models::{LighterOrder, LighterTrade},
     signing::{auth_token::build_auth_token_for, tx::MAX_ORDER_VERSION},
     websocket::{
+        LighterWebSocketClient,
         client::TaskRetentionGuard,
         dispatch::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, ObservedChildFill, OrderIdentity,
-            PendingOrderAction, PendingSendTxKind, PendingTerminal, UnownedOrder,
+            PendingOrderAction, PendingSendTxKind, PendingTerminal, TxConnection, UnownedOrder,
             VenueOrderBinding, WsDispatchState, evict_terminal_mappings,
         },
+        first_copy::{AccountSocket, FirstCopies},
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterMarketSelection,
             NautilusWsMessage,
@@ -185,30 +190,6 @@ impl LighterExecutionClient {
 
         let mut ws_client = ws_guard.disarm();
         self.ws_client.set_task_slot(ws_client.take_task_slot());
-
-        let cancellation_token = self.cancellation_token.clone();
-        let emitter = self.emitter.clone();
-        let dispatch = self.dispatch.clone();
-        let credential_for_loop = self.credential.clone();
-        let http_client_for_loop = self.http_client.clone();
-        let registry_for_loop = Arc::clone(&self.registry);
-        let binary_option_state_for_loop = self.binary_option_state.clone();
-        let bo_config_for_loop = self.binary_options_config().cloned();
-        let close_barrier = self
-            .binary_option_close_registration
-            .as_ref()
-            .map(|_| Arc::clone(&self.dispatch.bo_settlement));
-        let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let nonce_ready_connection_epoch = Arc::clone(&self.nonce_ready_connection_epoch);
-        let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
-        let pending_tasks_for_loop = self
-            .pending_tasks
-            .spawner()
-            .context("Lighter task admission is closed")?;
-        let account_id_for_loop = self.core.account_id;
-        let clock_for_loop = self.clock;
-
         let orders_cached = {
             let cache = self.core.cache();
             cache
@@ -224,19 +205,107 @@ impl LighterExecutionClient {
                 .collect()
         };
 
-        dispatch.seed_order_restorations(orders_cached);
+        self.dispatch.seed_order_restorations(orders_cached);
 
-        let nonce_refresh_retry = NonceRefreshRetry {
-            http_client: self.http_client.clone(),
-            dispatch: self.dispatch.clone(),
-            credential: self.credential.clone(),
-            submission_gate: Arc::clone(&self.nonce_submission_gate),
-            ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
-            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
-            ws_client: ws_client.clone(),
-            cancellation_token: self.cancellation_token.clone(),
-            pending_tasks: pending_tasks_for_loop.clone(),
-        };
+        // Initial reconciliation is owned by the node after connect.
+        self.reconciled_account_epoch
+            .set(Some(ws_client.connection_epoch()));
+        let account_copy = self.connect_account_copy().await?;
+        self.spawn_execution_reader(ws_client, account_copy, false)?;
+
+        if let Some(socket) = self.maker_socket() {
+            let mut guard =
+                TaskRetentionGuard::new(socket.clone(), Arc::clone(&self.maker_handler_retained));
+            guard
+                .client_mut()
+                .connect_with_cancellation(self.cancellation_token.child_token())
+                .await
+                .context("failed to connect to Lighter maker WebSocket")?;
+            guard
+                .client_mut()
+                .wait_until_active()
+                .await
+                .context("Lighter maker WebSocket did not reach active state")?;
+            let mut maker = guard.disarm();
+            // Only the owner joins the handler. Dispatch contexts share its sender via Arc.
+            self.maker_handler = maker.take_task_slot();
+            self.spawn_execution_reader(maker, None, true)?;
+        }
+
+        if let Some(credential) = &self.credential {
+            self.spawn_auth_token_refresh(credential.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Only the main reader owns private account streams. A dedicated maker reader handles
+    /// replies and recovery independently, including during a slow nonce refresh.
+    ///
+    /// The main reader also takes the orders and trades of `account_copy`, the second connection
+    /// to the same account. One reader for both keeps an order's updates in sequence.
+    fn spawn_execution_reader(
+        &mut self,
+        mut ws_client: LighterWebSocketClient,
+        mut account_copy: Option<LighterWebSocketClient>,
+        maker_socket: bool,
+    ) -> anyhow::Result<()> {
+        let cancellation_token = self.cancellation_token.clone();
+        let emitter = self.emitter.clone();
+        let dispatch = self.dispatch.clone();
+        let credential_for_loop = self.credential.clone();
+        let http_client_for_loop = self.http_client.clone();
+        let registry_for_loop = Arc::clone(&self.registry);
+        let binary_option_state_for_loop = self.binary_option_state.clone();
+        let bo_config_for_loop = self.binary_options_config().cloned();
+        let close_barrier = self
+            .binary_option_close_registration
+            .as_ref()
+            .map(|_| Arc::clone(&self.dispatch.bo_settlement));
+        let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
+        let account_copy_refresh_notify = Arc::clone(&self.account_copy_refresh_notify);
+        let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
+        let pending_tasks_for_loop = self
+            .pending_tasks
+            .spawner()
+            .context("Lighter task admission is closed")?;
+        let account_id_for_loop = self.core.account_id;
+        let clock_for_loop = self.clock;
+
+        // One nonce recovery per signing key. The main key comes first and alone rearms
+        // scheduled cancellation, which it signs.
+        let key_refreshes: Vec<NonceRefreshRetry> =
+            self.credential
+                .as_ref()
+                .map_or_else(Vec::new, |credential| {
+                    let main = NonceRefreshRetry {
+                        http_client: self.http_client.clone(),
+                        dispatch: self.dispatch.clone(),
+                        credential: Some(credential.clone()),
+                        submission_gate: Arc::clone(&self.nonce_submission_gate),
+                        ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+                        ws_client: ws_client.clone(),
+                        cancellation_token: self.cancellation_token.clone(),
+                        pending_tasks: pending_tasks_for_loop.clone(),
+                    };
+                    let maker = self
+                        .maker_key
+                        .as_ref()
+                        .map(|maker| maker.nonce_refresh_retry(&main));
+                    if maker_socket {
+                        maker.into_iter().collect()
+                    } else if self.config.separate_maker_ws {
+                        vec![main]
+                    } else {
+                        std::iter::once(main).chain(maker).collect()
+                    }
+                });
+
+        // Publish the initial readiness before this reader can invalidate it. Opening a
+        // second socket must never overwrite a concurrent reconnect's nonce refresh.
+        for key in &key_refreshes {
+            key.ready_connection_epoch
+                .store(ws_client.connection_epoch(), Ordering::Release);
+        }
 
         let child_context = credential_for_loop
             .as_ref()
@@ -253,7 +322,7 @@ impl LighterExecutionClient {
                 pending_tasks: pending_tasks_for_loop.clone(),
             });
 
-        if let Some(context) = child_context.clone() {
+        if !maker_socket && let Some(context) = child_context.clone() {
             self.terminal_producers_stopped = CancellationToken::new();
 
             self.terminal_recovery_handle.spawn(run_terminal_recovery(
@@ -262,8 +331,29 @@ impl LighterExecutionClient {
             ))?;
         }
 
-        self.ws_stream_handle.spawn(async move {
-            log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop started");
+        let handle = if maker_socket {
+            &mut self.maker_stream_handle
+        } else {
+            &mut self.ws_stream_handle
+        };
+        let split = self.config.separate_maker_ws;
+        let key = if split {
+            Some(
+                key_refreshes
+                    .first()
+                    .and_then(|k| k.credential.as_ref())
+                    .context("missing Lighter execution socket credential")?
+                    .api_key_index(),
+            )
+        } else {
+            None
+        };
+        let connection = move |epoch| TxConnection { epoch, key };
+
+        let mut first_copies = account_copy.is_some().then(FirstCopies::new);
+
+        handle.spawn(async move {
+            log::debug!("Lighter execution WebSocket consumption loop started");
 
             loop {
                 tokio::select! {
@@ -272,9 +362,40 @@ impl LighterExecutionClient {
                         log::debug!(target: LOG_TARGET, "Lighter execution consumption loop cancelled");
                         break;
                     }
-                    msg_opt = ws_client.next_event() => {
+                    (socket, msg_opt) = next_execution_event(&mut ws_client, account_copy.as_mut()) => {
+                        if socket == AccountSocket::Copy {
+                            match &msg_opt {
+                                Some(NautilusWsMessage::ExecutionReports(_)) => {}
+                                Some(NautilusWsMessage::Reconnected { .. }) => {
+                                    log::info!("Second Lighter account connection reconnected");
+                                    account_copy_refresh_notify.notify_one();
+                                    continue;
+                                }
+                                Some(_) => continue,
+                                None => {
+                                    log::warn!("Second Lighter account connection ended, continuing on the main one");
+                                    account_copy = None;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // A maker socket never owns an account stream, even if a peer sends one
+                        if maker_socket && !matches!(&msg_opt, None | Some(
+                            NautilusWsMessage::Reconnected { .. } | NautilusWsMessage::SendTxAck { .. }
+                            | NautilusWsMessage::SendTxBatchResult { .. } | NautilusWsMessage::SendTxRejected { .. }
+                        )) {
+                            continue;
+                        }
                         match msg_opt {
                             Some(NautilusWsMessage::ExecutionReports(reports)) => {
+                                let reports = match first_copies.as_mut() {
+                                    Some(first) => first.keep(reports, socket, tokio::time::Instant::now()),
+                                    None => reports,
+                                };
+                                let trace_enabled = CreateSendTrace::enabled();
+                                let consumer_utc_ns = trace_enabled.then(CreateSendTrace::utc_ns).flatten();
+                                let mut report_timings = Vec::new();
                                 let mut order_count = 0_usize;
                                 let mut fill_count = 0_usize;
                                 let trader_id = emitter.trader_id();
@@ -286,6 +407,16 @@ impl LighterExecutionClient {
                                     match report {
                                         LighterExecutionReport::Order(order) => {
                                             order_count += 1;
+                                            if trace_enabled {
+                                                report_timings.push((
+                                                    order.client_order_index,
+                                                    order.market_index,
+                                                    order.nonce,
+                                                    order.order_index,
+                                                    order.transaction_time,
+                                                    order.status.is_terminal(),
+                                                ));
+                                            }
                                             dispatch_ws_order_with_recovery(
                                                 &order,
                                                 &dispatch,
@@ -299,6 +430,12 @@ impl LighterExecutionClient {
                                         }
                                         LighterExecutionReport::Fill(trade) => {
                                             fill_count += 1;
+                                            let ts_init = clock_for_loop.get_time_ns();
+                                            if first_copies.is_some()
+                                                && let Some(time) = trade_executed_by(&trade, ts_init)
+                                            {
+                                                dispatch.await_position_of_trade(trade.market_id, time);
+                                            }
                                             dispatch_lighter_trade(
                                                 &trade,
                                                 &dispatch,
@@ -307,7 +444,7 @@ impl LighterExecutionClient {
                                                 account_id_for_loop,
                                                 trader_id,
                                                 account_index,
-                                                clock_for_loop.get_time_ns(),
+                                                ts_init,
                                             );
                                         }
                                         LighterExecutionReport::Settlement(trade) => {
@@ -325,6 +462,18 @@ impl LighterExecutionClient {
                                     }
                                 }
 
+                                // Preserve raw microsecond order timestamps; this is consumer
+                                // observation after WS handler decoding, not socket receive time.
+                                if !report_timings.is_empty() {
+                                    log::info!(
+                                        target: "nautilus_lighter::latency",
+                                        "LIGHTER_PRIVATE_ORDER_TIMING_V2 {}",
+                                        serde_json::json!({
+                                            "consumer_utc_ns": consumer_utc_ns,
+                                            "reports": report_timings,
+                                        })
+                                    );
+                                }
                                 if let Some(context) = &child_context {
                                     spawn_child_recoveries(context);
                                 }
@@ -346,6 +495,7 @@ impl LighterExecutionClient {
                                     clock_for_loop.get_time_ns(),
                                     child_context.as_ref(),
                                 );
+
                             }
                             Some(NautilusWsMessage::AccountTx { connection_epoch, txs }) => {
                                 if let Some(context) = &child_context {
@@ -355,6 +505,7 @@ impl LighterExecutionClient {
                             Some(NautilusWsMessage::PositionSnapshot {
                                 reports,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 // Replace even when empty, but keep rows the
                                 // handler could not parse or map.
@@ -376,6 +527,7 @@ impl LighterExecutionClient {
                                     &reports,
                                     &retained_positions,
                                     &skipped_market_ids,
+                                    transaction_time,
                                 );
                                 log::debug!(
                                     target: LOG_TARGET, "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
@@ -394,6 +546,7 @@ impl LighterExecutionClient {
                                 reports,
                                 closed_market_ids,
                                 skipped_market_ids,
+                                transaction_time,
                             }) => {
                                 let mut covered_market_ids = closed_market_ids.clone();
 
@@ -417,6 +570,7 @@ impl LighterExecutionClient {
                                     &closed_positions,
                                     &covered_market_ids,
                                     &skipped_market_ids,
+                                    transaction_time,
                                 );
                                 log::debug!(
                                     target: LOG_TARGET, "Lighter position update: positions={position_count}, closed_markets={}, skipped_markets={}, removed={}",
@@ -500,13 +654,23 @@ impl LighterExecutionClient {
                                     barrier.lock().invalidate_authorizations();
                                 });
                                 dispatch.terminals_recover.notify_one();
-                                dispatch.invalidate_position_snapshot();
-                                dispatch.bo_collateral.reset_for_reconnect();
-                                dispatch.stop_cancel_probes_before(connection_epoch);
-                                nonce_ready_connection_epoch.store(
-                                    NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                    Ordering::Release,
-                                );
+                                if !maker_socket {
+                                    if split {
+                                        dispatch.account_streams_ready.reset();
+                                    }
+                                    dispatch.invalidate_position_snapshot();
+                                        dispatch.bo_collateral.reset_for_reconnect();
+                                    auth_refresh_notify.notify_one();
+                                }
+                                if maker_socket || !split {
+                                    dispatch.stop_cancel_probes_before(connection_epoch);
+                                }
+                                for key in &key_refreshes {
+                                    key.ready_connection_epoch.store(
+                                        NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                        Ordering::Release,
+                                    );
+                                }
                                 // Subscriptions are restored by
                                 // `LighterWebSocketClient`'s reconnect logic;
                                 // the execution context is preserved by the
@@ -514,8 +678,7 @@ impl LighterExecutionClient {
                                 // baseline since the venue's expected next
                                 // nonce may have advanced while we were
                                 // disconnected.
-                                log::debug!(target: LOG_TARGET, "Lighter WebSocket reconnected (execution stream)");
-                                auth_refresh_notify.notify_one();
+                                log::debug!("Lighter execution WebSocket reconnected: maker_socket={maker_socket}");
 
                                 // No cache touch here: the next venue
                                 // `account_all_positions` snapshot is
@@ -527,10 +690,15 @@ impl LighterExecutionClient {
                                 // `generate_position_status_reports` may
                                 // return stale data.
 
-                                let refresh_guard = nonce_submission_gate.write().await;
+                                // Quiesce every key before reading the closed connection's
+                                // transactions. Keys are always taken in the same order.
+                                let mut refresh_guards = Vec::with_capacity(key_refreshes.len());
+                                for key in &key_refreshes {
+                                    refresh_guards.push(key.submission_gate.write().await);
+                                }
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
                                 let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
-                                    .filter(|pending| pending.connection_epoch == disconnected_epoch)
+                                    .filter(|pending| connection(disconnected_epoch).matches(pending))
                                     .cloned()
                                     .collect();
                                 warn_pending_sendtx_unknown(&stale, "reconnect");
@@ -559,66 +727,91 @@ impl LighterExecutionClient {
                                     &pending_tasks_for_loop,
                                 );
 
-                                if let Some(credential) = &credential_for_loop {
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            drop(refresh_guard);
-                                            scheduled_cancel_notify.notify_one();
-                                            log::debug!(
-                                                target: LOG_TARGET, "Refreshed Lighter nonce after reconnect: \
-                                                 account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
+                                // Keys refresh concurrently, so a slow or failed refresh of one
+                                // key does not delay the other
+                                let refreshes = key_refreshes.iter().zip(refresh_guards).enumerate().map(
+                                    |(index, (key, refresh_guard))| {
+                                        let dispatch = &dispatch;
+                                        let http_client = &http_client_for_loop;
+                                        let scheduled_cancel_notify = &scheduled_cancel_notify;
+                                        async move {
+                                            let Some(credential) = &key.credential else {
+                                                return;
+                                            };
+                                            let main = !maker_socket && index == 0;
+
+                                            match refresh_nonce_baseline(
+                                                dispatch, http_client, credential, connection_epoch,
+                                                clock_for_loop.get_time_ns(),
+                                            ).await {
+                                                Ok(next_nonce) => {
+                                                    key.ready_connection_epoch
+                                                        .store(connection_epoch, Ordering::Release);
+                                                    drop(refresh_guard);
+                                                    if main {
+                                                        scheduled_cancel_notify.notify_one();
+                                                    }
+                                                    log::debug!(
+                                                        "Refreshed Lighter nonce after reconnect: \
+                                                         account_index={}, api_key_index={}, next_nonce={}",
+                                                        credential.account_index(),
+                                                        credential.api_key_index(),
+                                                        next_nonce,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    log::warn!(
+                                                        "Failed to refresh Lighter nonce after reconnect: \
+                                                         api_key_index={}: {e}",
+                                                        credential.api_key_index(),
+                                                    );
+                                                    key.clone().spawn(
+                                                        connection_epoch,
+                                                        main.then(|| Arc::clone(scheduled_cancel_notify)),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        Err(e) => {
-                                            log::warn!(
-                                                target: LOG_TARGET, "Failed to refresh Lighter nonce after reconnect: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(connection_epoch);
-                                        }
-                                    }
-                                }
+                                    },
+                                );
+                                futures_util::future::join_all(refreshes).await;
                             }
                             Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
+                                let trace_enabled = CreateSendTrace::enabled();
+                                let ack_monotonic_ns = trace_enabled.then(timing::monotonic_ns);
+                                let ack_consumer_utc_ns = trace_enabled.then(CreateSendTrace::utc_ns).flatten();
                                 let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
                                 let now = clock_for_loop.get_time_ns();
                                 let acked = match message {
                                     NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, metadata } => {
-                                        handle_send_tx_ack_with_delay(
-                                            &dispatch,
-                                            account_index,
-                                            connection_epoch,
-                                            code,
-                                            tx_hash.as_deref(),
-                                            metadata.predicted_execution_time_ms,
-                                            now,
-                                        )
-                                        .into_iter()
-                                        .collect::<Vec<_>>()
+                                        let pending = handle_send_tx_ack_with_delay(
+                                            &dispatch, account_index, connection(connection_epoch), code, tx_hash.as_deref(), metadata.predicted_execution_time_ms, now,
+                                        );
+                                        if let Some(pending) = &pending {
+                                            timing::log_tx_response(maker_socket, connection_epoch, Some(&pending.tx_hash), Some(code), ack_consumer_utc_ns, ack_monotonic_ns);
+                                            metadata.log_matched(connection_epoch, &pending.tx_hash);
+                                        }
+                                        pending.into_iter().collect()
                                     }
                                     NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, metadata } => {
+                                        timing::log_tx_response(maker_socket, connection_epoch, Some(&id), Some(code), ack_consumer_utc_ns, ack_monotonic_ns);
                                         let (acked, resync) = handle_send_tx_batch_result(
-                                            &dispatch, &emitter, account_index, connection_epoch,
-                                            now, &id, code, &message, &tx_hashes,
-                                            metadata.predicted_execution_time_ms,
+                                            &dispatch, &emitter, account_index, connection(connection_epoch),
+                                            now, &id, code, &message, &tx_hashes, &metadata,
                                         );
 
-                                        if resync
+                                        if let Some(resync) = resync
                                             && ws_client.connection_epoch() == connection_epoch
-                                            && nonce_ready_connection_epoch.swap(
-                                                NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                                Ordering::AcqRel,
-                                            ) == connection_epoch
                                         {
-                                            nonce_refresh_retry.clone().spawn(connection_epoch);
+                                            for key in key_refreshes.iter().filter(|key| resync.covers(key)) {
+                                                if key.ready_connection_epoch.swap(
+                                                    NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                                    Ordering::AcqRel,
+                                                ) == connection_epoch
+                                                {
+                                                    key.clone().spawn(connection_epoch, None);
+                                                }
+                                            }
                                         }
                                         acked
                                     }
@@ -646,6 +839,22 @@ impl LighterExecutionClient {
                                         pending.nonce_hold_until.is_none()
                                             && matches!(pending.kind, PendingSendTxKind::Create { .. }),
                                     );
+                                    if trace_enabled
+                                        && let PendingSendTxKind::Create { order, client_order_index } = &pending.kind
+                                    {
+                                        log::info!(
+                                            target: "nautilus_lighter::latency",
+                                            "LIGHTER_TX_ACK_TIMING_V2 {}",
+                                            serde_json::json!({
+                                                "client_order_id": order.client_order_id().to_string(),
+                                                "client_order_index": client_order_index,
+                                                "connection_epoch": pending.connection_epoch,
+                                                "nonce": pending.nonce,
+                                                "consumer_utc_ns": ack_consumer_utc_ns,
+                                                "request_id": pending.batch_id.as_deref().unwrap_or(&pending.tx_hash),
+                                            })
+                                        );
+                                    }
                                 }
                             }
                             Some(NautilusWsMessage::SendTxRejected {
@@ -654,27 +863,32 @@ impl LighterExecutionClient {
                                 code,
                                 message,
                                 tx_hash,
+                                metadata,
                             }) => {
                                 let account_index = credential_for_loop
                                     .as_ref()
                                     .map(|c| c.account_index());
+                                let monotonic_ns = CreateSendTrace::enabled().then(timing::monotonic_ns);
+                                let received = monotonic_ns.and_then(|_| CreateSendTrace::utc_ns());
+                                timing::log_tx_response(maker_socket, connection_epoch, tx_hash.as_deref(), code, received, monotonic_ns);
                                 let needs_nonce_resync = handle_send_tx_rejection_for_connection(
                                     &dispatch,
                                     &emitter,
                                     account_index,
-                                    connection_epoch,
+                                    connection(connection_epoch),
                                     clock_for_loop.get_time_ns(),
                                     source,
                                     code,
                                     &message,
                                     tx_hash.as_deref(),
+                                    Some(&metadata),
                                 );
 
                                 // Invalid nonce means the sequential stream is
                                 // wedged on a burned nonce; only a hard refresh
                                 // moves allocation back down.
-                                if needs_nonce_resync
-                                    && let Some(credential) = &credential_for_loop
+                                if let Some(resync) = needs_nonce_resync
+                                    && !key_refreshes.is_empty()
                                 {
                                     if ws_client.connection_epoch() != connection_epoch {
                                         log::warn!(
@@ -683,36 +897,43 @@ impl LighterExecutionClient {
                                         );
                                         continue;
                                     }
-                                    if nonce_ready_connection_epoch.swap(
-                                        NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                        Ordering::AcqRel,
-                                    ) != connection_epoch {
-                                        continue;
-                                    }
-                                    let _refresh_guard = nonce_submission_gate.write().await;
 
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            log::debug!(
-                                                target: LOG_TARGET, "Hard-refreshed Lighter nonce after invalid-nonce \
-                                                 rejection: account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
+                                    // Only the rejected transaction's key resyncs; the other key keeps signing
+                                    for key in key_refreshes.iter().filter(|key| resync.covers(key)) {
+                                        let Some(credential) = &key.credential else {
+                                            continue;
+                                        };
+                                        if key.ready_connection_epoch.swap(
+                                            NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+                                            Ordering::AcqRel,
+                                        ) != connection_epoch {
+                                            continue;
                                         }
-                                        Err(e) => {
-                                            log::warn!(
-                                                target: LOG_TARGET, "Failed to refresh Lighter nonce after \
-                                                 invalid-nonce rejection: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(connection_epoch);
+                                        let _refresh_guard = key.submission_gate.write().await;
+
+                                        match refresh_nonce_baseline(
+                                            &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                            clock_for_loop.get_time_ns(),
+                                        ).await {
+                                            Ok(next_nonce) => {
+                                                key.ready_connection_epoch
+                                                    .store(connection_epoch, Ordering::Release);
+                                                log::debug!(
+                                                    "Hard-refreshed Lighter nonce after invalid-nonce \
+                                                     rejection: account_index={}, api_key_index={}, next_nonce={}",
+                                                    credential.account_index(),
+                                                    credential.api_key_index(),
+                                                    next_nonce,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "Failed to refresh Lighter nonce after \
+                                                     invalid-nonce rejection: api_key_index={}: {e}",
+                                                    credential.api_key_index(),
+                                                );
+                                                key.clone().spawn(connection_epoch, None);
+                                            }
                                         }
                                     }
                                 }
@@ -766,6 +987,7 @@ impl LighterExecutionClient {
                             Some(
                                 NautilusWsMessage::Trades(_)
                                 | NautilusWsMessage::Quote(_)
+                                | NautilusWsMessage::QuoteUnavailable(_)
                                 | NautilusWsMessage::Deltas(_)
                                 | NautilusWsMessage::Depth(_)
                                 | NautilusWsMessage::Bar(_)
@@ -790,14 +1012,57 @@ impl LighterExecutionClient {
                 }
             }
 
-            log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop finished");
+            if let Some(first) = &first_copies {
+                log::info!("{}", first.summary());
+            }
+            log::debug!("Lighter execution WebSocket consumption loop finished");
         })?;
 
-        if let Some(credential) = &self.credential {
-            self.spawn_auth_token_refresh(credential.clone())?;
+        Ok(())
+    }
+
+    /// Connects the second account connection and subscribes it to the account's orders and trades.
+    pub(super) async fn connect_account_copy(
+        &mut self,
+    ) -> anyhow::Result<Option<LighterWebSocketClient>> {
+        let (Some(socket), Some(credential)) = (&self.account_copy, &self.credential) else {
+            return Ok(None);
+        };
+        let mut guard =
+            TaskRetentionGuard::new(socket.clone(), Arc::clone(&self.account_copy_retained));
+        guard
+            .client_mut()
+            .connect_with_cancellation(self.cancellation_token.child_token())
+            .await
+            .context("failed to connect the second Lighter account WebSocket")?;
+        guard
+            .client_mut()
+            .wait_until_active()
+            .await
+            .context("second Lighter account WebSocket did not reach active state")?;
+
+        let auth_token =
+            build_auth_token_for(credential).context("failed to mint Lighter auth token")?;
+        let account_index = credential.account_index();
+        guard
+            .client_mut()
+            .set_execution_context(self.core.account_id, account_index)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to set Lighter execution context: {e}"))?;
+
+        for channel in account_copy_channels(account_index) {
+            guard
+                .client_mut()
+                .subscribe_account(channel.clone(), auth_token.clone())
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("failed to subscribe to Lighter channel {channel:?} twice: {e}")
+                })?;
         }
 
-        Ok(())
+        let mut copy = guard.disarm();
+        self.account_copy_handler = copy.take_task_slot();
+        Ok(Some(copy))
     }
 }
 
@@ -1006,6 +1271,13 @@ pub(super) fn dispatch_lighter_order(
     };
 
     if identity.instrument_id != instrument_id {
+        return;
+    }
+
+    // A terminal can arrive while a REST lookup is reading the trades of
+    // an older open row. Keep the terminal's shape until its fills arrive.
+    // Check under the order event lock, before collateral or version updates.
+    if order.status.is_working() && dispatch.terminals_pending.lock().contains_key(&cloid) {
         return;
     }
 
@@ -2050,6 +2322,21 @@ pub(super) fn ensure_accepted_emitted(
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
 
+/// The next event of the main connection or of the second account connection, where there is one.
+pub(super) async fn next_execution_event(
+    main: &mut LighterWebSocketClient,
+    account_copy: Option<&mut LighterWebSocketClient>,
+) -> (AccountSocket, Option<NautilusWsMessage>) {
+    let Some(copy) = account_copy else {
+        return (AccountSocket::Main, main.next_event().await);
+    };
+    tokio::select! {
+        biased;
+        event = main.next_event() => (AccountSocket::Main, event),
+        event = copy.next_event() => (AccountSocket::Copy, event),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc, str::FromStr, sync::Arc};
@@ -2577,8 +2864,12 @@ mod tests {
                 .parent_order_id(ClientOrderId::new("TRIGGER-PARENT"))
                 .build();
             rig.dispatch.register_create_identity(&child).unwrap();
-            rig.dispatch
-                .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+            rig.dispatch.mark_order_submission(
+                &rig.cloid,
+                TEST_API_KEY_INDEX,
+                TEST_SUBMISSION_NONCE,
+                "tx-test",
+            );
         } else {
             register_identity_for(&rig, OrderType::StopLimit);
         }
@@ -3324,8 +3615,12 @@ mod tests {
         assert!(!rig.dispatch.accepted_was_emitted(&rig.cloid));
         assert!(!rig.dispatch.venue_id_map.contains_key(&rig.cloid));
 
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         dispatch_lighter_order(
             &order,
             &rig.dispatch,
@@ -3759,7 +4054,7 @@ mod tests {
         assert_eq!(actual.last_px, Price::from("2352.73"));
         assert_eq!(actual.currency, Currency::USDC());
         assert_eq!(actual.liquidity_side, LiquiditySide::Maker);
-        assert_eq!(actual.ts_event, UnixNanos::from(1_777_941_384_181_000_000));
+        assert_eq!(actual.ts_event, UnixNanos::from(1_777_941_384_181_586_000));
         assert_eq!(actual.ts_init, UnixNanos::from(2));
         assert!(!actual.reconciliation);
         assert_eq!(actual.position_id, None);
@@ -4393,8 +4688,12 @@ mod tests {
             .reduce_only(true)
             .build();
         rig.dispatch.register_create_identity(&order).unwrap();
-        rig.dispatch
-            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+        rig.dispatch.mark_order_submission(
+            &rig.cloid,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Pending);
         frame.initial_base_amount = Decimal::ZERO;
         frame.remaining_base_amount = Decimal::ZERO;
@@ -4535,8 +4834,12 @@ mod tests {
             .price(Price::from("100.00"))
             .build();
         rig.dispatch.register_create_identity(&parent).unwrap();
-        rig.dispatch
-            .mark_order_submission(&parent_id, TEST_SUBMISSION_NONCE);
+        rig.dispatch.mark_order_submission(
+            &parent_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut parent_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         parent_frame.order_index = 562_947_905_631_053;
         parent_frame.order_id = parent_frame.order_index.to_string();
@@ -4585,8 +4888,12 @@ mod tests {
             .reduce_only(true)
             .build();
         rig.dispatch.register_create_identity(&child).unwrap();
-        rig.dispatch
-            .mark_order_submission(&child_id, TEST_SUBMISSION_NONCE);
+        rig.dispatch.mark_order_submission(
+            &child_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE,
+            "tx-test",
+        );
         let mut child_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         child_frame.initial_base_amount = Decimal::from_str("0.0400").unwrap();
         child_frame.remaining_base_amount = child_frame.initial_base_amount;
@@ -4608,6 +4915,7 @@ mod tests {
         first.ask_id_str = Some(child_frame.order_id.clone());
         first.trade_id_str = Some("900002".to_string());
         first.timestamp = opening.timestamp + i64::from(!same_timestamp);
+        first.transaction_time = opening.transaction_time + 1_000 * i64::from(!same_timestamp);
         first.size = Decimal::from_str("0.0200").unwrap();
         first.price = Decimal::from_str("200.00").unwrap();
         first.usd_amount = first.size * first.price;
@@ -4635,8 +4943,12 @@ mod tests {
             .time_in_force(TimeInForce::Ioc)
             .build();
         rig.dispatch.register_create_identity(&extra).unwrap();
-        rig.dispatch
-            .mark_order_submission(&extra_id, TEST_SUBMISSION_NONCE + 1);
+        rig.dispatch.mark_order_submission(
+            &extra_id,
+            TEST_API_KEY_INDEX,
+            TEST_SUBMISSION_NONCE + 1,
+            "tx-test",
+        );
         let mut extra_frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
         extra_frame.order_index += 5;
         extra_frame.order_id = extra_frame.order_index.to_string();
@@ -4657,6 +4969,8 @@ mod tests {
         addition.bid_id_str = Some(extra_frame.order_id);
         addition.trade_id_str = Some("900003".to_string());
         addition.timestamp = opening.timestamp + 2 * i64::from(!same_timestamp);
+        addition.transaction_time =
+            opening.transaction_time + 1_000 * 2 * i64::from(!same_timestamp);
         addition.size = Decimal::from_str("0.0600").unwrap();
         addition.price = Decimal::from_str("50.00").unwrap();
         addition.usd_amount = addition.size * addition.price;
@@ -4676,6 +4990,7 @@ mod tests {
         let mut last = first;
         last.trade_id_str = Some("900004".to_string());
         last.timestamp = opening.timestamp + 3 * i64::from(!same_timestamp);
+        last.transaction_time = opening.transaction_time + 1_000 * 3 * i64::from(!same_timestamp);
         child_frame.status = LighterOrderStatus::Filled;
         child_frame.remaining_base_amount = Decimal::ZERO;
         child_frame.filled_base_amount = Decimal::from_str("0.0400").unwrap();

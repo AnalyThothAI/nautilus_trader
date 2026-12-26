@@ -2257,6 +2257,7 @@ mod tests {
         trade["market_id"] = json!(market_id);
         trade["market_symbol"] = json!("EXAMPLE-A");
         trade["timestamp"] = json!(time_ms);
+        trade["transaction_time"] = json!((time_ms) * 1_000);
         trade["size"] = json!("1.000");
         trade["price"] = json!(price);
         trade["usd_amount"] = json!(price);
@@ -2568,6 +2569,7 @@ mod tests {
         payout["market_id"] = json!(MARKET_ID);
         payout["market_symbol"] = json!("EXAMPLE-A");
         payout["timestamp"] = json!(now_ms - MINUTE_MS / 2);
+        payout["transaction_time"] = json!((now_ms - MINUTE_MS / 2) * 1_000);
         payout["size"] = json!("1.000");
         payout["price"] = json!(yes_price);
         payout["usd_amount"] = json!(side_price);
@@ -2712,7 +2714,9 @@ mod tests {
             let mut restarted = LighterExecutionClient::new(core, config.clone()).unwrap();
             let (sender, mut execution_rx) = tokio::sync::mpsc::unbounded_channel();
             restarted.emitter.set_sender(sender);
-            restarted.dispatch.replace_position_snapshot(&[], &[], &[]);
+            restarted
+                .dispatch
+                .replace_position_snapshot(&[], &[], &[], None);
             restarted
                 .dispatch
                 .replace_bo_position_snapshot(&[], &[], &[]);
@@ -3081,6 +3085,7 @@ mod tests {
                 trade["market_id"] = json!(market_id);
                 trade["market_symbol"] = json!("EXAMPLE-A");
                 trade["timestamp"] = json!(ts);
+                trade["transaction_time"] = json!((ts) * 1_000);
                 trade["size"] = json!(size);
                 trade["price"] = json!(price);
                 trade["usd_amount"] =
@@ -3102,6 +3107,7 @@ mod tests {
         payout["market_id"] = json!(market_id);
         payout["market_symbol"] = json!("EXAMPLE-A");
         payout["timestamp"] = json!(payout_time);
+        payout["transaction_time"] = json!((payout_time) * 1_000);
         payout["size"] = json!("1.000");
         payout["usd_amount"] = json!("1.000000");
         payout["ask_account_id"] = json!(SETTLEMENT_ACCOUNT);
@@ -3113,6 +3119,7 @@ mod tests {
         before_market["market_id"] = json!(0);
         before_market["market_kind"] = Value::Null;
         before_market["timestamp"] = json!(start - 1_000);
+        before_market["transaction_time"] = json!((start - 1_000) * 1_000);
 
         let app = Router::new()
             .route("/api/v1/events", get(move || async move { Json(events) }))

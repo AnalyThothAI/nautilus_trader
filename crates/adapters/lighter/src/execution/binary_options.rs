@@ -3514,7 +3514,7 @@ mod tests {
         );
 
         let cancel_plan = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
-        let cancel_prepared = context.sign_cancel_order(&cancel_plan).unwrap();
+        let cancel_prepared = context.sign_cancel_order(&cancel_plan, None).unwrap();
         // Strict sequential nonce ordering behind the delayed taker order
         assert_eq!(cancel_prepared.nonce, TEST_NEXT_NONCE + 1);
 
@@ -3778,7 +3778,7 @@ mod tests {
         client.binary_option_state.record_instrument(&frozen);
 
         let err = context
-            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)))
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)), None)
             .err()
             .expect("frozen binary option must fail batch signing");
         assert!(err.to_string().contains("frozen"));
@@ -4369,7 +4369,7 @@ mod tests {
             .clock
             .set_time(UnixNanos::from_millis(now_ms + 305_000));
         let err = local_gtd_context
-            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)))
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)), None)
             .err()
             .expect("elapsed locally managed GTD must fail signing");
         assert!(err.to_string().contains("already elapsed"));
@@ -4549,17 +4549,20 @@ mod tests {
         ));
 
         let create_err = context
-            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(CreateOrderPlan {
-                order: create_plan.order.clone(),
-                ..create_plan
-            })))
+            .sign_batch_plan(
+                &BatchOrderPlan::Create(Box::new(CreateOrderPlan {
+                    order: create_plan.order.clone(),
+                    ..create_plan
+                })),
+                None,
+            )
             .err()
             .expect("queued create exceeding lowered order_quote_limit must fail");
 
         assert!(create_err.to_string().contains("order_quote_limit"));
 
         let mod_err = context
-            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()))
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()), None)
             .err()
             .expect("queued modify exceeding lowered order_quote_limit must fail");
         assert!(mod_err.to_string().contains("order_quote_limit"));
@@ -4576,17 +4579,20 @@ mod tests {
             .record_instrument(&InstrumentAny::BinaryOption(widened_bo));
 
         let create_err = context
-            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(CreateOrderPlan {
-                order: create_plan.order.clone(),
-                ..create_plan
-            })))
+            .sign_batch_plan(
+                &BatchOrderPlan::Create(Box::new(CreateOrderPlan {
+                    order: create_plan.order.clone(),
+                    ..create_plan
+                })),
+                None,
+            )
             .err()
             .expect("queued create off updated size_increment must fail");
 
         assert!(create_err.to_string().contains("size_increment"));
 
         let mod_err = context
-            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()))
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan.clone()), None)
             .err()
             .expect("queued modify off updated size_increment must fail");
         assert!(mod_err.to_string().contains("size_increment"));
@@ -4604,13 +4610,13 @@ mod tests {
             .record_instrument(&InstrumentAny::BinaryOption(reprec_bo));
 
         let create_err = context
-            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(create_plan)))
+            .sign_batch_plan(&BatchOrderPlan::Create(Box::new(create_plan)), None)
             .err()
             .expect("queued create with stale precision must fail");
         assert!(create_err.to_string().contains("precision changed"));
 
         let mod_err = context
-            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan))
+            .sign_batch_plan(&BatchOrderPlan::Modify(modify_plan), None)
             .err()
             .expect("queued modify with stale precision must fail");
         assert!(mod_err.to_string().contains("precision changed"));
@@ -4832,7 +4838,10 @@ mod tests {
 
         let credential = client.credential.as_ref().unwrap();
         let err = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
+            .prepare_signed_modify_order(
+                &modify_cmd,
+                &client.fanout_dispatch_context(credential).unwrap(),
+            )
             .err()
             .expect("single modify must reject against newer execution-side order_quote_limit");
         assert!(err.to_string().contains("order_quote_limit"));
@@ -4931,7 +4940,7 @@ mod tests {
             .expect("cancellations must remain allowed without binary_options config");
         let credential = client.credential.as_ref().unwrap();
         let context = client.fanout_dispatch_context(credential).unwrap();
-        let prepared_cancel = context.sign_cancel_order(&cancel_plan).unwrap();
+        let prepared_cancel = context.sign_cancel_order(&cancel_plan, None).unwrap();
         assert_eq!(prepared_cancel.nonce, TEST_NEXT_NONCE);
     }
 
@@ -5181,7 +5190,10 @@ mod tests {
         );
 
         let mod_err = client
-            .prepare_signed_modify_order(&modify_up, credential)
+            .prepare_signed_modify_order(
+                &modify_up,
+                &client.fanout_dispatch_context(credential).unwrap(),
+            )
             .err()
             .expect("modify above free balance must fail");
         assert!(
@@ -5885,7 +5897,10 @@ mod tests {
 
         assert!(client.admit_modify_order(&modify_cmd));
         let mut prepared_mod = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
+            .prepare_signed_modify_order(
+                &modify_cmd,
+                &client.fanout_dispatch_context(credential).unwrap(),
+            )
             .unwrap();
 
         // Seed initial working order in millisecond-scale `updated_at` (`1_797_490_000_000`) with `Some(0)`
@@ -6100,7 +6115,10 @@ mod tests {
 
         assert!(client.admit_modify_order(&modify_cmd));
         let _prepared_mod = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
+            .prepare_signed_modify_order(
+                &modify_cmd,
+                &client.fanout_dispatch_context(credential).unwrap(),
+            )
             .unwrap();
 
         // Unowned WS working frame arrives for the same voi: must NOT double-count (68 + 64 = 132)
@@ -6194,7 +6212,7 @@ mod tests {
 
         let send_ctx = client.fanout_dispatch_context(&credential).unwrap();
         let handle = tokio::spawn(async move {
-            send_ctx.send_create_order(prepared_1).await;
+            send_ctx.send_create_order(prepared_1, None, None).await;
         });
 
         tokio::task::yield_now().await;
@@ -6279,7 +6297,10 @@ mod tests {
 
         assert!(client.admit_modify_order(&modify_1));
         let prepared_mod_1 = client
-            .prepare_signed_modify_order(&modify_1, &credential)
+            .prepare_signed_modify_order(
+                &modify_1,
+                &client.fanout_dispatch_context(&credential).unwrap(),
+            )
             .unwrap();
 
         let mod_res = prepared_mod_1.send_reservation;
@@ -6317,7 +6338,10 @@ mod tests {
 
         assert!(client.admit_modify_order(&modify_2));
         let prepared_mod_2 = client
-            .prepare_signed_modify_order(&modify_2, &credential)
+            .prepare_signed_modify_order(
+                &modify_2,
+                &client.fanout_dispatch_context(&credential).unwrap(),
+            )
             .unwrap();
         let batch_tx = PreparedBatchTx::from(prepared_mod_2);
         drop(batch_tx);

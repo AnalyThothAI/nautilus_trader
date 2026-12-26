@@ -13,9 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::sync::{Arc, atomic::Ordering};
+
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::messages::execution::{CancelAllOrders, CancelOrder, ModifyOrder};
+use nautilus_common::messages::execution::{
+    CancelAllOrders, CancelOrder, ModifyOrder, PARAMS_EXACT_REDUCE_ONLY_IOC,
+};
 use nautilus_core::params::Params;
 use nautilus_live::execution::failure::CommandFailure;
 use nautilus_model::{
@@ -44,22 +48,32 @@ use super::{
 };
 use crate::{
     common::{
+        consts::{LIGHTER_AWAIT_ACCEPTED, LIGHTER_CANCEL_UNACCEPTED_PARAM},
         credential::Credential,
         enums::{
             LighterGroupingType, LighterProductType, LighterSelfTradeBehaviorMode,
             LighterSelfTradeEqualityMode, LighterTxType,
         },
         parse::{parse_price_from_ticks, parse_quantity_from_ticks, quantity_from_decimal},
-        rate_limit::await_tx_quota,
+        rate_limit::{await_tx_quota, reserve_tx_quota},
         symbol::product_type_from_instrument_id,
     },
     config::validate_market_order_slippage_bps,
+    execution::{
+        timing::{CreateSendMark, CreateSendTrace},
+        transactions::{
+            ACCOUNT_CANCEL, FanoutDispatchContext, HeldPack, LateList, NONCE_WINDOW,
+            PACK_RELEASE_TIMEOUT, PackRelease, PackTag, SESSION_STOPPED, TX_CAPACITY, TxRoute,
+            WsWrite, is_nonce_window_full, ordinary_permit, record_pack_release,
+            transaction_socket,
+        },
+    },
     signing::tx::{L2TxAttributes, MAX_ORDER_VERSION},
     websocket::dispatch::{
-        OrderShapeSnapshot, PendingSendTx, PendingSendTxKind, PendingTerminal, VenueOrderBinding,
-        WsDispatchState, derive_binary_option_market_order_price_ticks,
-        derive_market_order_price_ticks, nautilus_to_lighter_order_type, nautilus_to_lighter_tif,
-        order_expiry_for, price_to_ticks, quantity_to_ticks,
+        OrderShapeSnapshot, PendingSendTx, PendingSendTxKind, VenueOrderBinding, WsDispatchState,
+        derive_binary_option_market_order_price_ticks, derive_market_order_price_ticks,
+        nautilus_to_lighter_order_type, nautilus_to_lighter_tif, order_expiry_for, price_to_ticks,
+        quantity_to_ticks,
     },
 };
 
@@ -94,11 +108,33 @@ impl LighterExecutionClient {
         &self,
         plan: &CreateOrderPlan,
         credential: &Credential,
+        mut trace: Option<CreateSendTrace>,
     ) -> anyhow::Result<()> {
-        let context = self.fanout_dispatch_context(credential)?;
-        let prepared = context.sign_create_order(plan)?;
+        CreateSendTrace::mark(&mut trace, CreateSendMark::PlanReady);
+        if let Some(trace) = trace.as_mut() {
+            trace.market_index = Some(plan.market_index);
+        }
+        let context = self.order_dispatch_context(credential, plan.order.is_post_only())?;
+
+        // The worker cannot revalidate the market or position from Cache after
+        // waiting. Return even reduce-only orders to the strategy for a fresh decision.
+        let Ok(permit) = ordinary_permit(&self.tx_rate_limiter) else {
+            self.emitter.emit_order_denied(&plan.order, TX_CAPACITY);
+            return Ok(());
+        };
+        CreateSendTrace::mark(&mut trace, CreateSendMark::SignStart);
+        let prepared = match context.sign_create_order(plan) {
+            Ok(prepared) => prepared,
+            Err(e) if is_nonce_window_full(&e) => {
+                self.emitter.emit_order_denied(&plan.order, NONCE_WINDOW);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        CreateSendTrace::mark(&mut trace, CreateSendMark::SignDone);
+        CreateSendTrace::mark(&mut trace, CreateSendMark::Spawn);
         self.spawn_task("submit_order", async move {
-            context.send_create_order(prepared).await;
+            context.send_create_order(prepared, trace, permit).await;
             Ok(())
         });
 
@@ -245,7 +281,44 @@ impl LighterExecutionClient {
             0
         };
 
-        validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)?;
+        let closes_bound_position = || {
+            order.is_reduce_only()
+                && self
+                    .core
+                    .cache()
+                    .position_for_order_ref(&order.client_order_id())
+                    .is_some_and(|p| {
+                        p.account_id == self.core.account_id
+                            && p.instrument_id == instrument_id
+                            && p.strategy_id == order.strategy_id()
+                            && p.quantity == order.quantity()
+                            && order.would_reduce_only(p.side, p.quantity)
+                    })
+        };
+
+        // An explicit close must still match the position even above the maker minimums
+        if params.and_then(|p| p.get_bool(PARAMS_EXACT_REDUCE_ONLY_IOC)) == Some(true) {
+            anyhow::ensure!(
+                order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Ioc
+                    && !order.is_post_only()
+                    && !order.is_quote_quantity()
+                    && order.quantity().precision <= instrument.size_precision()
+                    && order
+                        .price()
+                        .is_some_and(|p| p.precision <= price_precision)
+                    && price_ticks > 0
+                    && matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+                    && !instrument.is_inverse()
+                    && closes_bound_position(),
+                "exact_reduce_only_ioc requires a limit IOC closing the entire bound perpetual position",
+            );
+        } else if let Err(e) =
+            validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)
+            && !(order.order_type() == OrderType::Market && closes_bound_position())
+        {
+            return Err(e);
+        }
 
         Ok(CreateOrderPlan {
             order: order.clone(),
@@ -352,8 +425,83 @@ impl LighterExecutionClient {
 
         let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
 
-        let prepared = match plan.and_then(|plan| context.sign_cancel_order(&plan)) {
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                let reason = anyhow::anyhow!("Lighter cancel_order failed: {e:#}");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+                return;
+            }
+        };
+
+        if self.tx_rate_limiter.separate_cancels() {
+            if !self.dispatch.register_cancel_command(
+                cmd.client_order_id,
+                cmd.command_id,
+                emit_cancel_rejected,
+            ) {
+                return;
+            }
+            self.spawn_task("cancel_order", async move {
+                let stopped = context.pending_tasks.cancellation_token();
+                let permit = tokio::select! {
+                    biased;
+                    () = stopped.cancelled() => {
+                        context.reject_batch_plan(
+                            &BatchOrderPlan::Cancel(plan, emit_cancel_rejected),
+                            SESSION_STOPPED,
+                        );
+                        return Ok(());
+                    }
+                    permit = reserve_tx_quota(&context.tx_rate_limiter, true) => permit,
+                };
+
+                match context.sign_cancel_order(&plan, None) {
+                    Ok(prepared) => {
+                        context
+                            .send_cancel_order(prepared, emit_cancel_rejected, Some(permit))
+                            .await;
+                    }
+                    // Flow control: wait for the key's window in arrival order, never deny
+                    Err(e) if is_nonce_window_full(&e) => {
+                        drop(permit);
+                        context
+                            .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
+                                plan,
+                                emit_cancel_rejected,
+                            )])
+                            .await;
+                    }
+                    Err(e) => context.reject_batch_plan(
+                        &BatchOrderPlan::Cancel(plan, emit_cancel_rejected),
+                        &format!("{e:#}"),
+                    ),
+                }
+                Ok(())
+            });
+            return;
+        }
+        let prepared = match context.sign_cancel_order(&plan, None) {
             Ok(prepared) => prepared,
+            // Flow control: wait for the key's window in arrival order, never deny. Registered
+            // and sent as on the immediate path below.
+            Err(e) if is_nonce_window_full(&e) => {
+                self.dispatch.register_cancel_command(
+                    cmd.client_order_id,
+                    cmd.command_id,
+                    emit_cancel_rejected,
+                );
+                self.spawn_task("cancel_order", async move {
+                    context
+                        .dispatch_batch_plans(vec![BatchOrderPlan::Cancel(
+                            plan,
+                            emit_cancel_rejected,
+                        )])
+                        .await;
+                    Ok(())
+                });
+                return;
+            }
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
 
@@ -380,7 +528,7 @@ impl LighterExecutionClient {
 
         self.spawn_task("cancel_order", async move {
             context
-                .send_cancel_order(prepared, emit_cancel_rejected)
+                .send_cancel_order(prepared, emit_cancel_rejected, None)
                 .await;
             Ok(())
         });
@@ -479,12 +627,12 @@ impl LighterExecutionClient {
             }
         }
 
-        for (plan, emit) in &plans {
-            if let Some(command_id) = plan.command_id {
+        plans.retain(|(plan, emit)| {
+            plan.command_id.is_none_or(|command_id| {
                 self.dispatch
-                    .register_cancel_command(plan.client_order_id, command_id, *emit);
-            }
-        }
+                    .register_cancel_command(plan.client_order_id, command_id, *emit)
+            })
+        });
 
         if plans.is_empty() {
             return Ok(());
@@ -512,12 +660,23 @@ impl LighterExecutionClient {
             .is_none_or(|order| order.is_pending_cancel())
     }
 
+    // Single-key clients can use a registered index. With a dedicated maker
+    // key an early cancel must also prove nonce ordering against its create.
+    fn guard_early_cancel(&self, cmd: &CancelOrder) -> bool {
+        self.config.guard_early_cancels
+            || self.maker_key.is_some()
+            || cmd
+                .params
+                .as_ref()
+                .is_some_and(|p| p.get(LIGHTER_CANCEL_UNACCEPTED_PARAM).is_some())
+    }
+
     pub(super) fn prepare_cancel_order_plan(
         &self,
         cmd: &CancelOrder,
     ) -> anyhow::Result<CancelOrderPlan> {
         anyhow::ensure!(
-            !self.cancel_terminal_pending(&cmd.client_order_id),
+            !self.dispatch.cancel_terminal_pending(&cmd.client_order_id),
             "Lighter cannot cancel an order with a confirmed terminal state"
         );
 
@@ -537,7 +696,16 @@ impl LighterExecutionClient {
             .venue_order_id
             .or_else(|| self.order_venue_id_for_command(&order));
 
-        let venue_index = self.resolve_cancel_index(&order, venue_order_id)?;
+        let venue_index = if venue_order_id.is_none() && self.guard_early_cancel(cmd) {
+            self.unaccepted_order_index(cmd).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot cancel Lighter order {}: {LIGHTER_AWAIT_ACCEPTED}",
+                    cmd.client_order_id,
+                )
+            })?
+        } else {
+            self.resolve_cancel_index(&order, venue_order_id)?
+        };
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
@@ -548,25 +716,6 @@ impl LighterExecutionClient {
             market_index,
             venue_index,
         })
-    }
-
-    fn cancel_terminal_pending(&self, cloid: &ClientOrderId) -> bool {
-        // An amend outcome can reach the strategy before its terminal hold is installed
-        let events = self.dispatch.order_events.lock();
-        self.dispatch
-            .terminals_pending
-            .lock()
-            .get(cloid)
-            .is_some_and(PendingTerminal::requires_complete_fills)
-            || (events
-                .get(cloid)
-                .and_then(|deferred| deferred.order.as_ref())
-                .is_some_and(|order| order.status.is_terminal())
-                && !self.dispatch.has_pending_modify(cloid)
-                && self
-                    .dispatch
-                    .order_identity(cloid)
-                    .is_some_and(|identity| identity.child_fill_baseline().is_some()))
     }
 
     pub(super) fn deny_modify_commands(&self, commands: &[ModifyOrder], error: &anyhow::Error) {
@@ -602,10 +751,18 @@ impl LighterExecutionClient {
     }
 
     pub(super) fn dispatch_signed_modify_order(&self, cmd: &ModifyOrder, credential: &Credential) {
-        let probe_context = match self.fanout_dispatch_context(credential) {
-            Ok(context) => context.probe_context(),
+        let context = match self.order_dispatch_context(credential, true) {
+            Ok(context) => context,
             Err(e) => {
                 log::warn!(target: LOG_TARGET, "Lighter modify probe unavailable: {e}");
+                self.deny_modify_commands(std::slice::from_ref(cmd), &e);
+                return;
+            }
+        };
+
+        let permit = match ordinary_permit(&self.tx_rate_limiter) {
+            Ok(permit) => permit,
+            Err(e) => {
                 self.deny_modify_commands(std::slice::from_ref(cmd), &e);
                 return;
             }
@@ -615,7 +772,7 @@ impl LighterExecutionClient {
             return;
         }
 
-        let prepared = match self.prepare_signed_modify_order(cmd, credential) {
+        let prepared = match self.prepare_signed_modify_order(cmd, &context) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let mut events = self.dispatch.order_events.lock();
@@ -644,6 +801,8 @@ impl LighterExecutionClient {
             }
         };
 
+        let probe_context = context.probe_context();
+        let account_session = context.account_session;
         let PreparedModifyOrder {
             command_id,
             client_order_id,
@@ -660,9 +819,11 @@ impl LighterExecutionClient {
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
 
-        let ws_client = self.ws_client.clone();
+        let ws_client =
+            transaction_socket(&self.ws_client, self.maker_key.as_ref(), api_key_index).clone();
         let dispatch = self.dispatch.clone();
-        let credential = credential.clone();
+        let route = TxRoute::for_key(self.maker_key.as_ref(), api_key_index);
+        let credential = self.maker_credential(credential).clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
 
@@ -670,7 +831,10 @@ impl LighterExecutionClient {
 
         self.spawn_task("modify_order", async move {
             send_reservation.wait_for_turn().await;
-            await_tx_quota(&tx_rate_limiter).await;
+
+            if permit.is_none() {
+                await_tx_quota(&tx_rate_limiter).await;
+            }
 
             let submitted_at = clock.get_time_ns();
             let now_ms = (submitted_at.as_u64() / 1_000_000) as i64;
@@ -703,15 +867,27 @@ impl LighterExecutionClient {
             rollback_guard.disarm();
             spawn_order_probe(&pending, probe_context, false);
 
-            if let Err(e) = ws_client
+            let write = WsWrite {
+                started: CreateSendTrace::enabled().then(std::time::Instant::now),
+                epoch: connection_epoch,
+                id: &pending.tx_hash,
+                limiter: &tx_rate_limiter,
+                permit,
+                route,
+                types: &[LighterTxType::ModifyOrder as u8],
+                renewal: false,
+            };
+            let result = ws_client
                 .send_tx_on_connection(
                     LighterTxType::ModifyOrder as u8,
                     tx_info,
                     Some(&pending.tx_hash),
                     connection_epoch,
+                    account_session,
                 )
-                .await
-            {
+                .await;
+            write.finish(&result);
+            if let Err(e) = result {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
                 let reason = command_failure_reason(&failure);
 
@@ -792,10 +968,9 @@ impl LighterExecutionClient {
     pub(super) fn prepare_signed_modify_order(
         &self,
         cmd: &ModifyOrder,
-        credential: &Credential,
+        context: &FanoutDispatchContext,
     ) -> anyhow::Result<PreparedModifyOrder> {
         let mut plan = self.prepare_modify_order_plan(cmd)?;
-        let context = self.fanout_dispatch_context(credential)?;
         context.sign_prepared_modify_plan(&mut plan)
     }
 
@@ -1102,6 +1277,286 @@ impl LighterExecutionClient {
                 .insert(cloid, VenueOrderBinding::Local(venue_order_id));
         }
     }
+
+    /// Dispatches the held pack, if any.
+    ///
+    /// Every command that sends a transaction and does not join the pack calls this first, so
+    /// a later transaction never overtakes a held pack. Queries send none and leave it held:
+    /// the node's inflight check sends them directly, between queued commands.
+    pub(super) fn release_held_pack(&self) {
+        let pack = self.packs.held.lock().take();
+        if let Some(pack) = pack {
+            self.packs.record_release(&pack, PackRelease::Command);
+            log::debug!(
+                "Releasing Lighter pack {} with {} of {} declared lists and {} of {} declared \
+                 cancels before another command",
+                pack.id,
+                pack.lists_received,
+                pack.lists_expected,
+                pack.cancels_received,
+                pack.cancels_expected,
+            );
+            self.spawn_pack(pack);
+        }
+    }
+
+    /// Whether a list may join or open a pack: a list joining the held pack with its ID must
+    /// match the pack's declared counts and fit its batch with the lists already held.
+    pub(super) fn check_pack_list(&self, tag: &PackTag, orders: usize) -> anyhow::Result<()> {
+        self.packs
+            .held
+            .lock()
+            .as_ref()
+            .filter(|pack| pack.id == tag.id)
+            .map_or(Ok(()), |pack| pack.check_join(tag, orders))
+    }
+
+    /// Counts a denied list of a pack as arrived, so the pack does not wait for it: the held
+    /// pack sends once its other lists and cancels are in, and a pack already released forgets
+    /// one late list.
+    pub(super) fn count_denied_pack_list(&self, tag: &PackTag) {
+        let mut held = self.packs.held.lock();
+        let Some(pack) = held.as_mut().filter(|pack| pack.id == tag.id) else {
+            drop(held);
+            let _ = self.packs.take_released(tag);
+            return;
+        };
+
+        pack.lists_received = (pack.lists_received + 1).min(pack.lists_expected);
+
+        if pack.is_complete()
+            && let Some(pack) = held.take()
+        {
+            drop(held);
+            self.packs.record_release(&pack, PackRelease::Complete);
+            self.spawn_pack(pack);
+        }
+    }
+
+    pub(super) fn spawn_pack(&self, pack: HeldPack) {
+        let (context, plans) = pack.into_dispatch();
+        self.spawn_task("submit_pack", async move {
+            context.dispatch_batch_plans(plans).await;
+            Ok(())
+        });
+    }
+
+    /// Adds a tagged list to the held pack with its ID, or holds it as a new pack until its
+    /// declared lists and cancels arrive, or dispatches it at once. A list of the held pack was
+    /// checked by [`Self::check_pack_list`].
+    pub(super) fn hold_pack(
+        &self,
+        tag: PackTag,
+        orders: usize,
+        creates: Vec<BatchOrderPlan>,
+        context: FanoutDispatchContext,
+    ) {
+        {
+            let mut held = self.packs.held.lock();
+            if let Some(pack) = held.as_mut().filter(|pack| pack.id == tag.id) {
+                pack.lists_received += 1;
+                pack.orders += orders;
+                pack.creates.extend(creates);
+
+                if pack.is_complete()
+                    && let Some(pack) = held.take()
+                {
+                    drop(held);
+                    self.packs.record_release(&pack, PackRelease::Complete);
+                    self.spawn_pack(pack);
+                }
+                return;
+            }
+        }
+
+        // Its pack went out without it, at the deadline or before another command
+        let late = self.packs.take_released(&tag);
+        if late == Some(LateList::Withdraw) {
+            log::warn!(
+                "Lighter pack {} list arrived after an account-wide cancellation withdrew the pack",
+                tag.id
+            );
+
+            for plan in &creates {
+                context.reject_batch_plan(plan, ACCOUNT_CANCEL);
+            }
+            return;
+        }
+
+        let generation = self.packs.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let pack = HeldPack {
+            id: tag.id,
+            generation,
+            lists_expected: tag.lists,
+            lists_received: 1,
+            orders,
+            cancels_expected: tag.cancels,
+            cancels_received: 0,
+            cancels: Vec::new(),
+            creates,
+            context,
+        };
+
+        if late.is_some() {
+            log::warn!(
+                "Lighter pack {} list arrived after the pack went out; sending its orders alone",
+                pack.id
+            );
+        }
+
+        if late.is_some() || pack.is_complete() {
+            self.spawn_pack(pack);
+            return;
+        }
+
+        *self.packs.held.lock() = Some(pack);
+
+        let held = Arc::clone(&self.packs.held);
+        let released = Arc::clone(&self.packs.released);
+        let releases = Arc::clone(&self.packs.releases);
+        self.spawn_task("release_pack", async move {
+            tokio::time::sleep(PACK_RELEASE_TIMEOUT).await;
+            let pack = {
+                let mut held = held.lock();
+                if held
+                    .as_ref()
+                    .is_some_and(|pack| pack.generation == generation)
+                {
+                    held.take()
+                } else {
+                    None
+                }
+            };
+
+            if let Some(pack) = pack {
+                record_pack_release(&releases, &released, &pack, PackRelease::Deadline);
+                log::debug!(
+                    "Lighter pack {} released after {}ms with {} of {} declared lists and {} of \
+                     {} declared cancels",
+                    pack.id,
+                    PACK_RELEASE_TIMEOUT.as_millis(),
+                    pack.lists_received,
+                    pack.lists_expected,
+                    pack.cancels_received,
+                    pack.cancels_expected,
+                );
+                let (context, plans) = pack.into_dispatch();
+                context.dispatch_batch_plans(plans).await;
+            }
+            Ok(())
+        });
+    }
+
+    /// Adds a tagged cancel to the held pack with its ID.
+    ///
+    /// Returns `false` when no such pack is held, for a cancel beyond the pack's declared
+    /// cancels, or for an OCO cancel, which also cancels its peer and keeps its own path.
+    /// Within its declared cancels a pack fits one batch: every list was checked with them.
+    pub(super) fn join_pack(&self, pack_id: &str, cmd: &CancelOrder) -> bool {
+        let mut held = self.packs.held.lock();
+        let Some(pack) = held
+            .as_mut()
+            .filter(|pack| pack.id == pack_id && pack.cancels_received < pack.cancels_expected)
+        else {
+            return false;
+        };
+
+        if self.prepare_oco_cancel_plans(cmd).is_some() {
+            return false;
+        }
+
+        pack.cancels_received += 1;
+        let duplicate = pack.cancels.iter().any(|plan| {
+            matches!(plan, BatchOrderPlan::Cancel(plan, _) if plan.client_order_id == cmd.client_order_id)
+        });
+        let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
+        match self.prepare_cancel_order_plan(cmd) {
+            // The first cancel of an order owns its place in the pack
+            Ok(_) if duplicate => {
+                let reason = anyhow::anyhow!("Duplicate cancel target in pack");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+            }
+            Ok(plan) => {
+                if self.dispatch.register_cancel_command(
+                    cmd.client_order_id,
+                    cmd.command_id,
+                    emit_cancel_rejected,
+                ) {
+                    pack.cancels
+                        .push(BatchOrderPlan::Cancel(plan, emit_cancel_rejected));
+                }
+            }
+            Err(e) => {
+                let reason = anyhow::anyhow!("Lighter cancel_order failed: {e:#}");
+                self.deny_cancel_commands(std::slice::from_ref(cmd), &reason);
+            }
+        }
+
+        if pack.is_complete()
+            && let Some(pack) = held.take()
+        {
+            drop(held);
+            self.packs.record_release(&pack, PackRelease::Complete);
+            self.spawn_pack(pack);
+        }
+        true
+    }
+
+    /// Keeps a held pack's quotes from landing after an account-wide cancellation: the creates
+    /// of every list held are denied, and its cancels go out on their own.
+    pub(super) fn withdraw_held_pack_creates(&self) {
+        let pack = self.packs.held.lock().take();
+        let Some(pack) = pack else {
+            return;
+        };
+
+        self.packs.record_release(&pack, PackRelease::AccountCancel);
+        let (context, plans) = pack.into_dispatch();
+        let (cancels, creates): (Vec<_>, Vec<_>) = plans
+            .into_iter()
+            .partition(|plan| matches!(plan, BatchOrderPlan::Cancel(..)));
+
+        for plan in &creates {
+            context.reject_batch_plan(plan, ACCOUNT_CANCEL);
+        }
+
+        if !cancels.is_empty() {
+            self.spawn_task("submit_pack_cancels", async move {
+                context.dispatch_batch_plans(cancels).await;
+                Ok(())
+            });
+        }
+    }
+
+    /// Refuses a held pack's transactions, of every list held, when the session stops before
+    /// they are signed.
+    pub(super) fn deny_held_pack(&self) {
+        let pack = self.packs.held.lock().take();
+        if let Some(pack) = pack {
+            self.packs.record_release(&pack, PackRelease::Stopped);
+            let (context, plans) = pack.into_dispatch();
+            for plan in &plans {
+                context.reject_batch_plan(plan, SESSION_STOPPED);
+            }
+        }
+    }
+
+    /// Returns the client order index by which `cmd` can name an order before its acceptance, for
+    /// a command that asks for it by [`LIGHTER_CANCEL_UNACCEPTED_PARAM`].
+    ///
+    /// Lighter takes either index and executes the transactions of one API key in nonce order, so
+    /// the create must hold an earlier nonce of the key that signs cancels. A cancel on another key
+    /// can execute first: it then fails and the order still rests.
+    pub(super) fn unaccepted_order_index(&self, cmd: &CancelOrder) -> Option<i64> {
+        let params = cmd.params.as_ref()?;
+        if params.get_bool(LIGHTER_CANCEL_UNACCEPTED_PARAM) != Some(true) {
+            return None;
+        }
+
+        let key = self.maker_credential(self.credential.as_ref()?);
+        self.dispatch
+            .resting_order_index_signed_by(&cmd.client_order_id, key.api_key_index())
+    }
 }
 
 pub(super) fn integrator_attributes(integrator_account_index: Option<u64>) -> L2TxAttributes {
@@ -1155,7 +1610,7 @@ impl LighterExecutionClient {
             .is_some_and(|account_id| account_id != self.core.account_id);
 
         if peer.is_closed()
-            || self.cancel_terminal_pending(peer_id)
+            || self.dispatch.cancel_terminal_pending(peer_id)
             || peer.instrument_id() != order.instrument_id()
             || peer.strategy_id() != order.strategy_id()
             || peer_account_differs
@@ -1184,6 +1639,11 @@ impl LighterExecutionClient {
 
         let market_index = self.registry.market_index(&peer.instrument_id())?;
 
+        // Expanding a cancel to its OCO peer cannot bypass the same-key rule.
+        // The initiating leg may already be bound while the peer is still unknown.
+        if venue_order_id.is_none() && self.guard_early_cancel(cmd) {
+            return None;
+        }
         let venue_index = self.resolve_cancel_index(&peer, venue_order_id).ok()?;
 
         Some(vec![
@@ -1676,13 +2136,15 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos, params::Params, time::AtomicTime};
     use nautilus_model::{
         data::QuoteTick,
-        enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
+        enums::{ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
         events::{OrderEventAny, OrderPendingCancel},
         identifiers::{
-            AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, VenueOrderId,
+            AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
+            VenueOrderId,
         },
         instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
         orders::{LimitOrder, Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+        position::Position,
         types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
@@ -1704,8 +2166,9 @@ mod tests {
             },
             transactions::{BATCH_ACK_TIMEOUT, BatchOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE},
         },
-        LIGHTER_SUPPORTED_ORDER_TYPES_DETAIL, cancel_order_from_cancel_all, integrator_attributes,
-        unsupported_order_type_denial, validate_modify_order_amount, validate_order_amount,
+        LIGHTER_SUPPORTED_ORDER_TYPES_DETAIL, PARAMS_EXACT_REDUCE_ONLY_IOC,
+        cancel_order_from_cancel_all, integrator_attributes, unsupported_order_type_denial,
+        validate_modify_order_amount, validate_order_amount,
     };
     use crate::{
         common::{
@@ -1715,8 +2178,8 @@ mod tests {
             },
             enums::{
                 LighterDeployment, LighterEnvironment, LighterGroupingType, LighterOrderStatus,
-                LighterProductType, LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode,
-                LighterTimeInForce, LighterTxType,
+                LighterOrderType, LighterProductType, LighterSelfTradeBehaviorMode,
+                LighterSelfTradeEqualityMode, LighterTimeInForce, LighterTxType,
             },
         },
         config::LighterExecutionClientConfig,
@@ -2925,7 +3388,7 @@ mod tests {
         #[case] held_peer: bool,
         #[values(false, true)] reverse: bool,
     ) {
-        let (client, cache, mut rx) = create_execution_client();
+        let (mut client, cache, mut rx) = create_execution_client();
         let instrument = register_test_instrument(&client, &cache);
         let orders = test_native_group(
             instrument,
@@ -2986,6 +3449,20 @@ mod tests {
             None,
         );
 
+        client.config.guard_early_cancels = true;
+        assert_eq!(
+            client.prepare_oco_cancel_plans(&command).is_some(),
+            acknowledged
+        );
+        assert_eq!(
+            client
+                .prepare_cancel_order_plan(&command)
+                .unwrap()
+                .venue_order_id,
+            Some(first)
+        );
+        client.config.guard_early_cancels = false;
+
         let plans = client.prepare_oco_cancel_plans(&command).unwrap();
         assert_eq!(plans.len(), 2);
 
@@ -3009,6 +3486,14 @@ mod tests {
                 second_index
             }
         );
+
+        // Mirror cancel_order: only the initiating leg owns a registered command.
+        // A failure after that command has been resolved must not emit a second denial.
+        assert!(client.dispatch.register_cancel_command(
+            command.client_order_id,
+            command.command_id,
+            false,
+        ));
 
         for plan in plans {
             context.reject_batch_plan(&BatchOrderPlan::Cancel(plan, false), "signing failed");
@@ -3105,9 +3590,12 @@ mod tests {
         assert!(client.prepare_oco_cancel_plans(&override_venue).is_none());
 
         if !acknowledged {
-            client
-                .dispatch
-                .mark_order_submission(&orders[2].client_order_id(), signed.pending.nonce + 1);
+            client.dispatch.mark_order_submission(
+                &orders[2].client_order_id(),
+                TEST_API_KEY_INDEX,
+                signed.pending.nonce + 1,
+                "tx-test",
+            );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
         }
     }
@@ -5821,5 +6309,186 @@ mod tests {
             )
             .expect("non-binary modify must preserve pre-existing upper-bound behavior");
         }
+    }
+
+    fn cache_small_long(cache: &Rc<RefCell<Cache>>, id: InstrumentId) -> PositionId {
+        let position_id = PositionId::new("SMALL-POSITION");
+        let parent = test_market_order(&mut test_order_factory(), id, "OPEN", OrderSide::Buy);
+        let instrument = cache.borrow().try_instrument(&id).unwrap().clone();
+        let OrderEventAny::Filled(fill) = TestOrderEventStubs::filled(
+            &parent,
+            &instrument,
+            None,
+            Some(position_id),
+            Some(Price::from("2352.73")),
+            Some(Quantity::from("0.0020")),
+            None,
+            None,
+            None,
+            Some(account_id()),
+        ) else {
+            unreachable!()
+        };
+        let position = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        position_id
+    }
+
+    #[rstest]
+    #[case(OrderSide::Sell, "0.0020", true, true)]
+    #[case(OrderSide::Sell, "0.0010", true, false)]
+    #[case(OrderSide::Buy, "0.0020", true, false)]
+    #[case(OrderSide::Sell, "0.0020", false, false)]
+    fn prepare_subminimum_market_close(
+        #[case] side: OrderSide,
+        #[case] quantity: &str,
+        #[case] reduce_only: bool,
+        #[case] allowed: bool,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        add_test_quote(&cache, id, "2352.72", "2352.73");
+        let position_id = cache_small_long(&cache, id);
+        let order = test_order_factory().market(
+            id,
+            side,
+            Quantity::from(quantity),
+            Some(TimeInForce::Ioc),
+            Some(reduce_only),
+            None,
+            None,
+            None,
+            None,
+            Some(ClientOrderId::from("SMALL-CLOSE")),
+        );
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(position_id), Some(client_id()), false)
+            .unwrap();
+        assert_eq!(
+            client.prepare_create_order_plan(&order, None).is_ok(),
+            allowed
+        );
+    }
+
+    #[rstest]
+    #[case::exact("0.0020", OrderSide::Sell, true, TimeInForce::Ioc, false, true)]
+    #[case::partial("0.0010", OrderSide::Sell, true, TimeInForce::Ioc, false, false)]
+    #[case::oversized("0.0030", OrderSide::Sell, true, TimeInForce::Ioc, false, false)]
+    #[case::adding("0.0020", OrderSide::Buy, true, TimeInForce::Ioc, false, false)]
+    #[case::unprotected("0.0020", OrderSide::Sell, false, TimeInForce::Ioc, false, false)]
+    #[case::resting("0.0020", OrderSide::Sell, true, TimeInForce::Gtc, false, false)]
+    #[case::maker("0.0020", OrderSide::Sell, true, TimeInForce::Ioc, true, false)]
+    fn prepare_subminimum_limit_close(
+        #[case] quantity: &str,
+        #[case] side: OrderSide,
+        #[case] reduce_only: bool,
+        #[case] tif: TimeInForce,
+        #[case] post_only: bool,
+        #[case] allowed: bool,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        let mut instrument = cache.borrow().try_instrument(&id).unwrap().clone();
+        let InstrumentAny::CryptoPerpetual(perp) = &mut instrument else {
+            unreachable!()
+        };
+        perp.min_quantity = Some(Quantity::from("0.0050"));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        let position_id = cache_small_long(&cache, id);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id())
+            .strategy_id(strategy_id())
+            .instrument_id(id)
+            .side(side)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("2352.72"))
+            .time_in_force(tif)
+            .post_only(post_only)
+            .reduce_only(reduce_only)
+            .build();
+        let params = Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into());
+        assert!(
+            client
+                .prepare_create_order_plan(&order, Some(&params))
+                .is_err()
+        );
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(position_id), Some(client_id()), false)
+            .unwrap();
+        assert!(client.prepare_create_order_plan(&order, None).is_err());
+
+        let plan = client.prepare_create_order_plan(&order, Some(&params));
+        if !allowed {
+            assert!(plan.is_err());
+            return;
+        }
+
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let signed = context.sign_create_order(&plan.unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(signed.tx_info.get()).unwrap();
+        assert_eq!(body["Type"], LighterOrderType::Limit as u8);
+        assert_eq!(
+            body["TimeInForce"],
+            LighterTimeInForce::ImmediateOrCancel as u8
+        );
+        assert_eq!(body["OrderExpiry"], 0);
+        assert_eq!(body["IsAsk"], 1);
+        assert_eq!(body["ReduceOnly"], 1);
+        assert_eq!(body["BaseAmount"], 20);
+        assert_eq!(body["Price"], 235_272);
+    }
+
+    #[tokio::test]
+    async fn exact_reduce_only_ioc_rejects_ordinary_size_mismatch_and_lists() {
+        let (client, cache, mut rx) = create_execution_client();
+        let id = register_test_instrument(&client, &cache);
+        let position_id = cache_small_long(&cache, id);
+        let mut factory = test_order_factory();
+        let orders = ["O-EXACT-A", "O-EXACT-B"].map(|name| {
+            test_limit_order_with(
+                &mut factory,
+                id,
+                name,
+                OrderSide::Sell,
+                TimeInForce::Ioc,
+                None,
+                true,
+            )
+        });
+        let params = Params::new([(PARAMS_EXACT_REDUCE_ONLY_IOC.to_string(), true.into())].into());
+
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), Some(position_id), Some(client_id()), false)
+                .unwrap();
+            assert!(client.prepare_create_order_plan(order, None).is_ok());
+            assert!(
+                client
+                    .prepare_create_order_plan(order, Some(&params))
+                    .is_err()
+            );
+        }
+
+        let mut command = submit_order_list_command(&orders, "OL-EXACT");
+        command.params = Some(params);
+        client.submit_order_list(command).unwrap();
+
+        for order in &orders {
+            let OrderEventAny::Denied(event) = recv_order_event(&mut rx).await else {
+                panic!("expected denied order");
+            };
+            assert_eq!(event.client_order_id, order.client_order_id());
+            assert!(event.reason.contains("requires a single order"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_nonce_reusable(&client.dispatch);
     }
 }

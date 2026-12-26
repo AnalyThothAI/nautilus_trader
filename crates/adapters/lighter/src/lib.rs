@@ -31,6 +31,7 @@
 //!
 //! Feature flags control code inclusion for Rust builds and Python bindings:
 //!
+//! - `arrow`: Enables Arrow serialization for the one-sided ticker observation.
 //! - `examples`: Enables the crate's example binaries.
 //! - `extension-module`: Builds as a Python extension module.
 //! - `fuzz`: Enables libFuzzer integration for fuzz targets.
@@ -71,6 +72,7 @@
 pub mod common;
 pub mod config;
 pub mod data;
+pub mod data_types;
 pub mod execution;
 pub mod factories;
 pub mod http;

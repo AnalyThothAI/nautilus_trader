@@ -1477,7 +1477,9 @@ mod tests {
         let (mut fresh, fresh_cache, mut fresh_rx) = create_execution_client();
         register_test_instrument(&fresh, &fresh_cache);
         fresh.dispatch.note_active_market(TEST_MARKET_INDEX);
-        fresh.dispatch.replace_position_snapshot(&[], &[], &[]);
+        fresh
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         for raw in &history[1..] {
             dispatch_lighter_order(
@@ -1851,7 +1853,7 @@ mod tests {
         let cloid = (!queued)
             .then(|| cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id));
         let dispatch = client.dispatch.clone();
-        dispatch.replace_position_snapshot(&[], &[], &[]);
+        dispatch.replace_position_snapshot(&[], &[], &[], None);
 
         if status_first {
             dispatch_reduce_frame(&rig, &terminal, false);
@@ -1870,7 +1872,7 @@ mod tests {
 
         let server = startup_fill_server(&mut client, vec![terminal], trades, move || {
             if !queued || position_first {
-                dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+                dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[], None);
             }
 
             if !queued {
@@ -1906,6 +1908,8 @@ mod tests {
         .await;
 
         let mass = if position_first {
+            // Real loopback HTTP must progress before the delayed evidence arrives.
+            tokio::time::resume();
             client.generate_mass_status(Some(60)).await
         } else {
             with_clock_hold("startup mass status", client.generate_mass_status(Some(60))).await
@@ -2049,7 +2053,8 @@ mod tests {
             .then_some(initial)
             .into_iter()
             .collect::<Vec<_>>();
-        rig.dispatch.replace_position_snapshot(&baseline, &[], &[]);
+        rig.dispatch
+            .replace_position_snapshot(&baseline, &[], &[], None);
         dispatch_reduce_frame(&rig, &terminal, false);
         let dispatch = rig.dispatch.clone();
         let emitter = rig.emitter.clone();
@@ -2083,7 +2088,7 @@ mod tests {
                     Some(close.price),
                 );
 
-                dispatch.replace_position_snapshot(&[latest], &[], &[]);
+                dispatch.replace_position_snapshot(&[latest], &[], &[], None);
             }
 
             replay_startup_trade(&close, None, &dispatch, &emitter, &registry, ts_fill);
@@ -2186,6 +2191,7 @@ mod tests {
         if whole_second_cancel {
             let second = trade.timestamp.div_euclid(1_000);
             trade.timestamp = second * 1_000 + 750;
+            trade.transaction_time = trade.timestamp * 1_000;
             cancel.updated_at = second;
         } else {
             cancel.updated_at += delay_ms;
@@ -2201,6 +2207,7 @@ mod tests {
             earlier.trade_id -= 1;
             earlier.trade_id_str = Some(earlier.trade_id.to_string());
             earlier.timestamp -= if available { 1_000 } else { 7_200_000 };
+            earlier.transaction_time = earlier.timestamp * 1_000;
             earlier.taker_position_size_before = Some(Decimal::ZERO);
             let ts_earlier = UnixNanos::from_millis(earlier.timestamp as u64);
             opening.push(PositionStatusReport::new(
@@ -2243,7 +2250,7 @@ mod tests {
         set_startup_test_clock(&mut client, ts_fill);
         client
             .dispatch
-            .replace_position_snapshot(&opening, &[], &[]);
+            .replace_position_snapshot(&opening, &[], &[], None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
         let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
         if warm {
@@ -2353,6 +2360,7 @@ mod tests {
         rest_trade.ask_id = rest_order.order_index;
         rest_trade.ask_id_str = Some(rest_order.order_id.clone());
         rest_trade.timestamp = rest_order.updated_at;
+        rest_trade.transaction_time = rest_trade.timestamp * 1_000;
 
         let round_trip = opening_exposure > Decimal::ZERO;
         if round_trip {
@@ -2396,7 +2404,9 @@ mod tests {
 
         if opening_exposure.is_zero() {
             set_startup_test_clock(&mut client, ts_fill);
-            client.dispatch.replace_position_snapshot(&[], &[], &[]);
+            client
+                .dispatch
+                .replace_position_snapshot(&[], &[], &[], None);
         } else {
             let ts_snapshot = if round_trip {
                 UnixNanos::from_millis(rest_trade.timestamp as u64)
@@ -2420,7 +2430,7 @@ mod tests {
 
             client
                 .dispatch
-                .replace_position_snapshot(&[opening], &[], &[]);
+                .replace_position_snapshot(&[opening], &[], &[], None);
         }
 
         dispatch_reduce_frame(&rig, &streamed_order, false);
@@ -2461,7 +2471,7 @@ mod tests {
                 &registry,
                 ts_fill,
             );
-            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[], None);
         })
         .await;
 
@@ -2618,6 +2628,7 @@ mod tests {
             earlier.trade_id -= 1;
             earlier.trade_id_str = Some(earlier.trade_id.to_string());
             earlier.timestamp -= 1;
+            earlier.transaction_time = earlier.timestamp * 1_000;
             earlier.taker_position_size_before = position_before.map(|before| before + trade.size);
             terminal.initial_base_amount *= Decimal::TWO;
             terminal.filled_base_amount *= Decimal::TWO;
@@ -2666,7 +2677,7 @@ mod tests {
             .collect();
         client
             .dispatch
-            .replace_position_snapshot(&snapshot, &[], &[]);
+            .replace_position_snapshot(&snapshot, &[], &[], None);
         dispatch_reduce_frame(&rig, &terminal, false);
 
         for trade in &trades {
@@ -2847,6 +2858,7 @@ mod tests {
         trade.trade_id += 1;
         trade.trade_id_str = Some(trade.trade_id.to_string());
         trade.timestamp = timestamp;
+        trade.transaction_time = trade.timestamp * 1_000;
         trade.size = Decimal::ONE;
         trade.usd_amount = trade.size * trade.price;
         trade.bid_client_id = 0;
@@ -2881,6 +2893,7 @@ mod tests {
         trade.ask_id = order.order_index;
         trade.ask_id_str = Some(order.order_id.clone());
         trade.timestamp = timestamp;
+        trade.transaction_time = trade.timestamp * 1_000;
         trade.size = Decimal::ONE;
         trade.usd_amount = trade.price;
 
@@ -2924,7 +2937,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
 
         let venue_order_id = VenueOrderId::new(&terminal.order_id);
         let mut orders = vec![terminal];
@@ -2986,7 +2999,9 @@ mod tests {
         client.emitter = rig.emitter.clone();
         let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
         set_startup_test_clock(&mut client, ts_fill);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
         let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
         cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id);
@@ -3027,7 +3042,9 @@ mod tests {
         let venue_order_id = VenueOrderId::new(&terminal.order_id);
         let ts_cancel = UnixNanos::from_millis(terminal.updated_at as u64);
         set_startup_test_clock(&mut client, ts_cancel);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), || {}).await;
         let mass = tokio::time::timeout(
@@ -3070,7 +3087,9 @@ mod tests {
         client.dispatch = rig.dispatch.clone();
         client.emitter = rig.emitter.clone();
         set_startup_test_clock(&mut client, ts_fill);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         let position = PositionStatusReport::new(
             account_id(),
@@ -3089,7 +3108,7 @@ mod tests {
         assert!(drain_events(&mut rig.rx).is_empty());
 
         let server = startup_fill_server(&mut client, Vec::new(), vec![trade], move || {
-            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[], None);
         })
         .await;
 
@@ -3149,7 +3168,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
         dispatch_reduce_frame(&rig, &terminal, false);
         assert!(drain_events(&mut rig.rx).is_empty());
 
@@ -3321,6 +3340,7 @@ mod tests {
         earlier.trade_id -= 1;
         earlier.trade_id_str = Some(earlier.trade_id.to_string());
         earlier.timestamp -= 4_200_000;
+        earlier.transaction_time = earlier.timestamp * 1_000;
         earlier.taker_position_size_before = Some(Decimal::ZERO);
 
         let trade_ids = [
@@ -3358,7 +3378,7 @@ mod tests {
 
         client
             .dispatch
-            .replace_position_snapshot(&[position], &[], &[]);
+            .replace_position_snapshot(&[position], &[], &[], None);
         client.dispatch.note_active_market(terminal.market_index);
         let reads = Arc::new(AtomicUsize::new(0));
         let history_requested = Arc::new(tokio::sync::Notify::new());
@@ -3403,6 +3423,8 @@ mod tests {
                 mass
             }).await
         } else if evidence == StartupFillEvidence::DuringWait {
+            // Real loopback HTTP must progress before the delayed evidence arrives.
+            tokio::time::resume();
             client.generate_startup_mass_status(Some(60), &scope).await
         } else if history_available {
             with_clock_hold(
@@ -3598,7 +3620,7 @@ mod tests {
                             });
 
                             // The fixture publishes the changed exposure before delayed order evidence.
-                            changed_dispatch.replace_position_snapshot(&[current], &[], &[]);
+                            changed_dispatch.replace_position_snapshot(&[current], &[], &[], None);
                         } else {
                             publish();
                         }
@@ -3698,7 +3720,9 @@ mod tests {
         let trade_id = parse_lighter_trade_id(&trade).unwrap();
         let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
         set_startup_test_clock(&mut client, ts_fill);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         let dispatch = client.dispatch.clone();
 
         let server = startup_fill_server(
@@ -3728,7 +3752,7 @@ mod tests {
                             Some(trade.price),
                         );
 
-                        dispatch.replace_position_snapshot(&[position], &[], &[]);
+                        dispatch.replace_position_snapshot(&[position], &[], &[], None);
                     });
                 }
             },
@@ -3736,6 +3760,8 @@ mod tests {
         .await;
 
         let mass = if restore {
+            // Real loopback HTTP must progress before the delayed evidence arrives.
+            tokio::time::resume();
             client.generate_mass_status(Some(60)).await
         } else {
             tokio::time::resume();
@@ -3782,7 +3808,9 @@ mod tests {
             .insert(excluded_market, "BTC", LighterProductType::Perp);
         client.dispatch.note_active_market(market);
         client.dispatch.note_active_market(excluded_market);
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
         set_startup_test_clock(&mut client, UnixNanos::from_millis(trade.timestamp as u64));
 
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -4079,6 +4107,7 @@ mod tests {
         consume_reduce_events(&mut rig, &mut engine);
 
         let mut trade = dispatcher_test_trade(&rig, true);
+        trade.transaction_time = trade.timestamp * 1_000;
         trade.bid_id = open.order_index;
         trade.bid_id_str = Some(open.order_id.clone());
         trade.size = open.initial_base_amount;
@@ -4095,7 +4124,9 @@ mod tests {
         client.registry = rig.registry.clone();
         client.dispatch = rig.dispatch.clone();
         client.emitter = rig.emitter.clone();
-        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        client
+            .dispatch
+            .replace_position_snapshot(&[], &[], &[], None);
 
         let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
         set_startup_test_clock(&mut client, ts_fill);
@@ -4128,7 +4159,12 @@ mod tests {
                 let trade = trade.clone();
 
                 let update = move || {
-                    dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+                    dispatch.replace_position_snapshot(
+                        std::slice::from_ref(&position),
+                        &[],
+                        &[],
+                        None,
+                    );
 
                     if websocket_first {
                         dispatch_lighter_trade(
@@ -4157,6 +4193,8 @@ mod tests {
         .await;
 
         let mass = if delayed {
+            // Real loopback HTTP must progress before the delayed evidence arrives.
+            tokio::time::resume();
             client.generate_mass_status(None).await
         } else {
             with_clock_hold("startup mass status", client.generate_mass_status(None)).await

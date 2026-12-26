@@ -27,6 +27,8 @@
 //! - Connectivity
 //! - Operational behavior
 
+use std::num::NonZeroUsize;
+
 use ahash::AHashSet;
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
@@ -416,6 +418,40 @@ pub struct LighterExecutionClientConfig {
     /// Robinhood Chain accepts 40-byte Schnorr keys. Falls back to the environment variable
     /// selected by `deployment` and `environment`.
     pub private_key: Option<SecretString>,
+    /// Optional second API key index of the same account, for maker transactions.
+    ///
+    /// When set with `maker_private_key`, this key signs post-only creates, order cancels, and
+    /// modifies. The main key signs everything else. Each key has its own nonce sequence, so
+    /// maker transactions never queue behind a slower transaction on the main key. Must differ
+    /// from `api_key_index`. There is no environment fallback.
+    pub maker_api_key_index: Option<u8>,
+    /// Hex-encoded private key for `maker_api_key_index`, in the same formats as `private_key`.
+    pub maker_private_key: Option<SecretString>,
+    /// Routes maker-key transactions over a dedicated WebSocket. Private account
+    /// subscriptions and the account-wide cancellation schedule stay on the main socket.
+    #[builder(default)]
+    pub separate_maker_ws: bool,
+    /// Require an explicit request and a signed, standalone post-only create
+    /// on the cancel key before using a client index. Always enforced when
+    /// a maker key is configured.
+    #[builder(default)]
+    #[serde(default)]
+    pub guard_early_cancels: bool,
+    /// Opens a second connection that only listens to the account's orders and trades.
+    ///
+    /// The venue sends both connections the same updates, and the client acts on the copy of each
+    /// that arrives first, so a late delivery on one connection does not hold it up. Transactions,
+    /// positions, and balances stay on the main connection, which is required as before.
+    #[builder(default)]
+    pub redundant_account_ws: bool,
+    /// Connections opened each time a socket that sends transactions connects or reconnects.
+    ///
+    /// The client keeps the one with the shortest ping round trip and closes the others, because
+    /// connections to the venue differ in latency for as long as they live. Applies to the main
+    /// socket and to the one of `separate_maker_ws`. The venue counts every opened connection
+    /// against the limits of the IP address. A value of 1 opens a single connection.
+    #[builder(default = NonZeroUsize::MIN)]
+    pub ws_connection_candidates: NonZeroUsize,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
     /// Optional WebSocket URL override. URLs containing `readonly=true` are rejected because
@@ -445,7 +481,18 @@ pub struct LighterExecutionClientConfig {
     /// `None` or 0 uses 60. HTTP and WebSocket sends share this limiter, including trading,
     /// startup integrator approval, and scheduled cancellation. Low quotas can delay arming
     /// and renewal; Standard accounts must budget combined REST and transaction traffic.
+    /// One limiter covers both API keys of the client.
     pub sendtx_quota_per_min: Option<u32>,
+    /// Optional cancel-only bucket (requests/min), separate from `sendtx_quota_per_min`.
+    ///
+    /// Premium, Advanced, and Plus accounts have a per-L1 cancel bucket of the same size as
+    /// the `sendTx` bucket. Requests containing only `L2CancelOrder` use it; any request with
+    /// another type, including a mixed batch, uses the `sendTx` bucket only. Set both quotas
+    /// to the tier limit to model the venue. `None` or 0 keeps one shared bucket.
+    pub cancel_quota_per_min: Option<u32>,
+    /// Optional single account observer shared by HTTP and WebSocket.
+    #[serde(skip)]
+    pub tx_activity: Option<std::sync::Arc<crate::common::rate_limit::LighterTxActivity>>,
     /// WebSocket transport backend.
     #[builder(default)]
     pub transport_backend: TransportBackend,
@@ -482,6 +529,11 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     account_id: AccountId,
     account_index: Option<u64>,
     api_key_index: Option<u8>,
+    maker_api_key_index: Option<u8>,
+    separate_maker_ws: bool,
+    guard_early_cancels: bool,
+    redundant_account_ws: bool,
+    ws_connection_candidates: NonZeroUsize,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
     http_timeout_secs: u64,
@@ -489,6 +541,7 @@ nautilus_core::impl_pyo3_config_getters!(LighterExecutionClientConfig {
     market_order_slippage_bps: u32,
     rest_quota_per_min: Option<u32>,
     sendtx_quota_per_min: Option<u32>,
+    cancel_quota_per_min: Option<u32>,
     transport_backend: TransportBackend,
     use_gtd: bool,
     scheduled_cancel_timeout_secs: Option<u64>,
@@ -1057,6 +1110,12 @@ mod tests {
             api_key_index: Some(5),
             account_index: Some(12_345),
             private_key: Some(PRIVATE_KEY_HEX.into()),
+            maker_api_key_index: None,
+            maker_private_key: None,
+            separate_maker_ws: false,
+            guard_early_cancels: false,
+            redundant_account_ws: false,
+            ws_connection_candidates: NonZeroUsize::MIN,
             base_url_http: None,
             base_url_ws: None,
             proxy_url: None,
@@ -1068,6 +1127,8 @@ mod tests {
             market_order_slippage_bps: 50,
             rest_quota_per_min: None,
             sendtx_quota_per_min: None,
+            cancel_quota_per_min: None,
+            tx_activity: None,
             transport_backend: TransportBackend::default(),
             use_gtd: true,
             scheduled_cancel_timeout_secs: None,
@@ -1076,6 +1137,40 @@ mod tests {
 
         let dbg_out = format!("{config:?}");
 
+        assert!(dbg_out.contains(REDACTED));
+        assert!(!dbg_out.contains(PRIVATE_KEY_HEX));
+    }
+
+    #[rstest]
+    fn exec_config_maker_key_defaults_unset_and_redacts_its_secret() {
+        let default = LighterExecutionClientConfig::default();
+        assert_eq!(default.maker_api_key_index, None);
+        assert!(default.maker_private_key.is_none());
+        assert!(!default.separate_maker_ws);
+        assert!(!default.redundant_account_ws);
+        assert_eq!(default.ws_connection_candidates, NonZeroUsize::MIN);
+
+        let config: LighterExecutionClientConfig = serde_json::from_value(serde_json::json!({
+            "maker_api_key_index": 6,
+            "maker_private_key": PRIVATE_KEY_HEX,
+            "separate_maker_ws": true,
+            "redundant_account_ws": true,
+            "ws_connection_candidates": 6,
+        }))
+        .unwrap();
+        assert_eq!(config.maker_api_key_index, Some(6));
+        assert!(config.separate_maker_ws);
+        assert!(config.redundant_account_ws);
+        assert_eq!(config.ws_connection_candidates.get(), 6);
+        assert_eq!(
+            config
+                .maker_private_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some(PRIVATE_KEY_HEX)
+        );
+
+        let dbg_out = format!("{config:?}");
         assert!(dbg_out.contains(REDACTED));
         assert!(!dbg_out.contains(PRIVATE_KEY_HEX));
     }

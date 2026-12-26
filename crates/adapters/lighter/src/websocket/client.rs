@@ -17,7 +17,7 @@
 
 use std::{
     fmt::Debug,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -42,8 +42,8 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        InitialConnectRetryPolicy, SubscriptionState, TransportBackend, WebSocketClient,
-        WebSocketConfig, channel_epoch_message_handler,
+        FastestConnectionPolicy, InitialConnectRetryPolicy, SubscriptionState, TransportBackend,
+        WebSocketClient, WebSocketConfig, channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -70,6 +70,8 @@ use crate::{
 
 const RECONNECT_JITTER_MS: u64 = 200;
 const RECONNECT_BACKOFF_FACTOR: f64 = 2.0;
+const CANDIDATE_PINGS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+const CANDIDATE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct SubscriptionArgs {
@@ -122,6 +124,7 @@ pub struct LighterWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    connection_candidates: NonZeroUsize,
 }
 
 #[derive(Debug)]
@@ -225,6 +228,21 @@ impl Debug for LighterWebSocketClient {
     }
 }
 
+/// Account connection which admitted an order on an independent writer.
+#[derive(Clone, Debug)]
+pub struct AccountSession {
+    mode: Arc<AtomicU8>,
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl AccountSession {
+    pub(crate) fn is_current(&self) -> bool {
+        self.mode.load(Ordering::Acquire) == ConnectionMode::Active as u8
+            && self.epoch.load(Ordering::Acquire) == self.expected
+    }
+}
+
 impl Clone for LighterWebSocketClient {
     fn clone(&self) -> Self {
         Self {
@@ -250,6 +268,7 @@ impl Clone for LighterWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            connection_candidates: self.connection_candidates,
         }
     }
 }
@@ -311,6 +330,7 @@ impl LighterWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            connection_candidates: NonZeroUsize::MIN,
         }
     }
 
@@ -328,6 +348,13 @@ impl LighterWebSocketClient {
         self
     }
 
+    /// Configures how many connections each connect or reconnect opens. The fastest is kept.
+    #[must_use]
+    pub fn with_connection_candidates(mut self, candidates: NonZeroUsize) -> Self {
+        self.connection_candidates = candidates;
+        self
+    }
+
     /// Returns the resolved WebSocket URL.
     #[must_use]
     pub fn url(&self) -> &str {
@@ -341,6 +368,14 @@ impl LighterWebSocketClient {
     }
 
     #[must_use]
+    pub(crate) fn account_session(&self, expected: u64) -> AccountSession {
+        AccountSession {
+            mode: self.connection_mode.load_full(),
+            epoch: self.connection_epoch_atomic(),
+            expected,
+        }
+    }
+
     pub(crate) fn connection_epoch(&self) -> u64 {
         self.connection_epoch.load().load(Ordering::Acquire)
     }
@@ -387,6 +422,13 @@ impl LighterWebSocketClient {
     #[must_use]
     pub fn instruments_cache(&self) -> Arc<DashMap<i64, InstrumentAny>> {
         Arc::clone(&self.instruments)
+    }
+
+    /// Parses with the instrument definitions of `other`, present and future.
+    pub(crate) fn sharing_instruments(mut self, other: &Self) -> Self {
+        self.instruments = Arc::clone(&other.instruments);
+        self.cache_lock = Arc::clone(&other.cache_lock);
+        self
     }
 
     /// Replaces the instrument definitions shared with the WebSocket parser.
@@ -495,6 +537,12 @@ impl LighterWebSocketClient {
             .epoch_handler(message_handler)
             .rate_limiter(ws_message_rate_limiter(self.url.expose()))
             .initial_connect_retry_policy(Self::initial_connect_retry_policy())
+            .fastest_connection(FastestConnectionPolicy {
+                candidates: self.connection_candidates,
+                pings: CANDIDATE_PINGS,
+                ping_interval: None,
+                timeout: CANDIDATE_TIMEOUT,
+            })
             .cancellation_token(cancellation_token.clone())
             .maybe_state_sink(
                 self.socket_control
@@ -1197,7 +1245,7 @@ impl LighterWebSocketClient {
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
     ) -> Result<(), LighterWsError> {
-        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch())
+        self.send_tx_on_connection(tx_type, tx_info, None, self.connection_epoch(), None)
             .await
     }
 
@@ -1209,6 +1257,7 @@ impl LighterWebSocketClient {
         tx_info: Box<serde_json::value::RawValue>,
         tx_hash: Option<&str>,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTx {
@@ -1216,6 +1265,7 @@ impl LighterWebSocketClient {
             tx_type,
             tx_info,
             connection_epoch,
+            account_session,
             response_tx,
         })
         .await?;
@@ -1231,11 +1281,13 @@ impl LighterWebSocketClient {
         &self,
         data: super::messages::LighterWsSendTxBatch,
         connection_epoch: u64,
+        account_session: Option<AccountSession>,
     ) -> Result<(), LighterWsError> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.send_cmd(HandlerCommand::SendTxBatch {
             data,
             connection_epoch,
+            account_session,
             response_tx,
         })
         .await?;
@@ -1595,7 +1647,7 @@ mod tests {
 
         race_command_with_publication(
             Arc::clone(&ws_client.cmd_tx),
-            ws_client.connect(),
+            Box::pin(ws_client.connect()),
             move || {
                 assert!(published.is_active());
                 assert_eq!(published.connection_epoch(), 0);

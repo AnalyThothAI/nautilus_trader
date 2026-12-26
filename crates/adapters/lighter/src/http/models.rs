@@ -319,9 +319,20 @@ pub struct LighterSendTxResponse {
     pub message: Option<String>,
     pub tx_hash: String,
     pub predicted_execution_time_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_resource")]
     pub volume_quota_remaining: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_resource",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub remaining_send_tx: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_resource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remaining_cancel_tx: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,9 +342,20 @@ pub struct LighterSendTxBatchResponse {
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub tx_hash: Vec<String>,
     pub predicted_execution_time_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_resource")]
     pub volume_quota_remaining: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_resource",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub remaining_send_tx: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_resource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remaining_cancel_tx: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -849,6 +871,8 @@ pub struct LighterTrade {
     pub maker_allocated_margin_usdc_before: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maker_allocated_margin_usdc_after: Option<i64>,
+    /// Sequencer execution time in microseconds. Missing or zero on older feeds.
+    #[serde(default)]
     pub transaction_time: i64,
     #[serde(default, deserialize_with = "deserialize_optional_decimal")]
     pub ask_account_pnl: Option<Decimal>,
@@ -968,6 +992,21 @@ where
             .map(|(key, decimal)| (key, decimal.0))
             .collect()
     })
+}
+
+// Advisory fields must not invalidate an authenticated transaction result
+pub(crate) fn tx_resource_value(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n >= 0)
+}
+
+fn deserialize_resource<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(|value| tx_resource_value(&value))
 }
 
 fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -1316,6 +1355,38 @@ mod tests {
 
         assert!(missing.accounts.is_empty());
         assert!(null.accounts.is_empty());
+    }
+
+    #[rstest]
+    fn test_cancel_headroom_preserves_transaction_results() {
+        let mut value: serde_json::Value = serde_json::from_str(HTTP_SEND_TX_LEGACY).unwrap();
+        let legacy: LighterSendTxResponse = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.remaining_cancel_tx, None);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("remaining_cancel_tx")
+                .is_none()
+        );
+
+        value["remaining_cancel_tx"] = serde_json::json!("0");
+        value["remaining_send_tx"] = serde_json::json!(7);
+        value["volume_quota_remaining"] = serde_json::Value::Null;
+        let single: LighterSendTxResponse = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(single.tx_hash, "0xabc");
+        assert_eq!(single.remaining_cancel_tx, Some(0));
+        assert_eq!(single.remaining_send_tx, Some(7));
+        assert_eq!(single.volume_quota_remaining, None);
+
+        value["tx_hash"] = serde_json::json!(["0xabc", "0xdef"]);
+        value["remaining_cancel_tx"] = serde_json::json!({"new": "shape"});
+        value["remaining_send_tx"] = serde_json::json!(-1);
+        value["volume_quota_remaining"] = serde_json::json!(12);
+        let batch: LighterSendTxBatchResponse = serde_json::from_value(value).unwrap();
+        assert_eq!(batch.tx_hash, ["0xabc", "0xdef"]);
+        assert_eq!(batch.remaining_cancel_tx, None);
+        assert_eq!(batch.remaining_send_tx, None);
+        assert_eq!(batch.volume_quota_remaining, Some(12));
     }
 
     #[rstest]

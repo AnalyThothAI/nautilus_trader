@@ -15,7 +15,7 @@
 
 mod data_client;
 mod env;
-mod exec_client;
+// The execution suite also inspects private recovery state. It runs in the library test binary.
 mod http;
 mod python;
 mod websocket;

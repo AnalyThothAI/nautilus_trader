@@ -600,12 +600,14 @@ async fn wait_for_authoritative_positions(
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } if skipped_market_ids.is_empty() => {
                 return PositionSnapshotOutcome::Complete(reports);
             }
             NautilusWsMessage::PositionSnapshot {
                 reports,
                 skipped_market_ids,
+                ..
             } => {
                 apply_position_snapshot(&mut partial, reports, &skipped_market_ids);
                 skipped.extend(skipped_market_ids);
@@ -614,6 +616,7 @@ async fn wait_for_authoritative_positions(
                 reports,
                 closed_market_ids,
                 skipped_market_ids,
+                ..
             } => {
                 let closed: Vec<_> = closed_market_ids
                     .iter()
