@@ -72,19 +72,27 @@ Alternatively, `register_default_client` registers a client and makes it the def
 
 ## Live node lifecycle
 
-Rust `LiveNode::run()` prepares cached and venue state before starting trader components, then owns
-the event loop and coordinated shutdown.
+In live trading mode, Rust `LiveNode::start()` and `LiveNode::run()` share the startup sequence.
+`start()` is a building block for tests and embedding. It returns control to the caller after
+startup and leaves subsequent runner traffic queued for `stop()` to process. `run()` enters the
+event loop to service live events and coordinate shutdown.
 
 ```mermaid
 flowchart TD
-    Build[Configure and build LiveNode] --> Cache[Restore cached state when configured]
+    Build[Configure and build LiveNode] --> StartCall["start()"]
+    Build --> RunCall["run()"]
+    StartCall --> Cache[Restore cached state when configured]
+    RunCall --> Cache
     Cache --> Data[Connect data clients and cache instruments]
-    Data --> Exec[Connect execution clients]
+    Data --> Exec[Connect execution clients and apply buffered order events and reports]
     Exec --> Recon{Startup reconciliation enabled?}
     Recon -->|Yes| Align[Fetch venue reports and align state]
-    Recon -->|No| Trader[Start trader components]
-    Align --> Trader
-    Trader --> Run[Run event loop and periodic checks]
+    Recon -->|No| Wallet[Rebuild Wallet order reservations]
+    Align --> Portfolio[Initialize portfolio orders and positions]
+    Portfolio --> Wallet
+    Wallet --> Trader[Start trader components]
+    Trader -->|"start()"| Return[Return to caller]
+    Trader -->|"run()"| Run[Run event loop and periodic checks]
     Run -->|Stop or shutdown request| Stop[Stop trader and process residual events]
     Stop --> Final[Disconnect clients and finalize]
 ```
@@ -99,14 +107,20 @@ reconciliation, or trader startup failures abort startup and follow the coordina
 During normal shutdown, Rust `LiveNode::stop`, `run`, and `run_with_mode`, and Python `run_async()`
 use the same submission recovery boundary:
 
-1. During `delay_post_stop`, the node continues processing venue evidence and native managed-exit timers.
+1. During `delay_post_stop`, the node keeps execution algorithms running while strategies stop.
+   It continues processing commands, callbacks, venue evidence, and timers, including managed exits.
    The run loop stops scheduling new reconciliation checks. Checks already in progress can still collect reports.
 1. Before disconnecting clients, the node records which retained submissions still lack a native outcome
    or venue confirmation. If any remain unresolved, shutdown returns an error listing their client order IDs.
 1. Clients disconnect and the kernel stops even when recovery is incomplete.
 
 `delay_post_stop` defaults to 10 seconds. In Python, set `delay_post_stop_secs` to configure it.
-A value of zero skips the grace period. A longer delay gives stream updates and reports from checks
+A value of zero skips the grace period. On normal shutdown, the node reports an error if trading
+commands remain queued after the trader stops. The final drain processes those commands after
+client disconnection. A strategy can still reach its execution algorithm in `on_stop`, but that
+doesn't guarantee delivery to the venue.
+
+A longer delay gives stream updates and reports from checks
 already in progress more time to reach the node. If the private stream misses a fill, the node can infer
 the filled quantity from an order status report when the adapter permits inference. Adapters that require
 authoritative fills need venue fill events or fill reports.
@@ -133,7 +147,8 @@ update completed, or that positions are flat. For example, a close rejected befo
 position open even when shutdown succeeds. If your workflow must finish flat, prevent new exposure,
 resolve outstanding orders, and verify positions at the venue after shutdown.
 
-The node waits for managed exit within the grace period and preserves its existing attempt budget.
+If a strategy still has a managed exit pending when the grace period ends, the node forces the
+strategy to stop and reports a shutdown error.
 Client disconnection has its own timeout. On normal shutdown, the final drain follows disconnection.
 Submission recovery state belongs to the current session. Startup reconciliation on restart runs
 independently. See

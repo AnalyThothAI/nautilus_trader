@@ -68,12 +68,13 @@ use nautilus_model::{
     data::{bar::BarType, quote::QuoteTick},
     enums::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
-        TimeInForce,
+        PriceType, TimeInForce,
     },
+    events::OrderDeniedReason,
     identifiers::{ClientOrderId, TradeId},
     instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
-    types::{AccountBalance, Currency, MarginBalance, Money},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::Value;
@@ -148,6 +149,44 @@ pub fn make_fill_trade_id(
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     TradeId::new(format!("{h:016x}-{oid:016x}"))
+}
+
+pub(crate) fn make_fill_report_trade_id(
+    is_settlement: bool,
+    hash: &str,
+    oid: u64,
+    px: Decimal,
+    sz: Decimal,
+    time: u64,
+    start_position: Decimal,
+) -> TradeId {
+    if !is_settlement {
+        return make_fill_trade_id(hash, oid, px, sz, time, start_position);
+    }
+
+    let identity = make_fill_trade_id(
+        hash,
+        oid,
+        px.normalize(),
+        sz.normalize(),
+        time,
+        start_position.normalize(),
+    );
+    TradeId::new(format!("S-{identity}"))
+}
+
+pub(crate) fn validate_settlement_terms(
+    venue_px: Decimal,
+    venue_qty: Decimal,
+    prior_qty: Decimal,
+    price: Price,
+    qty: Quantity,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        price.as_decimal() == venue_px && qty.as_decimal() == venue_qty && prior_qty == venue_qty,
+        "native settlement must represent the full position at instrument precision",
+    );
+    Ok(())
 }
 
 /// Round price down to the nearest valid tick size.
@@ -442,6 +481,22 @@ pub fn time_in_force_to_hyperliquid_tif(
     }
 }
 
+pub(crate) fn validate_market_order_time_in_force(
+    order_type: OrderType,
+    time_in_force: TimeInForce,
+) -> Result<(), OrderDeniedReason> {
+    if time_in_force == TimeInForce::Fok
+        && matches!(
+            order_type,
+            OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+        )
+    {
+        return Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force));
+    }
+
+    Ok(())
+}
+
 fn determine_tpsl_type(
     order_type: OrderType,
     order_side: OrderSide,
@@ -497,6 +552,11 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
         bar_type.aggregation_source() == AggregationSource::External,
         "Only EXTERNAL aggregation is supported"
     );
+    anyhow::ensure!(
+        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        "Hyperliquid candles do not support {} bars",
+        spec.price_type
+    );
 
     let interval = match spec.aggregation {
         BarAggregation::Minute => match step {
@@ -534,6 +594,10 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
 /// from the instrument cache (e.g., for SPOT instruments where the index
 /// cannot be derived from the symbol alone). `slippage_bps` controls the
 /// buffer applied when deriving a limit from a stop trigger price.
+///
+/// # Errors
+///
+/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
 pub fn order_to_hyperliquid_request_with_asset(
     order: &OrderAny,
     asset: u32,
@@ -552,6 +616,10 @@ pub fn order_to_hyperliquid_request_with_asset(
 }
 
 /// Converts a Nautilus order to Hyperliquid request with an explicit CLOID.
+///
+/// # Errors
+///
+/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
 pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     order: &OrderAny,
     asset: u32,
@@ -560,6 +628,7 @@ pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     slippage_bps: u32,
     cloid: Option<Cloid>,
 ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+    validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
     order_to_hyperliquid_request_with_optional_decimals(
         order,
         asset,
@@ -937,6 +1006,29 @@ pub fn parse_trigger_order_type(is_market: bool, tpsl: &HyperliquidTpSl) -> Orde
         (true, HyperliquidTpSl::Tp) => OrderType::MarketIfTouched,
         (false, HyperliquidTpSl::Tp) => OrderType::LimitIfTouched,
     }
+}
+
+pub(crate) fn order_status_from_size(
+    venue_status: OrderStatus,
+    quantity: Quantity,
+    size_delta: Quantity,
+    may_resize: bool,
+) -> (OrderStatus, Quantity) {
+    // A venue `filled` row can carry a canceled remainder, as with IOC orders
+    let status = if venue_status == OrderStatus::Filled && size_delta < quantity {
+        OrderStatus::Canceled
+    } else {
+        venue_status
+    };
+
+    // The remaining size of a reduce-only order can shrink without an execution
+    let filled_qty = if may_resize && status != OrderStatus::Filled {
+        Quantity::zero(quantity.precision)
+    } else {
+        size_delta
+    };
+
+    (status, filled_qty)
 }
 
 /// Parses trigger semantics from a REST `orderType` label.
@@ -1492,6 +1584,21 @@ mod tests {
 
         let unpaid = resolve_priority_grouping(grouping, None, &orders).unwrap();
         assert_eq!(unpaid, grouping);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    fn test_bar_type_to_interval_rejects_reference_candles(#[case] price_type: &str) {
+        let bar_type = BarType::from(
+            format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+        );
+        let error = bar_type_to_interval(&bar_type).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Hyperliquid candles do not support {price_type} bars")
+        );
     }
 
     #[rstest]

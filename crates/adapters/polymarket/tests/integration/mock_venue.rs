@@ -210,7 +210,10 @@ pub(super) struct TestServerState {
     pub(super) single_order_get_count: Arc<AtomicUsize>,
     pub(super) single_order_request_gate: Arc<RequestGate>,
     pub(super) trades_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
+    pub(super) trades_response_status: Arc<tokio::sync::Mutex<StatusCode>>,
     pub(super) trades_response_by_id: Arc<tokio::sync::Mutex<HashMap<String, (StatusCode, Value)>>>,
+    pub(super) trades_response_by_market:
+        Arc<tokio::sync::Mutex<HashMap<String, (StatusCode, Value)>>>,
     pub(super) trades_filter_after: Arc<AtomicBool>,
     pub(super) positions_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
     pub(super) user_frames: tokio::sync::broadcast::Sender<String>,
@@ -299,7 +302,9 @@ impl Default for TestServerState {
             single_order_get_count: Arc::new(AtomicUsize::new(0)),
             single_order_request_gate: Arc::new(RequestGate::default()),
             trades_response_override: Arc::new(tokio::sync::Mutex::new(None)),
+            trades_response_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
             trades_response_by_id: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            trades_response_by_market: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             trades_filter_after: Arc::new(AtomicBool::new(false)),
             positions_response_override: Arc::new(tokio::sync::Mutex::new(None)),
             book_response_status: Arc::new(tokio::sync::Mutex::new(StatusCode::OK)),
@@ -435,10 +440,30 @@ async fn handle_get_trades(
         .and_then(|value| value.parse::<u64>().ok());
     state.trade_queries.lock().await.push(query.clone());
     let trade_id = query.get("id").cloned();
+    let market = query.get("market").cloned();
+    let has_maker_address = query.contains_key("maker_address");
     *state.last_query.lock().await = query;
+
+    // The venue fails wide reads that omit `maker_address`
+    let status = match (&trade_id, &market, has_maker_address) {
+        (None, None, false) => StatusCode::INTERNAL_SERVER_ERROR,
+        (None, None, true) => *state.trades_response_status.lock().await,
+        _ => StatusCode::OK,
+    };
+
+    if status != StatusCode::OK {
+        let body = json!({"error": status.canonical_reason()});
+        return (status, Json(body)).into_response();
+    }
 
     if let Some(trade_id) = &trade_id
         && let Some((status, body)) = state.trades_response_by_id.lock().await.get(trade_id)
+    {
+        return (*status, Json(body.clone())).into_response();
+    }
+
+    if let Some(market) = &market
+        && let Some((status, body)) = state.trades_response_by_market.lock().await.get(market)
     {
         return (*status, Json(body.clone())).into_response();
     }

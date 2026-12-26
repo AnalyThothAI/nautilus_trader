@@ -47,11 +47,12 @@ use crate::{
         enums::{LighterDeployment, LighterEnvironment},
         urls::lighter_chain_id,
     },
-    config::{LighterDataClientConfig, LighterExecutionClientConfig},
+    config::{LighterBinaryOptionsConfig, LighterDataClientConfig, LighterExecutionClientConfig},
     factories::{LighterDataClientFactory, LighterExecutionClientFactory},
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         models::LighterSendTxRequest,
+        query::LighterEventKind,
     },
     signing::tx::{ApproveIntegratorTxInfo, LighterTx, TxContext, TxInfoJson},
 };
@@ -143,7 +144,7 @@ async fn submit_integrator_revocation(environment: LighterEnvironment) -> anyhow
 
     let signer = credential.tx_signer()?;
     let l2_signed = signer.sign(&tx, chain_id)?;
-    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "");
+    let tx_info_str = TxInfoJson::approve_integrator(&tx, &l2_signed, "")?;
     let request = LighterSendTxRequest::new(tx.tx_type() as u8, tx_info_str);
     let response = http.send_tx(&request).await?;
 
@@ -196,8 +197,10 @@ pub fn lighter(m: &Bound<'_, PyModule>) -> PyResult<()> {
         LIGHTER_ROBINHOOD_CLIENT_ID = *LIGHTER_ROBINHOOD_CLIENT_ID,
         LIGHTER_ROBINHOOD_VENUE = *LIGHTER_ROBINHOOD_VENUE,
     );
+    m.add_class::<LighterBinaryOptionsConfig>()?;
     m.add_class::<LighterDeployment>()?;
     m.add_class::<LighterEnvironment>()?;
+    m.add_class::<LighterEventKind>()?;
     m.add_class::<LighterDataClientConfig>()?;
     m.add_class::<LighterDataClientFactory>()?;
     m.add_class::<LighterExecutionClientConfig>()?;

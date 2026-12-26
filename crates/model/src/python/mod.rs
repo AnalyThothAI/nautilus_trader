@@ -163,8 +163,8 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::data::bet::Bet>()?;
     m.add_class::<crate::data::bet::BetPosition>()?;
     m.add_class::<crate::data::order::BookOrder>()?;
-    m.add_class::<crate::data::prices::MarkPriceUpdate>()?;
-    m.add_class::<crate::data::prices::IndexPriceUpdate>()?;
+    m.add_class::<crate::data::mark::MarkPriceUpdate>()?;
+    m.add_class::<crate::data::index::IndexPriceUpdate>()?;
     m.add_class::<crate::data::delta::OrderBookDelta>()?;
     m.add_class::<crate::data::deltas::OrderBookDeltas>()?;
     m.add_class::<crate::data::depth::OrderBookDepth>()?;
@@ -179,6 +179,8 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::data::greeks::PortfolioGreeks>()?;
     m.add_class::<crate::data::greeks::YieldCurve>()?;
     m.add_class::<crate::data::option_chain::OptionGreeks>()?;
+    m.add_class::<crate::data::option_chain::OptionChainLegSource>()?;
+    m.add_class::<crate::data::option_chain::OptionChainReference>()?;
     m.add_class::<crate::data::option_chain::OptionChainSlice>()?;
     m.add_class::<crate::data::option_chain::OptionStrikeData>()?;
     m.add_class::<crate::python::data::option_chain::PyStrikeRange>()?;

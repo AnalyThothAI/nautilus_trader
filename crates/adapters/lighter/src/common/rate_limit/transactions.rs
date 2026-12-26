@@ -145,9 +145,7 @@ impl LighterTxRateLimiter {
     async fn acquire(&self, cancel: bool) {
         match &self.admission {
             Admission::Shared(shared) => {
-                shared
-                    .await_keys_ready(Some(&[Ustr::from(LIGHTER_TX_BUCKET)]))
-                    .await;
+                shared.until_key_ready(&Ustr::from(LIGHTER_TX_BUCKET)).await;
             }
             Admission::Split { .. } => reserve_tx_quota(self, cancel).await.commit(),
         }

@@ -56,12 +56,13 @@ struct Candidate {
 /// `dial` receives the number of the candidate, from zero. A candidate that fails or closes before
 /// it is measured is dropped. One that leaves a ping unanswered ranks last, so a server that ignores
 /// pings still yields a connection. The first error is returned when every candidate fails.
-pub(super) async fn connect_fastest<F, D>(
+pub(super) async fn connect_fastest<F, D, E>(
     policy: &FastestConnectionPolicy,
     dial: D,
-) -> Result<Halves, TransportError>
+) -> Result<Halves, E>
 where
-    F: Future<Output = Result<Halves, TransportError>>,
+    E: From<TransportError>,
+    F: Future<Output = Result<Halves, E>>,
     D: Fn(usize) -> F,
 {
     let mut dials = (0..policy.candidates.get())
@@ -99,7 +100,7 @@ where
         match result {
             Ok(candidate) => measured.push(candidate),
             Err(e) => {
-                first_error.get_or_insert(e);
+                first_error.get_or_insert(e.into());
             }
         }
     }
@@ -118,7 +119,7 @@ where
 
     let mut measured = measured.into_iter();
     let Some(fastest) = measured.next() else {
-        return Err(first_error.unwrap_or(TransportError::ConnectionClosed));
+        return Err(first_error.unwrap_or_else(|| TransportError::ConnectionClosed.into()));
     };
     log::info!(
         "Keeping the fastest of {} WebSocket connections, {}ping round trips (ms): {round_trips}",
@@ -139,7 +140,7 @@ where
         });
     }
 
-    fastest.into_halves()
+    fastest.into_halves().map_err(Into::into)
 }
 
 async fn measure(

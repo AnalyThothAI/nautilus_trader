@@ -105,6 +105,7 @@ impl FirstCopies {
         now: tokio::time::Instant,
     ) -> Vec<ExecutionReport> {
         reports.retain(|report| match report {
+            ExecutionReport::Settlement(_) => socket == AccountSocket::Main,
             ExecutionReport::Order(order) => self.keep_order(order, socket, now),
             ExecutionReport::Fill(trade) => {
                 self.count_trade(trade.trade_id, socket, now);
