@@ -706,7 +706,10 @@ impl WebSocketClientInner {
     ///
     /// The caller holds the permit of one connection. Each further candidate waits for its own
     /// before it dials, so the connections reach the venue at the rate that the limiter allows.
-    #[expect(clippy::too_many_arguments, reason = "each dial preserves the handshake and rate limits")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each dial preserves the handshake and rate limits"
+    )]
     async fn establish(
         config: &WebSocketConfig,
         headers: &[(String, String)],
@@ -4272,8 +4275,8 @@ mod tests {
     #[cfg(feature = "transport-sockudo")]
     use super::SockudoTarget;
     use super::{
-        ConnectAttemptError, InboundConfig, IncomingHandler, ConnectOptions,
-        tungstenite_request, wait_backoff,
+        ConnectAttemptError, ConnectOptions, InboundConfig, IncomingHandler, tungstenite_request,
+        wait_backoff,
     };
     use crate::{
         RECONNECTED, SocketState, SocketStateSink,

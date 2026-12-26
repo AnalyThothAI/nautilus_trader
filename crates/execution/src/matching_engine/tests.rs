@@ -6234,6 +6234,7 @@ fn test_l1_ioc_after_non_executable_trade(
         2.into(),
         2.into(),
     ));
+
     if let Some(ts) = trade_ns {
         engine.process_trade_tick(&TradeTick::new(
             id,

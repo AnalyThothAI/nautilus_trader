@@ -108,10 +108,36 @@ the latest snapshot does not contain.
 Use the two feeds with care:
 
 - A trade must have the opposite aggressor side to fill a resting order.
-- A book update can cross an order independently of a trade.
+- A book update can cross an order independently of a trade (see the policy below).
 - A fill at a missing trade-price level uses the trade-driven quantity cap.
 - With consumption enabled, the engine accounts for trade volume already removed from an L2 or L3
   book before triggered orders consume the remaining depth.
+
+### Resting orders crossed by the book
+
+A recorded book never contains the simulated order. When a book update, not a trade, moves the other
+side to or through a resting maker order's price, the quote that crossed it would in fact have been
+refused (post-only) or have traded against it as a taker. `book_cross_fill_policy` chooses how such
+an order fills:
+
+- `IMMEDIATE` (default): at once; the book is authoritative.
+- `DELAYED`: only once the order has stayed resting and crossed for `book_cross_fill_delay_ns`
+  since an update first crossed it, as a taker held by a venue's speed bump would; an uncrossing
+  restarts the delay, and a cancel that lands first wins.
+- `NEVER`: never from a book update; only trades fill the order.
+
+With L2 and `NEVER`, the current print must reach the passive limit even when an earlier depth
+update still crosses it. A buy limit requires a seller at or below the limit. A sell limit
+requires a buyer at or above it. Unknown aggressors retain both possible sides. A crossed
+depth level cannot replenish the print's volume. Queue priority and the existing liquidity
+consumption setting still apply.
+
+For this mode only, Rust callers can install a per-run `BacktestEngine::set_trade_filter`.
+The filter can exclude duplicate liquidity, leave a trade unchanged, or supply an inclusive
+submission cutoff on the simulator clock. A late trade can advance the queue or fill an older
+order without touching orders submitted after that cutoff. The original data still reaches
+subscribers in receive order. The engine does not infer a cutoff from a feed timestamp or
+an acknowledgment. Reset clears the filter.
 
 ## Queue position tracking
 
