@@ -132,6 +132,15 @@ impl Serialize for UserFillsParams {
     }
 }
 
+/// Parameters for user fills by time request.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserFillsByTimeParams {
+    pub user: String,
+    pub start_time: u64,
+    pub aggregate_by_time: bool,
+}
+
 /// Parameters for order status request.
 #[derive(Clone, Debug, Serialize)]
 pub struct OrderStatusParams {
@@ -204,6 +213,7 @@ pub enum InfoRequestParams {
     L2Book(L2BookParams),
     RecentTrades(RecentTradesParams),
     UserFills(UserFillsParams),
+    UserFillsByTime(UserFillsByTimeParams),
     OrderStatus(OrderStatusParams),
     OrderStatusByCloid(OrderStatusByCloidParams),
     OpenOrders(OpenOrdersParams),
@@ -306,6 +316,18 @@ impl InfoRequest {
             request_type: HyperliquidInfoRequestType::UserFills,
             params: InfoRequestParams::UserFills(UserFillsParams {
                 user: user.to_string(),
+            }),
+        }
+    }
+
+    /// Creates a request to get user fills from `start_time` on, in Unix milliseconds.
+    pub fn user_fills_by_time(user: &str, start_time: u64) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserFillsByTime,
+            params: InfoRequestParams::UserFillsByTime(UserFillsByTimeParams {
+                user: user.to_string(),
+                start_time,
+                aggregate_by_time: false,
             }),
         }
     }
@@ -742,6 +764,21 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             serde_json::json!({"type": "userAbstraction", "user": "0xabc"})
+        );
+    }
+
+    #[rstest]
+    fn test_info_request_user_fills_by_time() {
+        let req = InfoRequest::user_fills_by_time("0xabc", 1_700_000_000_000);
+
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "type": "userFillsByTime",
+                "user": "0xabc",
+                "startTime": 1_700_000_000_000_u64,
+                "aggregateByTime": false,
+            })
         );
     }
 

@@ -15,6 +15,8 @@
 
 //! Configuration structures for the Hyperliquid adapter.
 
+use std::num::NonZeroUsize;
+
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
@@ -136,6 +138,14 @@ pub struct HyperliquidDataClientConfig {
     /// the `transport-sockudo` feature is disabled).
     #[builder(default)]
     pub transport_backend: TransportBackend,
+    /// Connections opened each time the client's WebSocket connects or reconnects.
+    ///
+    /// The client pings each one for two seconds, keeps the one with the shortest mean round trip
+    /// and closes the others, because a connection reaches one of several venue servers and some
+    /// of them answer part of the requests late. The venue allows 10 connections for an IP
+    /// address, so every client reserves this many of them. A value of 1 opens a single connection.
+    #[builder(default = NonZeroUsize::MIN)]
+    pub ws_connection_candidates: NonZeroUsize,
     /// Filters that select the data client's instrument universe.
     #[builder(default)]
     pub instrument_provider: InstrumentProviderConfig,
@@ -157,6 +167,7 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidDataClientConfig {
     stale_stream_recovery_cooldown_secs: u64,
     stale_stream_max_targeted_resubscribes: u32,
     book_snapshot_timeout_secs: u64,
+    ws_connection_candidates: NonZeroUsize,
     instrument_provider: InstrumentProviderConfig,
 });
 
@@ -298,6 +309,23 @@ pub struct HyperliquidExecutionClientConfig {
     /// 2,000-record history cap). An empty list restricts perp coverage and unfiltered sweeps to
     /// the default dex only.
     pub perp_dexes: Option<Vec<String>>,
+    /// Connections opened each time the client's WebSocket connects or reconnects.
+    ///
+    /// The client pings each one for two seconds, keeps the one with the shortest mean round trip
+    /// and closes the others, because a connection reaches one of several venue servers and some
+    /// of them answer part of the requests late. The venue allows 10 connections for an IP
+    /// address, so every client reserves this many of them. A value of 1 opens a single connection.
+    #[builder(default = NonZeroUsize::MIN)]
+    pub ws_connection_candidates: NonZeroUsize,
+    /// If true, `QueryOrder` settles an order that never reached the venue, such as one sent on a
+    /// connection that had just died.
+    ///
+    /// When the venue neither answered nor knows the order, the client sends a `noop` with the
+    /// order's nonce. The venue processes a nonce once, so an accepted `noop` proves that the
+    /// order never executed and never will, and the client rejects it. When false, such an order
+    /// stays in flight.
+    #[builder(default)]
+    pub void_unanswered_orders: bool,
 }
 
 #[cfg(feature = "python")]
@@ -321,6 +349,8 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidExecutionClientConfig {
     transport_backend: TransportBackend,
     scheduled_cancel_timeout_secs: Option<u64>,
     perp_dexes: Option<Vec<String>>,
+    ws_connection_candidates: NonZeroUsize,
+    void_unanswered_orders: bool,
 });
 
 impl Default for HyperliquidExecutionClientConfig {
@@ -432,6 +462,24 @@ mod tests {
                 .to_string()
                 .contains("must not be empty")
         );
+    }
+
+    #[rstest]
+    fn connection_candidates_default_to_one() {
+        let data: HyperliquidDataClientConfig = serde_json::from_str("{}").unwrap();
+        let execution: HyperliquidExecutionClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(data.ws_connection_candidates, NonZeroUsize::MIN);
+        assert_eq!(execution.ws_connection_candidates, NonZeroUsize::MIN);
+
+        let several = r#"{"ws_connection_candidates":4}"#;
+        let data: HyperliquidDataClientConfig = serde_json::from_str(several).unwrap();
+        let execution: HyperliquidExecutionClientConfig = serde_json::from_str(several).unwrap();
+        assert_eq!(data.ws_connection_candidates.get(), 4);
+        assert_eq!(execution.ws_connection_candidates.get(), 4);
+
+        let none = r#"{"ws_connection_candidates":0}"#;
+        assert!(serde_json::from_str::<HyperliquidDataClientConfig>(none).is_err());
+        assert!(serde_json::from_str::<HyperliquidExecutionClientConfig>(none).is_err());
     }
 
     #[rstest]

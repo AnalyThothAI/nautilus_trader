@@ -132,7 +132,8 @@ use crate::{
         },
     },
     signing::{
-        HyperliquidActionType, HyperliquidEip712Signer, NonceManager, SignRequest, types::SignerId,
+        HyperliquidActionType, HyperliquidEip712Signer, NonceManager, SignRequest, TimeNonce,
+        types::SignerId,
     },
     websocket::messages::WsBasicOrderData,
 };
@@ -573,6 +574,11 @@ impl HyperliquidRawHttpClient {
         self.send_info_request(&request).await
     }
 
+    async fn info_user_fills_by_time_response(&self, user: &str, start_time: u64) -> Result<Value> {
+        self.send_info_request(&InfoRequest::user_fills_by_time(user, start_time))
+            .await
+    }
+
     /// Get order status for a user.
     pub async fn info_order_status(&self, user: &str, oid: u64) -> Result<HyperliquidOrderStatus> {
         let request = InfoRequest::order_status(user, oid);
@@ -878,6 +884,16 @@ impl HyperliquidRawHttpClient {
         action: &HyperliquidExchangeAction,
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
+        self.sign_action(action, None, expires_after)
+    }
+
+    // Signs under `nonce`, or under the signer's next one
+    fn sign_action(
+        &self,
+        action: &HyperliquidExchangeAction,
+        nonce: Option<TimeNonce>,
+        expires_after: Option<u64>,
+    ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
         if matches!(action, HyperliquidExchangeAction::UsdClassTransfer { .. }) {
             return Err(Error::bad_request("Unsupported action: usdClassTransfer"));
         }
@@ -892,9 +908,11 @@ impl HyperliquidRawHttpClient {
             .as_ref()
             .ok_or_else(|| Error::auth("nonce manager missing"))?;
 
-        let signer_id = self.signer_id();
-        let time_nonce = nonce_manager.next(signer_id)?;
-        // No need to validate - next() guarantees a valid, unused nonce
+        let time_nonce = match nonce {
+            Some(nonce) => nonce,
+            // No need to validate - next() guarantees a valid, unused nonce
+            None => nonce_manager.next(self.signer_id())?,
+        };
 
         // L1 signing uses `action_bytes` only; skip the JSON value to save work
         let action_bytes = rmp_serde::to_vec_named(action)
@@ -2295,6 +2313,19 @@ impl HyperliquidHttpClient {
         self.inner.info_user_fills(user).await
     }
 
+    /// Count raw rows before excluding out-of-scope DEXes for the venue's 2,000 row cap.
+    pub(crate) async fn info_user_fills_by_time_scoped(
+        &self,
+        user: &str,
+        start_time: u64,
+    ) -> Result<ScopedHistoryResponse<HyperliquidFill>> {
+        let response = self
+            .inner
+            .info_user_fills_by_time_response(user, start_time)
+            .await?;
+        self.decode_scoped_user_fills(response)
+    }
+
     pub(crate) async fn info_query_order_fills(
         &self,
         user: &str,
@@ -2302,7 +2333,10 @@ impl HyperliquidHttpClient {
         report: &OrderStatusReport,
         cloid: Cloid,
     ) -> anyhow::Result<HyperliquidFills> {
-        let response = self.inner.info_user_fills_response(user).await?;
+        let response = self
+            .inner
+            .info_user_fills_by_time_response(user, report.ts_accepted.as_millis())
+            .await?;
 
         // Identify an owned fee before fields needed only for a fill report can reject the row
         for row in response.as_array().into_iter().flatten() {
@@ -2452,7 +2486,10 @@ impl HyperliquidHttpClient {
         cloid: Option<Cloid>,
     ) -> anyhow::Result<Vec<FillReport>> {
         let oid = report.venue_order_id.as_str().parse::<u64>()?;
-        let response = self.inner.info_user_fills_response(user).await?;
+        let response = self
+            .inner
+            .info_user_fills_by_time_response(user, report.ts_accepted.as_millis())
+            .await?;
         let rows = response
             .as_array()
             .context("expected a fill history array")?;
@@ -2665,6 +2702,20 @@ impl HyperliquidHttpClient {
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
         self.inner.sign_action_exec_request(action, expires_after)
+    }
+
+    /// Signs a `noop` under the `nonce` of an earlier request.
+    ///
+    /// The venue processes a nonce once, so an accepted `noop` voids that request.
+    pub(crate) fn sign_noop(
+        &self,
+        nonce: u64,
+    ) -> Result<HyperliquidExchangeRequest<HyperliquidExchangeAction>> {
+        self.inner.sign_action(
+            &HyperliquidExchangeAction::Noop,
+            Some(TimeNonce::from_millis(i128::from(nonce))),
+            None,
+        )
     }
 
     /// Get metadata about available markets (low-level delegation).
@@ -4880,9 +4931,11 @@ impl HyperliquidHttpClient {
 
         // For grouped orders (NormalTpsl/PositionTpsl) the exchange returns a
         // single status for the whole group, so only enforce 1:1 matching for
-        // ungrouped (Na) submissions.
-        if grouping == HyperliquidExchangeGrouping::Na
-            && order_response.statuses.len() != orders.len()
+        // ungrouped submissions, with or without a priority fee.
+        if matches!(
+            grouping,
+            HyperliquidExchangeGrouping::Na | HyperliquidExchangeGrouping::Priority(_)
+        ) && order_response.statuses.len() != orders.len()
         {
             return Err(Error::bad_request(format!(
                 "Mismatch between submitted orders ({}) and response statuses ({})",

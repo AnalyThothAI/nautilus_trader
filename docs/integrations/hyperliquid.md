@@ -475,18 +475,34 @@ when flat positions are omitted from the reports. See
   and the cached filled quantity covers the report. The report keeps a conflicting CLOID. If the
   venue omits the CLOID, `QueryOrder` uses the queried client order ID.
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
-  the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
-  returns no report unless its CLOID search failed.
+  the status lookup found no order. It does not establish absence either, because the lookup can
+  trail the chain by several seconds. `QueryOrder` emits no report, but can settle an
+  [unanswered order](#unanswered-orders); `GenerateOrderStatusReport` returns no report unless its
+  CLOID search failed.
 - **Errors**: `QueryOrder` logs lookup failures. `GenerateOrderStatusReport` returns status-lookup
   errors, and returns a failed CLOID search as an error when the status lookup finds no order, so
   reconciliation does not treat a failed lookup as an absent order.
+
+#### Unanswered orders
+
+An order sent on a connection that has just died gets no answer, and it stays in flight until the
+stream or a lookup reports it. If it never reached the venue, nothing ever does.
+
+Set `void_unanswered_orders` on the execution client to settle such an order. When `QueryOrder` finds
+no match for an unanswered order, with or without a pending cancel, the client sends a `noop` with
+the order's nonce. The venue processes a nonce once:
+
+- **Accepted**: The order never executed and never will. The client emits `OrderRejected` with the
+  reason `Order never reached the venue`. One `noop` settles every order of the same request.
+- **Refused or unanswered**: The order may have executed. It stays in flight, and the next
+  `QueryOrder` tries again.
 
 #### Reduce-only fill quantity
 
 Hyperliquid can report a reduce-only order as `filled` with nothing remaining once it closes a position
 smaller than the order. During startup mass status or a single-order `orderStatus` lookup, the adapter
 clamps such an order to its total fills. Thus, it closes `Filled` at a quantity smaller than the submitted
-size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
+size. The clamp applies only when the fill history is complete and under its 2,000-record limit.
 Otherwise the adapter keeps the venue's quantity, and the order remains unresolved.
 
 - **Streamed cancellations.** Hyperliquid can shrink a resting reduce-only order without a trade.
@@ -494,7 +510,9 @@ Otherwise the adapter keeps the venue's quantity, and the order remains unresolv
   treats the size change as ambiguous when a perpetual order update omits the reduce-only flag and
   the adapter has no record of it, unless the venue reports `filled`. A trade received after
   cancellation can still update the order.
-- **Single-order lookups.** `QueryOrder` and `GenerateOrderStatusReport` read `userFills` when a
+- **Single-order lookups.** Single-order recovery reads fills from the order acceptance time in milliseconds.
+  The venue cap counts all rows before filtering by DEX. Mass status still reads `userFills`.
+  `QueryOrder` and `GenerateOrderStatusReport` read `userFillsByTime` when a
   canceled reduce-only order reports a changed size or an original size of zero. An unchanged
   positive size needs no fill lookup. `QueryOrder` reports the cancellation and any matching trades.
   `GenerateOrderStatusReport` returns the status and the total of distinct matching trades, including
@@ -1435,6 +1453,9 @@ WebSocket is disconnected and while reconnect recovery replays missed fills.
 If the follow-up order history request fails, the adapter still tries to recover fills for
 orders waiting to close. The timeout can close the order if recovery returns an error.
 Unique fills received after closure still reconcile with their venue quantities and commissions.
+
+The immediate response also supplies `totalSz` for tracked IOC orders. A smaller total ends the
+unfilled remainder after the matching trades arrive. Only the trades book quantity and fees.
 :::
 
 ### Execution instructions
@@ -1448,6 +1469,30 @@ Unique fills received after closure still reconcile with their venue quantities 
 :::info
 Post-only orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
 are rejected and emit `OrderRejected`.
+:::
+
+### Priority fees
+
+A [priority fee](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/priority-fees)
+makes Hyperliquid process an `IOC` order sooner and moves a new post-only order ahead in the queue at
+its price. The venue burns the fee in HYPE from the account's undelegated staking balance. Set the
+rate per submission with `priority_fee_bps` in `SubmitOrder.params` or `SubmitOrderList.params`, in
+basis points of notional. Without the parameter the adapter sends no priority fee.
+
+- **Value**: A number or a decimal string, positive, at most `10000` (100%), with at most four
+  decimal places.
+- **Orders**: Every order in the submission must be `IOC`, or every order must be `post_only` and
+  not `reduce_only`. Market orders count as `IOC`. Triggers, bracket orders, and HIP-4 outcomes
+  cannot carry a priority fee.
+- **Charge**: The venue charges `IOC` orders on their filled notional, and post-only orders on their
+  resting notional when they are placed, whether or not they fill later.
+
+An invalid value or an ineligible order emits `OrderDenied` for every order in the submission.
+The adapter never rounds the rate or drops the fee.
+
+:::warning
+Order responses, fills, and account updates do not report the priority fee, so commissions and
+account balances in Nautilus exclude it. Track it from the submitted rate and the filled notional.
 :::
 
 ### Order operations
@@ -2038,6 +2083,27 @@ Live data and execution clients publish `SocketStateChanged` on `hyperliquid-dat
 `hyperliquid-user-streams`. Both endpoints register a reconnect handle, so `reconnect_socket` can
 target them without cycling the containing client.
 
+### Connection choice
+
+A connection reaches one of several venue servers and keeps it until it closes. The servers have the
+same shortest round trip and differ in how many requests they answer late. Set
+`ws_connection_candidates` above 1 on a data or execution client to open that many connections each
+time its socket connects or reconnects. The client sends 20 WebSocket pings on each, 100 ms apart,
+keeps the one with the shortest mean round trip, and closes the others.
+
+- The clients of one process reserve all their candidates of the venue's
+  [ten connections](#enforced-limits), because each may reconnect at any time. A data and an execution
+  client can open five each. Other processes on the same IP address are not counted.
+- The choice adds two seconds to a connect or reconnect. The client waits at most one more second for
+  slower handshakes and one for missing answers.
+- A retry after a failed attempt opens one connection, and so does a reconnect once three attempts
+  fall within two minutes.
+- Pings are control frames, which carry no order.
+
+Every 20 heartbeats, about ten minutes, each client logs their fastest and mean round trip and how
+many were over 20 ms later than the fastest. This shows whether the server of a running connection
+still answers in time.
+
 ### Execution recovery after reconnect
 
 Resubscribing to `orderUpdates` and `userEvents` provides no snapshot, so the stream never delivers outage
@@ -2309,14 +2375,14 @@ origin, and proxy route match.
 | ----------------- | -----------: | ---------------------------------------------------------------- |
 | Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
-| Connections       |           10 | Simultaneous connections.                                        |
+| Connections       |           10 | Simultaneous connections, each client counted by its candidates. |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
 | Subscriptions     |        1,000 | Active and pending subscriptions.                                |
 | Unique users      |           10 | User-specific subscriptions; addresses match case-insensitively. |
 
 #### Reconnects and releases
 
-Automatic reconnects retain the logical connection slot and active subscription reservations.
+Automatic reconnects retain the logical connection slots and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
 or terminal handler exit releases the corresponding subscription reservations.
 
@@ -2382,6 +2448,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `stale_stream_max_targeted_resubscribes` | `3`       | `l2Book` depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                   |
 | `book_snapshot_timeout_secs`             | `10`      | Initial, reconnect, and recovery snapshot wait in seconds; `0` disables deadlines.                   |
 | `book_feed`                              | `l2Book`  | Fixed book source. `l2Book` sends snapshots. `l2` sends a snapshot and incremental updates.          |
+| `ws_connection_candidates`               | `1`       | Connections opened each time; the fastest is kept. See [connection choice](#connection-choice).      |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
@@ -2423,6 +2490,8 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
+| `ws_connection_candidates`      | `1`               | Connections opened each time the socket connects; the fastest is kept. See [connection choice](#connection-choice).                        |
+| `void_unanswered_orders`        | `False`           | `QueryOrder` settles an order that never reached the venue. See [unanswered orders](#unanswered-orders).                                   |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |
 | `transport_backend`             | `Sockudo`         | WebSocket transport backend.                                                                                                               |
 

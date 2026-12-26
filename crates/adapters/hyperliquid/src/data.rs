@@ -176,6 +176,7 @@ impl HyperliquidDataClient {
             proxy_url,
             config.book_feed,
         )
+        .with_connection_candidates(config.ws_connection_candidates)
         .with_connect_timeout(config.ws_timeout_secs)
         .with_socket_control(SocketControl::new(
             client_id,

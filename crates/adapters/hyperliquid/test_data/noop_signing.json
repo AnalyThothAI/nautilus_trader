@@ -1,0 +1,27 @@
+{
+  "oracle": "hyperliquid-python-sdk 0.24.1, Exchange.noop, action_hash and sign_l1_action",
+  "nonce": 1680000000000,
+  "cases": [
+    {
+      "name": "noop",
+      "input": {
+        "type": "noop"
+      },
+      "action": {
+        "type": "noop"
+      },
+      "msgpack": "81a474797065a46e6f6f70",
+      "connection_id": "44e3396f10793e5ea4cf82bbbe2bd2b85bc471b8f7a7e573fa90652b01995ffc",
+      "mainnet_signature": {
+        "r": "0xa2ea922af7d8f13846676bb4f1761cffd6c60a14047861e8396472c7083aaf8e",
+        "s": "0x6b28977974cd4caf870f727e9858fb28dc5f5fe415ecacc1b8fb9975b6c8d9c6",
+        "v": 27
+      },
+      "testnet_signature": {
+        "r": "0xd48374d048902c5edcc00df9964df1ac4f74f3f8ad75a90dce6ede8abbcc6dfe",
+        "s": "0x26c02679ea436d922359cefe32376eb0031dcc3deaf66679122a00ae0f614722",
+        "v": 27
+      }
+    }
+  ]
+}

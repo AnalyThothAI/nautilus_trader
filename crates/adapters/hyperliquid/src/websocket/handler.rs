@@ -49,9 +49,11 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
+    DATA_STREAMS_ENDPOINT, USER_STREAMS_ENDPOINT,
     client::{AssetContextDataType, CloidCache},
     enums::HyperliquidWsChannel,
     error::HyperliquidWsError,
+    heartbeat::HeartbeatRoundTrips,
     l2::CompactBook,
     messages::{
         CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest, NautilusWsMessage,
@@ -270,6 +272,7 @@ pub(super) struct FeedHandler {
     skipped_expired_topics: Arc<DashMap<String, ()>>,
     client_id: u64,
     heartbeat: tokio::time::Interval,
+    heartbeat_round_trips: HeartbeatRoundTrips,
     retry_manager_post: RetryManager<PostSendError>,
     message_buffer: VecDeque<NautilusWsMessage>,
     instruments: AHashMap<Ustr, InstrumentAny>,
@@ -331,6 +334,7 @@ impl FeedHandler {
             client_id,
             skipped_expired_topics,
             heartbeat,
+            heartbeat_round_trips: HeartbeatRoundTrips::default(),
             retry_manager_post: create_websocket_retry_manager(),
             message_buffer: VecDeque::new(),
             instruments: AHashMap::new(),
@@ -358,6 +362,15 @@ impl FeedHandler {
     /// Check if the handler has received a stop signal.
     pub(super) fn is_stopped(&self) -> bool {
         self.signal.load(Ordering::Relaxed)
+    }
+
+    /// Returns the logical socket this handler reads. Only an execution client has an account.
+    fn endpoint(&self) -> &'static str {
+        if self.account_id.is_some() {
+            USER_STREAMS_ENDPOINT
+        } else {
+            DATA_STREAMS_ENDPOINT
+        }
     }
 
     pub(super) fn is_observed_socket_live(&self) -> bool {
@@ -621,6 +634,7 @@ impl FeedHandler {
                                 self.observed_socket_dropped = false;
                                 self.reconnect_epoch = Some(epoch);
                                 self.observed_epoch = epoch;
+                                self.heartbeat_round_trips = HeartbeatRoundTrips::default();
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
                             }
@@ -634,6 +648,13 @@ impl FeedHandler {
                                 Ok(msg) => {
                                     if let HyperliquidWsMessage::Post { data } = msg {
                                         self.post_router.complete(data).await;
+                                        continue;
+                                    }
+
+                                    if matches!(msg, HyperliquidWsMessage::Pong) {
+                                        if let Some(summary) = self.heartbeat_round_trips.on_answered() {
+                                            log::info!("Heartbeat round trips on {}: {summary}", self.endpoint());
+                                        }
                                         continue;
                                     }
 
@@ -743,13 +764,12 @@ impl FeedHandler {
                 }
 
                 _ = self.heartbeat.tick() => {
-                    if self.client.as_ref().is_some_and(WebSocketClient::is_active)
-                        && let Err(e) = self.send_on_observed_socket(
-                            HEARTBEAT_MESSAGE.to_string(),
-                        ).await
-                        && !is_socket_drop_error(&e)
-                    {
-                        log::error!("Error sending WebSocket heartbeat: {e}");
+                    if self.client.as_ref().is_some_and(WebSocketClient::is_active) {
+                        match self.send_on_observed_socket(HEARTBEAT_MESSAGE.to_string()).await {
+                            Ok(()) => self.heartbeat_round_trips.on_sent(),
+                            Err(e) if is_socket_drop_error(&e) => (),
+                            Err(e) => log::error!("Error sending WebSocket heartbeat: {e}"),
+                        }
                     }
                 }
 

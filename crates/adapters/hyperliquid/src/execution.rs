@@ -75,9 +75,10 @@ use crate::{
         enums::{HyperliquidAccountAbstraction, HyperliquidFillDirection, HyperliquidProductType},
         parse::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
-            extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, validate_market_order_time_in_force,
+            extract_immediate_fills, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            parse_combined_account_balances_and_margins, parse_priority_fee_rate,
+            resolve_priority_grouping, validate_market_order_time_in_force,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -90,7 +91,8 @@ use crate::{
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
             HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeResponse,
+            HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidFills,
             HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
         parse::{FillCommissionError, derive_outcome_settlements},
@@ -118,6 +120,7 @@ const RECONNECT_RECOVERY_MARGIN: DurationNanos = DurationNanos::from_secs(30);
 const RECONNECT_FOLLOW_UP_DELAY: Duration = Duration::from_secs(5);
 const CANCEL_FILL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const INSTRUMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const ORDER_NOT_RECEIVED_REASON: &str = "Order never reached the venue";
 
 #[derive(Debug)]
 pub struct HyperliquidExecutionClient {
@@ -176,6 +179,28 @@ impl HyperliquidExecutionClient {
     #[must_use]
     pub fn pending_tasks_all_finished(&self) -> bool {
         self.pending_tasks.all_finished()
+    }
+
+    // The order while it is in flight and the venue has not accepted it, with the route that would
+    // reject it. A cancel can be pending, since a dead connection loses it together with the order
+    fn unaccepted_order(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Option<(OrderAny, PostRejectionRoute)> {
+        let order = self.core.cache().order(client_order_id)?.clone();
+        if !order.is_inflight() || order.venue_order_id().is_some() {
+            return None;
+        }
+
+        let route = PostRejectionRoute::with_staged_brackets(
+            &self.emitter,
+            &self.ws_client,
+            &self.http_client,
+            self.ws_dispatch_state.clone(),
+            self.staged_brackets.clone(),
+            self.pending_tasks.spawner().ok()?,
+        );
+        Some((order, route))
     }
 
     fn resolve_slippage_bps(&self, params: Option<&Params>) -> u32 {
@@ -721,11 +746,13 @@ impl HyperliquidExecutionClient {
             config.transport_backend,
             proxy_url,
         );
-        ws_client = ws_client.with_socket_control(SocketControl::new(
-            core.client_id,
-            Some(*HYPERLIQUID_VENUE),
-            USER_STREAMS_ENDPOINT,
-        ));
+        ws_client = ws_client
+            .with_socket_control(SocketControl::new(
+                core.client_id,
+                Some(*HYPERLIQUID_VENUE),
+                USER_STREAMS_ENDPOINT,
+            ))
+            .with_connection_candidates(config.ws_connection_candidates);
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
         let clock = get_atomic_clock_realtime();
@@ -1554,8 +1581,25 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
+        let grouping = match parse_priority_fee_rate(cmd.params.as_ref()).and_then(|rate| {
+            resolve_priority_grouping(
+                HyperliquidExchangeGrouping::Na,
+                rate,
+                std::slice::from_ref(&hyperliquid_order),
+            )
+        }) {
+            Ok(grouping) => grouping,
+            Err(e) => {
+                let reason = submission_validation_reason(&e, ToString::to_string);
+
+                self.emitter.emit_order_denied(&order, &reason);
+                return Ok(());
+            }
+        };
+
         log::debug!(
-            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}",
+            "Submitting order: id={}, type={:?}, side={:?}, price={}, size={}, kind={:?}, \
+             grouping={grouping:?}",
             order.client_order_id(),
             order.order_type(),
             order.order_side(),
@@ -1585,7 +1629,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
-                grouping: HyperliquidExchangeGrouping::Na,
+                grouping,
                 builder,
             };
             let rejection_route = PostRejectionRoute::new(
@@ -1596,10 +1640,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 nested_spawner,
             );
 
-            match ws_client
-                .post_action_command(&http_client, &action)
+            match rejection_route
+                .post_orders(&action, std::slice::from_ref(&order), clock)
                 .await
-                .map_err(classify_post_failure)
             {
                 Ok(response) => {
                     if let Some(reason) = extract_inner_error(&response) {
@@ -1705,6 +1748,24 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let grouping = match parse_priority_fee_rate(cmd.params.as_ref()).and_then(|rate| {
+            resolve_priority_grouping(
+                determine_order_list_grouping(&valid_orders),
+                rate,
+                &hyperliquid_orders,
+            )
+        }) {
+            Ok(grouping) => grouping,
+            Err(e) => {
+                let reason = submission_validation_reason(&e, ToString::to_string);
+
+                for order in &valid_orders {
+                    self.emitter.emit_order_denied(order, &reason);
+                }
+                return Ok(());
+            }
+        };
+
         let task_spawner = match self.pending_tasks.spawner() {
             Ok(spawner) => spawner,
             Err(e) => {
@@ -1724,7 +1785,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
         let denied_orders = valid_orders.clone();
 
-        let grouping = determine_order_list_grouping(&valid_orders);
         log::debug!("Order list grouping: {grouping:?}");
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
@@ -2533,6 +2593,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .filter(|recovery| recovery.dispatch_venue_order_id == venue_order_id);
             (quantities, recovery)
         };
+        let unaccepted = if self.config.void_unanswered_orders {
+            self.unaccepted_order(&client_order_id)
+        } else {
+            None
+        };
 
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
@@ -2585,6 +2650,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 Ok(Some(lookup)) => lookup,
                 Ok(None) => {
                     log::debug!("No order status report found for {client_order_id}");
+
+                    if let Some((order, route)) = unaccepted {
+                        route.reject_if_never_received(&order, clock).await;
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -3452,7 +3521,11 @@ async fn clamp_reduce_only_report_to_fills(
     }
 
     let venue_order_id = report.venue_order_id;
-    let fills_response = match http_client.info_user_fills_scoped(account_address).await {
+    // Started at the order, the read stays below the cap an active account's history is always at
+    let fills_response = match http_client
+        .info_user_fills_by_time_scoped(account_address, report.ts_accepted.as_millis())
+        .await
+    {
         Ok(fills) => fills,
         Err(e) => {
             log::warn!(
@@ -5631,11 +5704,7 @@ async fn post_order_batch(
         task_spawner,
     );
 
-    match ws_client
-        .post_action_command(http_client, &action)
-        .await
-        .map_err(classify_post_failure)
-    {
+    match rejection_route.post_orders(&action, &orders, clock).await {
         Ok(response) => {
             let inner_errors = extract_inner_errors(&response);
             let ts = clock.get_time_ns();
@@ -6046,6 +6115,143 @@ impl PostRejectionRoute {
             .remove_client_order_id_cloid(&client_order_id);
 
         true
+    }
+
+    // Posts the action that places these orders. Its nonce stays on record until the outcome is known
+    async fn post_orders(
+        &self,
+        action: &HyperliquidExchangeAction,
+        orders: &[OrderAny],
+        clock: &'static AtomicTime,
+    ) -> Result<HyperliquidExchangeResponse, CommandFailure> {
+        let request = self
+            .http_client
+            .sign_action_exec_request(action, None)
+            .map_err(|e| classify_post_failure(PostRequestError::BeforeDispatch(e)))?;
+        let client_order_ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
+        self.dispatch_state
+            .track_post(&client_order_ids, request.nonce);
+        let result = self
+            .ws_client
+            .post_signed_command(request)
+            .await
+            .map_err(classify_post_failure);
+
+        if !matches!(result, Err(CommandFailure::Ambiguous(_))) {
+            self.dispatch_state.clear_post(&client_order_ids);
+        }
+
+        if let Ok(response) = &result
+            && let HyperliquidExchangeAction::Order {
+                orders: requests, ..
+            } = action
+        {
+            self.end_partly_filled_iocs(orders, requests, response, clock.get_time_ns());
+        }
+
+        result
+    }
+
+    // An IOC order ends at once, so the answer to its post counts every fill it will ever have.
+    // The stream does not: it can count size that the venue took off a reduce-only order as filled
+    fn end_partly_filled_iocs(
+        &self,
+        orders: &[OrderAny],
+        requests: &[HyperliquidExchangePlaceOrderRequest],
+        response: &HyperliquidExchangeResponse,
+        ts_init: UnixNanos,
+    ) {
+        let fills = extract_immediate_fills(response);
+        if fills.len() != orders.len() {
+            return;
+        }
+
+        for ((order, request), filled) in orders.iter().zip(requests).zip(fills) {
+            let client_order_id = order.client_order_id();
+            let is_ioc = matches!(
+                &request.kind,
+                HyperliquidExchangeOrderKind::Limit { limit }
+                    if limit.tif == HyperliquidExchangeTif::Ioc
+            );
+            let is_tracked = self
+                .dispatch_state
+                .lookup_context(&client_order_id)
+                .is_some();
+
+            let Some(filled) =
+                filled.filter(|filled| is_ioc && is_tracked && filled.total_sz < request.size)
+            else {
+                continue;
+            };
+            let Ok(filled_qty) = Quantity::from_decimal(filled.total_sz) else {
+                continue;
+            };
+
+            let report = OrderStatusReport::new(
+                self.emitter.account_id(),
+                order.instrument_id(),
+                Some(client_order_id),
+                VenueOrderId::from(filled.oid.to_string()),
+                Some(order.order_side()),
+                order.order_type(),
+                order.time_in_force(),
+                OrderStatus::Canceled,
+                order.quantity(),
+                filled_qty,
+                ts_init,
+                ts_init,
+                ts_init,
+                None,
+            );
+            self.dispatch_state
+                .confirm_ioc_remainder(client_order_id, report);
+        }
+    }
+
+    // Settles an order that the venue neither answered nor knows. The lookups alone prove nothing,
+    // since they can trail the chain by many seconds. The venue processes a nonce once, so a `noop`
+    // it accepts under the order's nonce proves that the order never executed and never will.
+    // After a refusal the order has executed, and the stream or a later lookup reports its outcome.
+    async fn reject_if_never_received(&self, order: &OrderAny, clock: &'static AtomicTime) {
+        let client_order_id = order.client_order_id();
+        let Some(post) = self.dispatch_state.unanswered_post(&client_order_id) else {
+            return;
+        };
+        let mut void = post.void.lock().await;
+
+        if !*void {
+            let result = match self.http_client.sign_noop(post.nonce) {
+                Ok(request) => self.ws_client.post_signed_command(request).await,
+                Err(e) => Err(PostRequestError::BeforeDispatch(e)),
+            };
+
+            if let Err(
+                CommandFailure::NotSent(reason)
+                | CommandFailure::VenueRejected(reason)
+                | CommandFailure::Ambiguous(reason),
+            ) = result.map_err(classify_post_failure)
+            {
+                log::warn!(
+                    "No answer for order {client_order_id}, and nonce {} is not void: {reason}; \
+                     awaiting reconciliation",
+                    post.nonce,
+                );
+                return;
+            }
+
+            *void = true;
+        }
+
+        let cloid = self
+            .http_client
+            .cached_client_order_id_cloid(&client_order_id)
+            .unwrap_or_else(|| Cloid::from_client_order_id(client_order_id));
+        self.emit_once(
+            order,
+            ORDER_NOT_RECEIVED_REASON,
+            clock.get_time_ns(),
+            &Ustr::from(&cloid.to_hex()),
+        );
     }
 
     fn resolve_without_post_rejection(
@@ -8436,12 +8642,17 @@ mod tests {
                                     "order": order, "status": "canceled", "statusTimestamp": 1_700_000_000_200_u64,
                                 }})
                             }
-                            "userFills" if stall_fills => {
+                            "userFillsByTime" if stall_fills => {
+                                assert_eq!(request["startTime"], 1_700_000_000_000_u64);
                                 fill_reads.fetch_add(1, Ordering::Relaxed);
                                 fill_requested.notify_one();
                                 std::future::pending().await
                             }
-                            "userFills" => {
+                            "userFills" | "userFillsByTime" => {
+                                if fill_reads.load(Ordering::Relaxed)==0 {
+                                    assert_eq!(request["type"], "userFillsByTime");
+                                    assert_eq!(request["startTime"], 1_700_000_000_000_u64);
+                                }
                                 fill_reads.fetch_add(1, Ordering::Relaxed);
                                 let mut fills = vec![btc_user_fill(302, "0xa2", trade_time, cloid)];
                                 if traded {

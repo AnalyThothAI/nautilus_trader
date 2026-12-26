@@ -72,7 +72,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -262,7 +265,20 @@ pub struct WsDispatchState {
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
+    // Posts that create orders and have no answer yet, by each order they create
+    unanswered_posts: DashMap<ClientOrderId, Arc<UnansweredPost>>,
     clearing: AtomicBool,
+}
+
+/// A post that creates orders and that the venue has not answered.
+#[derive(Debug)]
+pub(crate) struct UnansweredPost {
+    /// The nonce the post was signed under.
+    pub(crate) nonce: u64,
+    /// Whether the venue accepted a `noop` under this nonce, which it processes only once: the
+    /// post never executed and never will. Locked while such a `noop` is out, so that one settles
+    /// every order of the post.
+    pub(crate) void: tokio::sync::Mutex<bool>,
 }
 
 impl Default for WsDispatchState {
@@ -286,6 +302,7 @@ impl Default for WsDispatchState {
             pending_corrective: DashMap::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
+            unanswered_posts: DashMap::new(),
             clearing: AtomicBool::new(false),
         }
     }
@@ -380,7 +397,7 @@ impl WsDispatchState {
         self.pending_submissions.contains_key(client_order_id)
     }
 
-    fn defer_submission_rejection(
+    fn defer_submission_terminal(
         &self,
         client_order_id: ClientOrderId,
         report: &OrderStatusReport,
@@ -399,12 +416,53 @@ impl WsDispatchState {
         true
     }
 
+    /// The signed POST's total covers only actual trades. A streamed size change on
+    /// a reduce-only IOC may include the venue's reduction of its submitted size.
+    pub(crate) fn confirm_ioc_remainder(&self, id: ClientOrderId, report: OrderStatusReport) {
+        if let Some(mut pending) = self.pending_submissions.get_mut(&id) {
+            *pending = Some(report);
+        } else {
+            self.release_cancel(&id, report);
+        }
+    }
+
     /// Resolves submission tracking and returns any early rejection report.
     #[must_use]
     pub fn resolve_submission(&self, client_order_id: &ClientOrderId) -> Option<OrderStatusReport> {
         self.pending_submissions
             .remove(client_order_id)
             .and_then(|(_, report)| report)
+    }
+
+    /// Records the post that creates these orders until the venue answers it.
+    pub(crate) fn track_post(&self, client_order_ids: &[ClientOrderId], nonce: u64) {
+        let post = Arc::new(UnansweredPost {
+            nonce,
+            void: tokio::sync::Mutex::new(false),
+        });
+
+        for client_order_id in client_order_ids {
+            self.unanswered_posts
+                .insert(*client_order_id, Arc::clone(&post));
+        }
+    }
+
+    /// Forgets the post that creates these orders: its outcome is known.
+    pub(crate) fn clear_post(&self, client_order_ids: &[ClientOrderId]) {
+        for client_order_id in client_order_ids {
+            self.unanswered_posts.remove(client_order_id);
+        }
+    }
+
+    /// Returns the post that creates the order while the venue has not answered it.
+    #[must_use]
+    pub(crate) fn unanswered_post(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Option<Arc<UnansweredPost>> {
+        self.unanswered_posts
+            .get(client_order_id)
+            .map(|post| Arc::clone(&post))
     }
 
     /// Refreshes the tracked price for a modify ack when the new report
@@ -726,9 +784,15 @@ impl WsDispatchState {
         true
     }
 
-    fn release_cancel(&self, client_order_id: &ClientOrderId, report: OrderStatusReport) {
+    /// Hands a terminal report to the WebSocket consumer loop, which applies it in turn with the
+    /// updates it receives.
+    pub(crate) fn release_cancel(
+        &self,
+        client_order_id: &ClientOrderId,
+        report: OrderStatusReport,
+    ) {
         log::debug!(
-            "Releasing held terminal report for {} on {client_order_id}: status={:?}",
+            "Releasing terminal report for {} on {client_order_id}: status={:?}",
             report.venue_order_id,
             report.order_status,
         );
@@ -878,6 +942,7 @@ impl WsDispatchState {
             .lock()
             .remove(client_order_id);
         self.pending_cancels.lock().remove(client_order_id);
+        self.unanswered_posts.remove(client_order_id);
     }
 
     fn evict_if_full(&self, set: &DashSet<ClientOrderId>) {
@@ -1723,6 +1788,15 @@ fn handle_canceled(
         return DispatchOutcome::Skip;
     }
 
+    // Keep a reduction that precedes its POST on the submission. The reply
+    // supplies totalSz, then the usual pending-cancel path waits for real fills.
+    if context.is_reduce_only
+        && context.time_in_force == nautilus_model::enums::TimeInForce::Ioc
+        && state.defer_submission_terminal(client_order_id, report, || {})
+    {
+        return DispatchOutcome::Skip;
+    }
+
     let waiting_for_fills = park_pending_cancel(report, client_order_id, state);
     if !waiting_for_fills && !claim_terminal_order(client_order_id, state, report.order_status) {
         return DispatchOutcome::Skip;
@@ -1810,7 +1884,7 @@ fn handle_rejected(
     emitter: &ExecutionEventEmitter,
     ts_init: UnixNanos,
 ) -> DispatchOutcome {
-    if state.defer_submission_rejection(client_order_id, report, || {
+    if state.defer_submission_terminal(client_order_id, report, || {
         if report.filled_qty.non_zero() {
             ensure_accepted_emitted(
                 client_order_id,

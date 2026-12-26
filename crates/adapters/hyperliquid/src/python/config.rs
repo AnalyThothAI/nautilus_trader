@@ -15,6 +15,8 @@
 
 //! Python bindings for Hyperliquid configuration.
 
+use std::num::NonZeroUsize;
+
 use nautilus_core::{python::to_pyvalue_err, string::secret::SecretString};
 use nautilus_live::config::InstrumentProviderConfig;
 use nautilus_model::identifiers::AccountId;
@@ -59,6 +61,7 @@ impl HyperliquidDataClientConfig {
         book_snapshot_timeout_secs = None,
         book_feed = None,
         instrument_provider = None,
+        ws_connection_candidates = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -80,6 +83,7 @@ impl HyperliquidDataClientConfig {
         book_snapshot_timeout_secs: Option<u64>,
         book_feed: Option<String>,
         instrument_provider: Option<InstrumentProviderConfig>,
+        ws_connection_candidates: Option<NonZeroUsize>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let book_feed = book_feed
@@ -115,6 +119,8 @@ impl HyperliquidDataClientConfig {
                 .unwrap_or(defaults.update_instruments_interval_mins),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             instrument_provider: instrument_provider.unwrap_or_default(),
+            ws_connection_candidates: ws_connection_candidates
+                .unwrap_or(defaults.ws_connection_candidates),
         })
     }
 
@@ -161,6 +167,8 @@ impl HyperliquidExecutionClientConfig {
         scheduled_cancel_timeout_secs = None,
         product_types = None,
         perp_dexes = None,
+        ws_connection_candidates = None,
+        void_unanswered_orders = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -185,6 +193,8 @@ impl HyperliquidExecutionClientConfig {
         scheduled_cancel_timeout_secs: Option<u64>,
         product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
         perp_dexes: Option<Vec<String>>,
+        ws_connection_candidates: Option<NonZeroUsize>,
+        void_unanswered_orders: Option<bool>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -213,6 +223,10 @@ impl HyperliquidExecutionClientConfig {
             scheduled_cancel_timeout_secs,
             product_types: product_types.unwrap_or(defaults.product_types),
             perp_dexes,
+            ws_connection_candidates: ws_connection_candidates
+                .unwrap_or(defaults.ws_connection_candidates),
+            void_unanswered_orders: void_unanswered_orders
+                .unwrap_or(defaults.void_unanswered_orders),
         }
     }
 
