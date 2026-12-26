@@ -420,6 +420,7 @@ impl Order for MarketOrder {
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
         self.core.apply(event.clone())?;
+
         if let OrderEventAny::Updated(ref event) = event {
             self.update(event);
         }
@@ -790,6 +791,10 @@ mod tests {
         assert_eq!(order.client_order_id(), order_initialized.client_order_id);
         assert_eq!(order.order_side(), order_initialized.order_side);
         assert_eq!(order.quantity(), order_initialized.quantity);
+        assert_eq!(
+            order.events(),
+            [&OrderEventAny::Initialized(order_initialized)]
+        );
     }
 
     #[rstest]

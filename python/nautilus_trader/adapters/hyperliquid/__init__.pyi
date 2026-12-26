@@ -170,6 +170,8 @@ class HyperliquidExecutionClientConfig:
     @property
     def scheduled_cancel_timeout_secs(self) -> int | None: ...
     @property
+    def perp_dexes(self) -> list[str] | None: ...
+    @property
     def ws_connection_candidates(self) -> int: ...
     @property
     def void_unanswered_orders(self) -> bool: ...
@@ -197,6 +199,7 @@ class HyperliquidExecutionClientConfig:
         transport_backend: network.TransportBackend | None = None,
         scheduled_cancel_timeout_secs: int | None = None,
         product_types: typing.Sequence[HyperliquidProductType] | None = None,
+        perp_dexes: typing.Sequence[str] | None = None,
         ws_connection_candidates: int | None = None,
         void_unanswered_orders: bool | None = None,
     ) -> HyperliquidExecutionClientConfig: ...

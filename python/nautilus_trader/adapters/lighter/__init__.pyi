@@ -14,10 +14,12 @@ __all__ = [
     "LIGHTER_ROBINHOOD_CLIENT_ID",
     "LIGHTER_ROBINHOOD_VENUE",
     "LIGHTER_VENUE",
+    "LighterBinaryOptionsConfig",
     "LighterDataClientConfig",
     "LighterDataClientFactory",
     "LighterDeployment",
     "LighterEnvironment",
+    "LighterEventKind",
     "LighterExecutionClientConfig",
     "LighterExecutionClientFactory",
     "revoke_lighter_integrator",
@@ -29,6 +31,36 @@ LIGHTER_ROBINHOOD: str
 LIGHTER_ROBINHOOD_CLIENT_ID: model.ClientId
 LIGHTER_ROBINHOOD_VENUE: model.Venue
 LIGHTER_VENUE: model.Venue
+
+@typing.final
+class LighterBinaryOptionsConfig:
+    @property
+    def creator_account_index(self) -> int | None: ...
+    @property
+    def operator_account_index(self) -> int | None: ...
+    @property
+    def market_deployer(self) -> str | None: ...
+    @property
+    def tag(self) -> str | None: ...
+    @property
+    def event_kind(self) -> LighterEventKind | None: ...
+    @property
+    def event_ids(self) -> list[int]: ...
+    @property
+    def market_ids(self) -> list[int]: ...
+    @property
+    def active(self) -> bool | None: ...
+    def __new__(
+        cls,
+        creator_account_index: int | None = None,
+        operator_account_index: int | None = None,
+        market_deployer: str | None = None,
+        tag: str | None = None,
+        event_kind: LighterEventKind | None = None,
+        event_ids: typing.Sequence[int] | None = None,
+        market_ids: typing.Sequence[int] | None = None,
+        active: bool | None = True,
+    ) -> LighterBinaryOptionsConfig: ...
 
 @typing.final
 class LighterDataClientConfig:
@@ -59,6 +91,8 @@ class LighterDataClientConfig:
     @property
     def transport_backend(self) -> network.TransportBackend: ...
     @property
+    def binary_options(self) -> LighterBinaryOptionsConfig | None: ...
+    @property
     def has_proxy_url(self) -> bool: ...
     def __new__(
         cls,
@@ -77,6 +111,7 @@ class LighterDataClientConfig:
         deployment: LighterDeployment | None = None,
         venue: model.Venue | None = None,
         book_snapshot_timeout_secs: int | None = None,
+        binary_options: LighterBinaryOptionsConfig | None = None,
     ) -> LighterDataClientConfig: ...
 
 @typing.final
@@ -102,6 +137,8 @@ class LighterExecutionClientConfig:
     def maker_api_key_index(self) -> int | None: ...
     @property
     def separate_maker_ws(self) -> bool: ...
+    @property
+    def guard_early_cancels(self) -> bool: ...
     @property
     def redundant_account_ws(self) -> bool: ...
     @property
@@ -129,6 +166,8 @@ class LighterExecutionClientConfig:
     @property
     def scheduled_cancel_timeout_secs(self) -> int | None: ...
     @property
+    def binary_options(self) -> LighterBinaryOptionsConfig | None: ...
+    @property
     def has_proxy_url(self) -> bool: ...
     def __new__(
         cls,
@@ -150,10 +189,12 @@ class LighterExecutionClientConfig:
         venue: model.Venue | None = None,
         use_gtd: bool = True,
         scheduled_cancel_timeout_secs: int | None = None,
+        binary_options: LighterBinaryOptionsConfig | None = None,
         cancel_quota_per_min: int | None = None,
         maker_api_key_index: int | None = None,
         maker_private_key: str | None = None,
         separate_maker_ws: bool = False,
+        guard_early_cancels: bool = False,
         redundant_account_ws: bool = False,
         ws_connection_candidates: int | None = None,
     ) -> LighterExecutionClientConfig: ...
@@ -172,6 +213,11 @@ class LighterDeployment(enum.Enum):
 class LighterEnvironment(enum.Enum):
     MAINNET = ...
     TESTNET = ...
+
+@typing.final
+class LighterEventKind(enum.Enum):
+    ONE_OFF = ...
+    RECURRENT = ...
 
 def revoke_lighter_integrator(
     environment: LighterEnvironment = LighterEnvironment.MAINNET,

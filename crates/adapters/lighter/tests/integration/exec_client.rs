@@ -67,12 +67,11 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     clock::{Clock, VirtualClock},
     factories::OrderFactory,
-    live::{
-        get_runtime,
-        runner::{replace_exec_event_sender, replace_system_event_sender},
+    live::runner::{
+        replace_data_event_sender, replace_exec_event_sender, replace_system_event_sender,
     },
     messages::{
-        ExecutionEvent, ExecutionReport, SystemEvent,
+        DataEvent, ExecutionEvent, ExecutionReport, SystemEvent,
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
@@ -83,7 +82,9 @@ use nautilus_common::{
     msgbus::{MessageBus, MessagingSwitchboard, set_message_bus},
     testing::wait_until_async,
 };
-use nautilus_core::{DurationNanos, UUID4, UnixNanos, params::Params};
+use nautilus_core::{
+    DurationNanos, UUID4, UnixNanos, params::Params, time::get_atomic_clock_realtime,
+};
 use nautilus_execution::{engine::ExecutionEngine, reconciliation::reconcile_order_report};
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
@@ -92,49 +93,58 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
+    data::{Data, QuoteTick},
     enums::{
         AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType,
         PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderPendingCancel,
-        OrderPendingUpdate,
+        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled,
+        OrderPendingCancel, OrderPendingUpdate,
     },
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId,
-        TraderId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        Symbol, TradeId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
+    instruments::{CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
     orders::{Order, OrderAny, OrderList, OrderTestBuilder},
+    position::Position,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_network::{error::SendError, ratelimiter::quota::Quota, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
-use super::{
-    ACKED_ORDER_PROBE_ATTEMPTS, AckedOrderProbe, AckedOrderProbeContext, DEFAULT_TX_EXPIRY_MS,
-    NONCE_CONNECTION_EPOCH_UNAVAILABLE, NonceResync, PackReleaseCounts, PackTag,
-    TERMINAL_RECOVERY_TIMEOUT, UNAPPLIED_CREATE_EXPIRY_MARGIN_MS, check_unapplied_create,
-    handle_send_tx_ack_for_connection, list_pack_tag, run_acked_action_probe, run_order_probe,
-    unapplied_create_deadline,
-};
 use crate::{
     common::{
         consts::{
             LIGHTER_CANCEL_NOT_APPLIED, LIGHTER_CREATE_NOT_APPLIED,
             LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX,
             LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX, LIGHTER_TESTNET_CHAIN_ID,
-            LIGHTER_VENUE, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
+            LIGHTER_VENUE,
         },
         credential::Credential,
         enums::{LighterDeployment, LighterEnvironment, LighterTxType},
     },
-    config::LighterExecutionClientConfig,
-    execution::{ACKED_ORDER_LOOKUP_DELAY, BatchOrderPlan, LighterExecutionClient},
+    config::{LighterBinaryOptionsConfig, LighterExecutionClientConfig},
+    execution::{
+        LighterExecutionClient,
+        fixtures::handle_send_tx_ack_for_connection,
+        probes::{
+            ACKED_ORDER_LOOKUP_DELAY, ACKED_ORDER_PROBE_ATTEMPTS, AckedOrderProbe,
+            AckedOrderProbeContext, NonceResync, UNAPPLIED_CREATE_EXPIRY_MARGIN_MS,
+            check_unapplied_create, run_order_probe, unapplied_create_deadline,
+        },
+        recovery::TERMINAL_RECOVERY_TIMEOUT,
+        transactions::{
+            DEFAULT_TX_EXPIRY_MS, NONCE_CONNECTION_EPOCH_UNAVAILABLE, PackReleaseCounts, PackTag,
+            list_pack_tag,
+        },
+    },
     http::client::{LighterHttpClient, LighterRawHttpClient},
     signing::{
         field::Fp5,
@@ -144,10 +154,7 @@ use crate::{
             L2TxAttributes, ModifyOrderTxInfo, OrderInfo, TxContext, compute_tx_hash,
         },
     },
-    websocket::{
-        LighterWsChannel,
-        dispatch::{PendingOrderAction, PendingSendTx},
-    },
+    websocket::{LighterWsChannel, dispatch::PendingSendTx},
 };
 
 const PRIVATE_KEY_HEX: &str =
@@ -167,7 +174,6 @@ const ETH_SPOT_SYMBOL: &str = "ETH/USDC-SPOT";
 const TEST_MARKET_INDEX: i64 = 0;
 const TEST_NEXT_NONCE: i64 = 9_999;
 const TEST_ORDER_NONCE: i64 = 281_474_720_725_346;
-const TEST_REST_REFILL_PERIOD: Duration = Duration::from_secs(2);
 const INTEGRATOR_APPROVAL_MAX_TTL_MS: i64 = 5 * 365 * 24 * 60 * 60 * 1_000;
 
 fn data_path() -> PathBuf {
@@ -220,6 +226,8 @@ fn account_id() -> AccountId {
 struct TestServerState {
     chain_id: Arc<AtomicU32>,
     connection_count: Arc<tokio::sync::Mutex<usize>>,
+    total_connections: Arc<AtomicUsize>,
+    order_book_details_override: Arc<tokio::sync::Mutex<Option<Value>>>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -239,6 +247,7 @@ struct TestServerState {
     referral_use_requests: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     next_referral_use_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     active_orders_calls: Arc<AtomicUsize>,
+    active_orders_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
     account_orders_calls: Arc<AtomicUsize>,
     account_orders_response_blocked: Arc<AtomicBool>,
     account_orders_response_release: Arc<tokio::sync::Notify>,
@@ -250,6 +259,10 @@ struct TestServerState {
     inactive_orders_response_release: Arc<tokio::sync::Notify>,
     trades_calls: Arc<AtomicUsize>,
     trades_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    events_calls: Arc<AtomicUsize>,
+    events_queries: Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    events_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
+    account_bo_positions: Arc<tokio::sync::Mutex<Option<Value>>>,
     active_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     account_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     account_orders_responses: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
@@ -279,8 +292,7 @@ struct TestServerState {
     next_nonce_response_ready: tokio::sync::broadcast::Sender<i64>,
     next_nonce_response_delay_ms: Arc<AtomicU64>,
     send_tx_completed: tokio::sync::broadcast::Sender<()>,
-    // The connection to push to, or all of them, and the frame
-    inbox_tx: tokio::sync::broadcast::Sender<(Option<usize>, String)>,
+    inbox_tx: tokio::sync::broadcast::Sender<Option<(Option<usize>, String)>>,
     close_after_next_frame: Arc<AtomicBool>,
     upgrade_gate: Arc<tokio::sync::Mutex<()>>,
     subscribe_ack_delay_ms: Arc<AtomicU64>,
@@ -303,6 +315,8 @@ impl Default for TestServerState {
         Self {
             chain_id: Arc::new(AtomicU32::new(LIGHTER_TESTNET_CHAIN_ID)),
             connection_count: Arc::new(tokio::sync::Mutex::new(0)),
+            total_connections: Arc::new(AtomicUsize::new(0)),
+            order_book_details_override: Arc::new(tokio::sync::Mutex::new(None)),
             subscribes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             unsubscribes: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             send_txs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -322,6 +336,7 @@ impl Default for TestServerState {
             referral_use_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             next_referral_use_response: Arc::new(tokio::sync::Mutex::new(None)),
             active_orders_calls: Arc::new(AtomicUsize::new(0)),
+            active_orders_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             account_orders_calls: Arc::new(AtomicUsize::new(0)),
             account_orders_response_blocked: Arc::new(AtomicBool::new(false)),
             account_orders_response_release: Arc::new(tokio::sync::Notify::new()),
@@ -333,6 +348,10 @@ impl Default for TestServerState {
             inactive_orders_response_release: Arc::new(tokio::sync::Notify::new()),
             trades_calls: Arc::new(AtomicUsize::new(0)),
             trades_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            events_calls: Arc::new(AtomicUsize::new(0)),
+            events_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            events_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            account_bo_positions: Arc::new(tokio::sync::Mutex::new(None)),
             active_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             account_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             account_orders_responses: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
@@ -395,11 +414,17 @@ impl TestServerState {
     }
 
     fn push_frame(&self, frame: &Value) {
-        let _ = self.inbox_tx.send((None, frame.to_string()));
+        let _ = self.inbox_tx.send(Some((None, frame.to_string())));
+    }
+
+    fn force_close_sockets(&self) {
+        let _ = self.inbox_tx.send(None);
     }
 
     fn push_frame_to(&self, connection: usize, frame: &Value) {
-        let _ = self.inbox_tx.send((Some(connection), frame.to_string()));
+        let _ = self
+            .inbox_tx
+            .send(Some((Some(connection), frame.to_string())));
     }
 
     /// The channels each connection has subscribed to, by connection.
@@ -419,7 +444,11 @@ impl TestServerState {
     }
 }
 
-async fn order_book_details() -> Response {
+async fn order_book_details(State(state): State<Arc<TestServerState>>) -> Response {
+    if let Some(body) = state.order_book_details_override.lock().await.clone() {
+        return (StatusCode::OK, body.to_string()).into_response();
+    }
+
     (StatusCode::OK, load_text("http_order_book_details.json")).into_response()
 }
 
@@ -428,11 +457,31 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
     let mut response = load_json("http_account.json");
     if let Some(account_type) = *state.account_type.lock().await {
         response["accounts"][0]["account_type"] = Value::from(account_type);
+        if let Some(bo_positions) = state.account_bo_positions.lock().await.clone() {
+            response["accounts"][0]["bo_positions"] = bo_positions;
+        }
     } else {
         response["accounts"] = Value::Array(Vec::new());
     }
 
     (StatusCode::OK, response.to_string()).into_response()
+}
+
+async fn events(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    state.events_calls.fetch_add(1, Ordering::SeqCst);
+    state.events_queries.lock().await.push(query);
+
+    let body = state
+        .events_responses
+        .lock()
+        .await
+        .pop_front()
+        .unwrap_or_else(|| json!({"code": 200, "next_cursor": 0, "events": []}));
+
+    (StatusCode::OK, body.to_string()).into_response()
 }
 
 async fn api_keys(
@@ -590,8 +639,9 @@ async fn referral_use(
 
 async fn account_active_orders(
     State(state): State<Arc<TestServerState>>,
-    Query(_query): Query<std::collections::HashMap<String, String>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    state.active_orders_queries.lock().await.push(query);
     let queued = state.active_orders_responses.lock().await.pop_front();
     let body = if let Some(body) = queued {
         body
@@ -715,6 +765,18 @@ async fn tx(
         )
             .into_response();
     };
+
+    if let Some(client_index) = info["ClientOrderIndex"].as_i64() {
+        let client_index_str = client_index.to_string();
+
+        for key in ["event_info", "info"] {
+            if let Some(text) = body.get(key).and_then(Value::as_str)
+                && text.contains("__CLOID_INDEX__")
+            {
+                body[key] = json!(text.replace("\"__CLOID_INDEX__\"", &client_index_str));
+            }
+        }
+    }
 
     if body["code"].as_i64().is_some_and(|code| code != 200) {
         return (StatusCode::OK, body.to_string()).into_response();
@@ -867,6 +929,8 @@ fn account_subscribed_frame(channel: &str) -> Option<Value> {
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
+    state.total_connections.fetch_add(1, Ordering::Release);
+
     let connection = state.connection_sequence.fetch_add(1, Ordering::Relaxed) + 1;
     *state.connection_count.lock().await += 1;
 
@@ -888,11 +952,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
             // continues.
             inbox_msg = inbox.recv() => {
                 match inbox_msg {
-                    Ok((target, _)) if target.is_some_and(|target| target != connection) => {}
-                    Ok((_, frame)) => {
+                    Ok(Some((target, _))) if target.is_some_and(|target| target != connection) => {}
+                    Ok(Some((_, frame))) => {
                         if sink.send(Message::Text(frame.into())).await.is_err() {
                             break;
                         }
+                    }
+                    Ok(None) => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
@@ -1035,6 +1103,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
 fn build_router(state: Arc<TestServerState>) -> Router {
     Router::new()
         .route("/api/v1/orderBookDetails", get(order_book_details))
+        .route("/api/v1/events", get(events))
         .route("/api/v1/account", get(account))
         .route("/api/v1/apikeys", get(api_keys))
         .route("/api/v1/nextNonce", get(next_nonce))
@@ -1170,6 +1239,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         maker_api_key_index: None,
         maker_private_key: None,
         separate_maker_ws: false,
+        guard_early_cancels: false,
         redundant_account_ws: false,
         ws_connection_candidates: NonZeroUsize::MIN,
         base_url_http: Some(format!("http://{addr}")),
@@ -1188,6 +1258,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
+        binary_options: None,
     }
 }
 
@@ -1301,34 +1372,6 @@ fn build_client_mainnet(
     build_client_with(config)
 }
 
-fn build_client_with_rest_quota(
-    addr: SocketAddr,
-    refill: Duration,
-) -> (
-    LighterExecutionClient,
-    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    Rc<RefCell<Cache>>,
-) {
-    let (mut client, rx, cache) = build_client(addr);
-
-    // Cover setup in the burst so throttling starts at the cancel probe
-    let quota = Quota::with_period(refill)
-        .unwrap()
-        .allow_burst(NonZeroU32::new(10).unwrap());
-    let raw = LighterRawHttpClient::new_with_quotas(
-        client.config.environment,
-        Some(client.config.http_url()),
-        client.config.http_timeout_secs,
-        None,
-        quota,
-        Some(Arc::clone(&client.tx_rate_limiter)),
-    )
-    .unwrap();
-    client.http_client =
-        LighterHttpClient::from_raw_with_registry(raw, Arc::clone(&client.registry));
-    (client, rx, cache)
-}
-
 fn build_client_with(
     config: LighterExecutionClientConfig,
 ) -> (
@@ -1338,6 +1381,107 @@ fn build_client_with(
 ) {
     let cache = build_cache_with_account_and_instrument();
     build_client_with_cache(config, cache)
+}
+
+fn build_client_with_data_rx(
+    config: LighterExecutionClientConfig,
+) -> (
+    LighterExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let (data_sender, data_receiver) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(data_sender);
+    let (client, rx, cache) = build_client_with(config);
+    (client, rx, data_receiver, cache)
+}
+
+fn drain_published_instruments(
+    data_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> std::collections::HashMap<InstrumentId, InstrumentAny> {
+    let mut instruments = std::collections::HashMap::new();
+
+    while let Ok(event) = data_rx.try_recv() {
+        if let DataEvent::Data(Data::Instrument(instrument)) = event {
+            instruments.insert(instrument.id(), *instrument);
+        }
+    }
+
+    instruments
+}
+
+async fn await_bo_position_coverage(
+    client: &LighterExecutionClient,
+    instrument_id: Option<InstrumentId>,
+    expected_covered: bool,
+) {
+    let cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        instrument_id,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    wait_until_async(
+        || async {
+            client.generate_position_status_reports(&cmd).await.is_ok() == expected_covered
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+async fn await_next_nonce_response(
+    rx: &mut tokio::sync::broadcast::Receiver<i64>,
+    expected: i64,
+    timeout: Duration,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(nonce) if nonce == expected => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("nextNonce response channel closed before delivering {expected}")
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for nextNonce response {expected}"));
+}
+
+async fn submit_until_nonce_ready(
+    client: &LighterExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &OrderAny,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    loop {
+        client.submit_order(submit_command(order)).unwrap();
+        let event = next_order_event(rx, Duration::from_secs(2))
+            .await
+            .expect("expected order event");
+
+        match event {
+            OrderEventAny::Submitted(ev) if ev.client_order_id == order.client_order_id() => {
+                return;
+            }
+            OrderEventAny::Denied(ev)
+                if ev.client_order_id == order.client_order_id()
+                    && ev.reason.as_str().contains("nonce refresh")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => panic!("unexpected order event while waiting for nonce readiness: {other:?}"),
+        }
+    }
 }
 
 fn build_client_with_cache(
@@ -1797,6 +1941,7 @@ fn order_tx_hash(kind: u8, info: &Value, chain_id: u32) -> String {
         self_trade_equality_mode: attrs
             .get("7")
             .map(|v| serde_json::from_value(v.clone()).unwrap()),
+        order_version: attrs["8"].as_u64(),
     };
 
     let hash = match kind {
@@ -1805,7 +1950,8 @@ fn order_tx_hash(kind: u8, info: &Value, chain_id: u32) -> String {
                 context,
                 time_in_force: info["TimeInForce"].as_u64().unwrap() as u8,
                 scheduled_time_ms: info["Time"].as_i64().unwrap(),
-                skip_nonce: 0,
+                skip_nonce: attributes.skip_nonce,
+                cancel_all_market_index: attributes.cancel_all_market_index,
             },
             chain_id,
         )
@@ -2732,1505 +2878,6 @@ async fn connect_clears_prior_position_cache_across_reconnect() {
     client.disconnect().await.expect("final disconnect");
 }
 
-mod serial_tests {
-    use super::*;
-
-    #[rstest]
-    fn test_credentialless_paths_in_isolated_environment() {
-        for test_name in [
-            "test_connect_without_credentials_fails_fast",
-            "test_submit_order_without_credentials_errors_synchronously",
-        ] {
-            let module = module_path!().split_once("::").unwrap().1;
-            let test_name = format!("{module}::{test_name}");
-            let mut command =
-                Command::new(std::env::current_exe().expect("test executable must exist"));
-            command.arg(&test_name).arg("--exact").arg("--ignored");
-            for name in LIGHTER_ENV_VARS {
-                command.env_remove(name);
-            }
-
-            let output = command.output().expect("isolated test process must run");
-            assert!(
-                output.status.success(),
-                "isolated credentialless case {test_name} failed",
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-                "isolated credentialless case {test_name} must execute one test",
-            );
-        }
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "runs only in an isolated child process"]
-    async fn test_connect_without_credentials_fails_fast() {
-        let (addr, state) = start_server().await;
-        let (mut client, _rx, _cache) = build_client_with(build_config_no_credentials(addr));
-
-        let err = client.connect().await.unwrap_err();
-        assert!(
-            err.to_string().contains("requires credentials"),
-            "unexpected error: {err}",
-        );
-        assert!(!client.is_connected());
-        // The WS layer must never be dialed when credentials are missing.
-        let connections = *state.connection_count.lock().await;
-        assert_eq!(connections, 0, "WS must not be opened without credentials");
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "runs only in an isolated child process"]
-    async fn test_submit_order_without_credentials_errors_synchronously() {
-        let (addr, _state) = start_server().await;
-
-        let (client, cache, _rx) = {
-            let (c, rx, ca) = build_client_with(build_config_no_credentials(addr));
-            (c, ca, rx)
-        };
-
-        let order = make_limit_order(
-            "O-NO-CREDS",
-            OrderSide::Buy,
-            Quantity::from("0.0050"),
-            Price::from("2361.31"),
-            TimeInForce::Gtc,
-            false,
-            false,
-        );
-        cache_order(&cache, order.clone());
-
-        let err = client.submit_order(submit_command(&order)).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("cannot submit without credentials"),
-            "unexpected error: {err}",
-        );
-    }
-}
-
-#[rstest]
-#[case::testnet(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Testnet,
-    Some(0),
-    Value::Null
-)]
-#[case::mainnet_unavailable(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    None,
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::mainnet_standard(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    Some(0),
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::mainnet_premium(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    Some(1),
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::mainnet_plus(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    Some(2),
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::mainnet_builder(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    Some(3),
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::mainnet_unknown(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    Some(7),
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::robinhood_mainnet(
-    LighterDeployment::Robinhood,
-    LighterEnvironment::Mainnet,
-    Some(0),
-    json!({"1": LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::robinhood_testnet(
-    LighterDeployment::Robinhood,
-    LighterEnvironment::Testnet,
-    Some(0),
-    Value::Null
-)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_limit_order_emits_submitted_and_signs_sendtx(
-    #[case] deployment: LighterDeployment,
-    #[case] environment: LighterEnvironment,
-    #[case] account_type: Option<u8>,
-    #[case] mut expected_attributes: Value,
-    #[values(false, true)] override_modes: bool,
-) {
-    if expected_attributes.is_null() {
-        expected_attributes = json!({});
-    }
-
-    expected_attributes["6"] = json!(u8::from(override_modes));
-    expected_attributes["7"] = json!(u8::from(override_modes));
-
-    let params = override_modes.then(|| {
-        serde_json::from_value(json!({
-            "self_trade_behavior_mode": "expire_taker",
-            "self_trade_equality_mode": "master_account_index",
-        }))
-        .unwrap()
-    });
-
-    let (addr, state) = start_server().await;
-    *state.account_type.lock().await = account_type;
-    let mut config = build_config(addr);
-    config.environment = environment;
-    config.deployment = deployment;
-    config.venue = Some(*LIGHTER_VENUE);
-    state.chain_id.store(config.chain_id(), Ordering::Relaxed);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-LIMIT-1",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-
-    let mut command = submit_command(&order);
-    command.params = params;
-    client.submit_order(command).expect("submit");
-
-    // The optimistic OrderSubmitted is emitted synchronously from the
-    // dispatch path; it must precede any venue ack on the channel.
-    let event = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderSubmitted");
-
-    match event {
-        OrderEventAny::Submitted(s) => assert_eq!(s.client_order_id, order.client_order_id()),
-        other => panic!("expected OrderSubmitted, was {other:?}"),
-    }
-
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    assert_eq!(frames.len(), 1, "single CreateOrder sendTx expected");
-    // CreateOrder = tx_type 14 per Lighter's L2 transaction taxonomy.
-    assert_eq!(send_tx_type(&frames[0]), 14);
-
-    let info = send_tx_info(&frames[0]);
-    assert_eq!(
-        info["MarketIndex"], TEST_MARKET_INDEX,
-        "tx_info.MarketIndex must point at the registered market",
-    );
-    assert_eq!(info["IsAsk"], 0); // buys serialize as 0
-    assert_eq!(info["Price"], 236_131); // 2361.31 * 100
-    assert_eq!(info["BaseAmount"], 50); // 0.0050 * 10_000
-    assert_eq!(info["L2TxAttributes"], expected_attributes);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[case::testnet(LighterDeployment::Lighter, LighterEnvironment::Testnet, Value::Null)]
-#[case::mainnet_standard(
-    LighterDeployment::Lighter,
-    LighterEnvironment::Mainnet,
-    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::robinhood_mainnet(
-    LighterDeployment::Robinhood,
-    LighterEnvironment::Mainnet,
-    json!({"1": LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
-)]
-#[case::robinhood_testnet(LighterDeployment::Robinhood, LighterEnvironment::Testnet, Value::Null)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_order_list_shares_correlated_transport_batch(
-    #[case] deployment: LighterDeployment,
-    #[case] environment: LighterEnvironment,
-    #[case] mut expected_attributes: Value,
-    #[values(false, true)] override_modes: bool,
-) {
-    if expected_attributes.is_null() {
-        expected_attributes = json!({});
-    }
-
-    expected_attributes["6"] = json!(u8::from(override_modes));
-    expected_attributes["7"] = json!(u8::from(override_modes));
-
-    let params = override_modes.then(|| {
-        serde_json::from_value(json!({
-            "self_trade_behavior_mode": "expire_taker",
-            "self_trade_equality_mode": "master_account_index",
-        }))
-        .unwrap()
-    });
-
-    let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.environment = environment;
-    config.deployment = deployment;
-    config.venue = Some(*LIGHTER_VENUE);
-    state.chain_id.store(config.chain_id(), Ordering::Relaxed);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-
-    let order_a = make_limit_order(
-        "O-LIST-A",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let order_b = make_limit_order(
-        "O-LIST-B",
-        OrderSide::Sell,
-        Quantity::from("0.0100"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        true,
-        false,
-    );
-    cache_order(&cache, order_a.clone());
-    cache_order(&cache, order_b.clone());
-
-    let mut command = submit_order_list_command(&[order_a.clone(), order_b.clone()], "OL-NATIVE");
-    command.params = params;
-    client.submit_order_list(command).expect("submit list");
-
-    let submitted_a = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted A");
-    let submitted_b = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted B");
-
-    let submitted_ids = [submitted_a, submitted_b].map(|event| match event {
-        OrderEventAny::Submitted(e) => e.client_order_id,
-        other => panic!("expected Submitted, was {other:?}"),
-    });
-
-    assert!(submitted_ids.contains(&order_a.client_order_id()));
-    assert!(submitted_ids.contains(&order_b.client_order_id()));
-
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    assert_eq!(frames.len(), 1);
-    let types: Vec<u8> =
-        serde_json::from_str(frames[0]["data"]["tx_types"].as_str().unwrap()).unwrap();
-    assert_eq!(types, vec![14, 14]);
-    let infos = batch_tx_infos(&frames[0]);
-    assert_eq!(infos.len(), 2);
-    assert_eq!(infos[0]["MarketIndex"], TEST_MARKET_INDEX);
-    assert_eq!(infos[0]["IsAsk"], 0);
-    assert_eq!(infos[0]["BaseAmount"], 50);
-    assert_eq!(infos[0]["Price"], 236_131);
-    assert_eq!(infos[1]["MarketIndex"], TEST_MARKET_INDEX);
-    assert_eq!(infos[1]["IsAsk"], 1);
-    assert_eq!(infos[1]["BaseAmount"], 100);
-    assert_eq!(infos[1]["Price"], 240_000);
-    assert_eq!(infos[1]["TimeInForce"], 2);
-    assert_eq!(infos[0]["L2TxAttributes"], expected_attributes);
-    assert_eq!(infos[1]["L2TxAttributes"], expected_attributes);
-    let first_nonce = infos[0]["Nonce"].as_i64().expect("first nonce");
-    assert_eq!(infos[1]["Nonce"].as_i64(), Some(first_nonce + 1));
-    assert!(
-        next_order_event(&mut rx, Duration::from_millis(100))
-            .await
-            .is_none(),
-        "sendTx handoff is not a per-order terminal outcome",
-    );
-
-    state.push_frame(&json!({
-        "type": "jsonapi/sendtxbatch",
-        "id": frames[0]["data"]["id"],
-        "code": 21727,
-        "message": "late duplicate batch rejection",
-    }));
-
-    for (i, order) in [&order_a, &order_b].iter().enumerate() {
-        let index = infos[i]["ClientOrderIndex"].as_i64().unwrap();
-        let venue_order_id = format!("{}", 281_476_929_510_801_i64 + i as i64);
-        let mut entry = account_all_orders_open_entry(
-            index,
-            &venue_order_id,
-            &index.to_string(),
-            TEST_ORDER_NONCE,
-        );
-        entry["is_ask"] = json!(order.order_side() == OrderSide::Sell);
-        state.push_frame(&json!({
-            "type": "update/account_all_orders",
-            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-            "orders": {"0": [entry]},
-        }));
-    }
-
-    for (i, order) in [&order_a, &order_b].iter().enumerate() {
-        let event = next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .unwrap();
-
-        let OrderEventAny::Accepted(event) = event else {
-            panic!("expected Accepted after correlated batch acknowledgement, was {event:?}");
-        };
-
-        assert_eq!(event.client_order_id, order.client_order_id());
-        assert_eq!(
-            event.venue_order_id,
-            VenueOrderId::from(format!("{}", 281_476_929_510_801_i64 + i as i64))
-        );
-        assert_eq!(event.strategy_id, strategy_id());
-        assert_eq!(event.instrument_id, eth_perp_id());
-    }
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_order_list_batch_precedes_later_single_sendtx() {
-    let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.sendtx_quota_per_min = Some(24_000);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-
-    let batch_a = make_limit_order(
-        "O-SEQ-A",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let batch_b = make_limit_order(
-        "O-SEQ-B",
-        OrderSide::Sell,
-        Quantity::from("0.0100"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        true,
-        false,
-    );
-    let single = make_limit_order(
-        "O-SEQ-C",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2350.00"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, batch_a.clone());
-    cache_order(&cache, batch_b.clone());
-    cache_order(&cache, single.clone());
-
-    let command = submit_order_list_command(&[batch_a.clone(), batch_b.clone()], "OL-SEQ");
-    client.submit_order_list(command).expect("submit list");
-
-    let submitted_a = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted A");
-    let submitted_b = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted B");
-
-    let submitted_ids = [submitted_a, submitted_b].map(|event| match event {
-        OrderEventAny::Submitted(e) => e.client_order_id,
-        other => panic!("expected Submitted, was {other:?}"),
-    });
-
-    assert!(submitted_ids.contains(&batch_a.client_order_id()));
-    assert!(submitted_ids.contains(&batch_b.client_order_id()));
-
-    await_send_tx_count(&state, 1).await;
-
-    client
-        .submit_order(submit_command(&single))
-        .expect("submit");
-    let submitted_single = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted single");
-
-    match submitted_single {
-        OrderEventAny::Submitted(e) => assert_eq!(e.client_order_id, single.client_order_id()),
-        other => panic!("expected Submitted, was {other:?}"),
-    }
-
-    await_send_tx_count(&state, 2).await;
-
-    let frames = state.send_txs().await;
-    assert_eq!(frames.len(), 2);
-    let mut infos = batch_tx_infos(&frames[0]);
-    assert_eq!(send_tx_type(&frames[1]), 14);
-    infos.push(send_tx_info(&frames[1]));
-    assert_eq!(infos[0]["IsAsk"], 0);
-    assert_eq!(infos[1]["IsAsk"], 1);
-    assert_eq!(infos[2]["Price"], 235_000);
-    let first_nonce = infos[0]["Nonce"].as_i64().expect("first nonce");
-    assert_eq!(infos[1]["Nonce"].as_i64(), Some(first_nonce + 1));
-    assert_eq!(infos[2]["Nonce"].as_i64(), Some(first_nonce + 2));
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_post_only_order_carries_post_only_tif() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-POST-ONLY",
-        OrderSide::Sell,
-        Quantity::from("0.0100"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        true,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let info = send_tx_info(&frames[0]);
-    // Lighter's TIF taxonomy: post-only carries a dedicated tif byte
-    // (`LighterOrderTimeInForce::PostOnly = 2`).
-    assert_eq!(info["TimeInForce"], 2);
-    assert_eq!(info["IsAsk"], 1); // sells serialize as 1
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_reduce_only_flag_propagates_to_sendtx() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-REDUCE-ONLY",
-        OrderSide::Sell,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        true,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let info = send_tx_info(&frames[0]);
-    assert_eq!(info["ReduceOnly"], 1);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_submit_order_list_applies_slippage_override_to_each_price() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let orders = [
-        make_stop_market_order(
-            "O-SLIPPAGE-BUY",
-            OrderSide::Buy,
-            Quantity::from("0.0050"),
-            Price::from("2400.00"),
-        ),
-        make_stop_market_order(
-            "O-SLIPPAGE-SELL",
-            OrderSide::Sell,
-            Quantity::from("0.0100"),
-            Price::from("2300.00"),
-        ),
-    ];
-
-    for order in &orders {
-        cache_order(&cache, order.clone());
-    }
-
-    let mut command = submit_order_list_command(&orders, "OL-SLIPPAGE");
-    command.params =
-        Some(serde_json::from_value(json!({"market_order_slippage_bps": 37})).unwrap());
-
-    client.submit_order_list(command).expect("submit list");
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let infos = batch_tx_infos(&frames[0]);
-
-    for order in &orders {
-        match next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .unwrap()
-        {
-            OrderEventAny::Submitted(event) => {
-                assert_eq!(event.client_order_id, order.client_order_id());
-            }
-            event => panic!("expected submitted event, was {event:?}"),
-        }
-    }
-
-    assert_eq!(frames.len(), 1);
-    assert_eq!(infos.len(), 2);
-    assert_eq!(infos[0]["Price"], 240_888);
-    assert_eq!(infos[0]["TriggerPrice"], 240_000);
-    assert_eq!(infos[0]["BaseAmount"], 50);
-    assert_eq!(infos[0]["IsAsk"], 0);
-    assert_eq!(infos[1]["Price"], 229_149);
-    assert_eq!(infos[1]["TriggerPrice"], 230_000);
-    assert_eq!(infos[1]["BaseAmount"], 100);
-    assert_eq!(infos[1]["IsAsk"], 1);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_stop_market_order_uses_ioc_priced_with_slippage() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let trigger = Price::from("2400.00");
-    let order = make_stop_market_order(
-        "O-STOP-MKT",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        trigger,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let info = send_tx_info(&frames[0]);
-    // The signed payload carries the trigger price plus the slippage-bounded
-    // protection price (>= trigger for buys). The exact price is the trigger
-    // adjusted by 50 bps (config default), but only the ordering is pinned
-    // to keep the test resilient to a config tweak.
-    assert_eq!(info["TimeInForce"], 0);
-    assert!(
-        info["OrderExpiry"].as_i64().unwrap() > 0,
-        "conditional market trigger must carry a positive resting expiry",
-    );
-    let price = info["Price"].as_i64().unwrap();
-    let trigger_ticks = info["TriggerPrice"].as_i64().unwrap();
-    assert_eq!(trigger_ticks, 240_000);
-    assert!(
-        price >= trigger_ticks,
-        "buy protection price must be >= trigger; price={price} trigger={trigger_ticks}",
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[case::stop_limit_buy(OrderType::StopLimit, OrderSide::Buy, 3, 1)]
-#[case::market_if_touched_buy(OrderType::MarketIfTouched, OrderSide::Buy, 4, 0)]
-#[case::limit_if_touched_buy(OrderType::LimitIfTouched, OrderSide::Buy, 5, 1)]
-#[case::stop_market_sell(OrderType::StopMarket, OrderSide::Sell, 2, 0)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_conditional_order_matrix_signs_expected_wire_shape(
-    #[case] order_type: OrderType,
-    #[case] side: OrderSide,
-    #[case] expected_type: u8,
-    #[case] expected_tif: u8,
-) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_conditional_order_for(
-        eth_perp_id(),
-        order_type,
-        &format!("O-CONDITIONAL-{order_type:?}-{side:?}"),
-        side,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("OrderSubmitted");
-    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let info = send_tx_info(&frames[0]);
-    assert_eq!(info["Type"], expected_type);
-    assert_eq!(info["TimeInForce"], expected_tif);
-    assert_eq!(info["IsAsk"], u8::from(side == OrderSide::Sell));
-    assert_eq!(info["TriggerPrice"], 240_000);
-    assert!(info["OrderExpiry"].as_i64().unwrap() > 0);
-
-    if matches!(
-        order_type,
-        OrderType::StopMarket | OrderType::MarketIfTouched
-    ) {
-        let price = info["Price"].as_i64().unwrap();
-        let trigger = info["TriggerPrice"].as_i64().unwrap();
-
-        if side == OrderSide::Buy {
-            assert!(price >= trigger);
-        } else {
-            assert!(price <= trigger);
-        }
-    } else {
-        assert_eq!(info["Price"], 240_100);
-    }
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_limit_ioc_signs_zero_expiry() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-LIMIT-IOC",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Ioc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-    await_send_tx_count(&state, 1).await;
-    let frames = state.send_txs().await;
-    let info = send_tx_info(&frames[0]);
-    assert_eq!(info["Type"], 0);
-    assert_eq!(info["TimeInForce"], 0);
-    assert_eq!(info["OrderExpiry"], 0);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_market_order_without_quote_denies_locally() {
-    // Market orders require a cached quote to derive the worst-acceptable
-    // price; without one, dispatch fails and the order is denied. This
-    // guard exists so we never burn a nonce on an unpriced market order.
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_market_order(
-        "O-MARKET-NO-QUOTE",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-    );
-    cache_order(&cache, order.clone());
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("local denial should not return Err to the engine");
-    let reason = assert_local_order_denied_once(&mut rx, &state, "no cached quote").await;
-    assert!(reason.starts_with("VALIDATION_FAILED:"));
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_fok_limit_order_denies_once_without_error() {
-    let (addr, state) = start_server().await;
-    let (client, mut rx, cache) = build_client(addr);
-
-    let order = make_limit_order(
-        "O-LIMIT-FOK",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Fok,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("local denial should not return Err to the engine");
-    assert_local_order_denied_once(&mut rx, &state, "UNSUPPORTED_TIME_IN_FORCE: FOK").await;
-}
-
-#[rstest]
-#[case::quote_quantity(
-    make_limit_order_with_quantity_options("O-LIMIT-QUOTE-QTY", true, None),
-    "UNSUPPORTED_QUOTE_QUANTITY"
-)]
-#[case::display_qty(
-    make_limit_order_with_quantity_options(
-        "O-LIMIT-DISPLAY-QTY",
-        false,
-        Some(Quantity::from("0.0010")),
-    ),
-    "VALIDATION_FAILED: Lighter orders do not support display_qty iceberg instructions"
-)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_unsupported_quantity_options_deny_locally(
-    #[case] order: OrderAny,
-    #[case] expected_reason: &str,
-) {
-    let (addr, state) = start_server().await;
-    let (client, mut rx, cache) = build_client(addr);
-    cache_order(&cache, order.clone());
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("local denial should not return Err to the engine");
-    let reason = assert_local_order_denied_once(&mut rx, &state, expected_reason).await;
-    assert_eq!(reason, expected_reason);
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_conditional_market_ioc_denies_once_without_error() {
-    let (addr, state) = start_server().await;
-    let (client, mut rx, cache) = build_client(addr);
-
-    let order = make_stop_market_order_with_tif(
-        "O-STOP-MARKET-IOC",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Ioc,
-    );
-    cache_order(&cache, order.clone());
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("local denial should not return Err to the engine");
-    assert_local_order_denied_once(&mut rx, &state, "positive expiry").await;
-}
-
-#[rstest]
-#[case(OrderType::StopMarket)]
-#[case(OrderType::StopLimit)]
-#[case(OrderType::MarketIfTouched)]
-#[case(OrderType::LimitIfTouched)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_spot_conditional_order_denies_locally(#[case] order_type: OrderType) {
-    let (addr, state) = start_server().await;
-    let (client, mut rx, cache) = build_client(addr);
-    cache
-        .borrow_mut()
-        .add_instrument(test_spot_instrument())
-        .expect("add spot instrument");
-
-    let order = make_conditional_order_for(
-        eth_spot_id(),
-        order_type,
-        &format!("O-SPOT-{order_type:?}"),
-        OrderSide::Buy,
-        Quantity::from("1.00"),
-        Price::from("1.2000"),
-        TimeInForce::Gtc,
-    );
-    cache_order(&cache, order.clone());
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("local denial should not return Err to the engine");
-    assert_local_order_denied_once(&mut rx, &state, "spot markets").await;
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_order_venue_rejection_emits_order_rejected() {
-    // Pins commit 5de009e15c: when the venue replies to a sendTx with a
-    // non-200 code, the adapter must emit a typed `OrderRejected` keyed on
-    // the head-of-queue pending CreateOrder cloid.
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    // Install a rejection on the next sendTx ack.
-    *state.next_send_tx_ack.lock().await = Some(json!({
-        "type": "jsonapi/sendtx",
-        "code": 21029,
-        "message": "insufficient margin",
-    }));
-
-    let order = make_limit_order(
-        "O-VENUE-REJECT",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    // OrderSubmitted is optimistic; OrderRejected follows from the ack.
-    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderSubmitted");
-    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
-
-    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderRejected");
-
-    match rejected {
-        OrderEventAny::Rejected(r) => {
-            assert_eq!(r.client_order_id, order.client_order_id());
-            let reason = r.reason.as_str();
-            assert_eq!(reason, "LIGHTER_21029: insufficient margin");
-        }
-        other => panic!("expected OrderRejected, was {other:?}"),
-    }
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_acknowledged_create_failed_by_sequencer_emits_order_rejected() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    state.tx_responses.lock().await.push_back(json!({
-        "status": 0,
-        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
-    }));
-
-    let order = make_limit_order(
-        "O-ACK-CREATE-REJECT",
-        OrderSide::Sell,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        true,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, 1).await;
-    let first_info = send_tx_info(&state.send_txs().await[0]);
-
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-    let rejected = next_order_event(&mut rx, Duration::from_secs(4))
-        .await
-        .expect("acknowledged create rejection");
-
-    match rejected {
-        OrderEventAny::Rejected(event) => {
-            assert_eq!(event.client_order_id, order.client_order_id());
-            assert!(
-                event.reason.contains("sequencer rejected"),
-                "unexpected rejection reason: {}",
-                event.reason,
-            );
-            assert!(
-                event.reason.contains("reduce only increases position"),
-                "unexpected rejection reason: {}",
-                event.reason,
-            );
-        }
-        other => panic!("expected OrderRejected, was {other:?}"),
-    }
-
-    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
-
-    client
-        .submit_order(submit_command(&order))
-        .expect("resubmit");
-    await_send_tx_count(&state, 2).await;
-    let second_info = send_tx_info(&state.send_txs().await[1]);
-    assert_eq!(
-        second_info["ClientOrderIndex"],
-        first_info["ClientOrderIndex"],
-    );
-    assert_eq!(
-        second_info["Nonce"].as_i64(),
-        first_info["Nonce"].as_i64().map(|nonce| nonce + 1),
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_acknowledged_create_allows_delayed_active_order() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-ACK-CREATE-DELAYED",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, 1).await;
-    let info = send_tx_info(&state.send_txs().await[0]);
-    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
-    let mut active_order =
-        created_order_fixture(client_order_index, "281476929510500", "open", "0.0000");
-    // The book numbers its orders. That number never is the nonce that signed the create.
-    active_order["nonce"] = json!(281_476_929_510_500_i64);
-    state
-        .account_orders_responses
-        .lock()
-        .await
-        .push_back(http_orders_payload(&[], None));
-    *state.account_orders_response.lock().await = Some(http_orders_payload(&[active_order], None));
-    state.tx_responses.lock().await.push_back(json!({
-        "status": 1,
-        "event_info": json!({"ae":""}).to_string(),
-    }));
-
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-    let accepted = next_order_event(&mut rx, Duration::from_secs(7)).await;
-    let Some(OrderEventAny::Accepted(accepted)) = accepted else {
-        panic!("expected OrderAccepted, was {accepted:?}");
-    };
-    assert_eq!(accepted.client_order_id, order.client_order_id());
-    assert_eq!(accepted.venue_order_id, "281476929510500".into());
-
-    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
-    assert!(
-        next_order_event(&mut rx, Duration::from_millis(500))
-            .await
-            .is_none(),
-        "delayed valid create must not be rejected",
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_account_order_event_wins_create_probe_race() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    state.tx_response_blocked.store(true, Ordering::Release);
-    state.tx_responses.lock().await.push_back(json!({
-        "status": 0,
-        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
-    }));
-
-    let order = make_limit_order(
-        "O-ACK-CREATE-RACE",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, 1).await;
-    let info = send_tx_info(&state.send_txs().await[0]);
-    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
-    let nonce = info["Nonce"].as_i64().unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-
-    await_tx_calls(&state, 1).await;
-    state.push_frame(&json!({
-        "type": "update/account_all_orders",
-        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {
-            "0": [account_all_orders_open_entry(
-                client_order_index,
-                "281476929510501",
-                &client_order_index.to_string(),
-                nonce,
-            )]
-        }
-    }));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-    state.tx_response_release.notify_one();
-    assert!(
-        next_event_matching(&mut rx, Duration::from_millis(2500), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
-        })
-        .await
-        .is_none(),
-        "account order event must prevent a probe rejection",
-    );
-    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[case::order_arrives(false)]
-#[case::transaction_failed(true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_reconnect_during_create_probe_preserves_identity(#[case] failed: bool) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    state.tx_response_blocked.store(true, Ordering::Release);
-    state.tx_responses.lock().await.push_back(json!({
-        "status": 0,
-        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
-    }));
-
-    let order = make_limit_order(
-        "O-ACK-CREATE-RECONNECT",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, 1).await;
-    let info = send_tx_info(&state.send_txs().await[0]);
-    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
-    let nonce = info["Nonce"].as_i64().unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-    await_tx_calls(&state, 1).await;
-
-    let subscribe_count = state.subscribes().await.len();
-    state.close_after_next_frame.store(true, Ordering::Release);
-    let tickle = make_limit_order(
-        "O-ACK-CREATE-RECONNECT-TICKLE",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let tickle_id = tickle.client_order_id();
-    cache_order(&cache, tickle);
-    client
-        .cancel_order(CancelOrder::new(
-            trader_id(),
-            Some(client_id()),
-            strategy_id(),
-            eth_perp_id(),
-            tickle_id,
-            Some(VenueOrderId::from("1")),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .expect("reconnect tickle");
-    await_subscribe_count(&state, subscribe_count + 4).await;
-    state.tx_response_release.notify_one();
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_millis(500), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
-        })
-        .await
-        .is_none(),
-        "a stale-epoch transaction response must not reject the create",
-    );
-
-    if failed {
-        // Asked again, the transaction itself is proof on any connection
-        state.tx_response_blocked.store(false, Ordering::Release);
-        state.tx_responses.lock().await.push_back(json!({
-            "status": 0,
-            "event_info": json!({"ae":"reduce only increases position"}).to_string(),
-        }));
-        let rejected = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
-        })
-        .await;
-        assert!(
-            matches!(&rejected, Some(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
-                if event.client_order_id == order.client_order_id()),
-            "{rejected:?}"
-        );
-        client.disconnect().await.expect("disconnect");
-        return;
-    }
-
-    state.push_frame(&json!({
-        "type": "update/account_all_orders",
-        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {
-            "0": [account_all_orders_open_entry(
-                client_order_index,
-                "281476929510503",
-                &client_order_index.to_string(),
-                nonce,
-            )]
-        }
-    }));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[case::failed(0, "application_error", Some(OrderStatus::Rejected), 1)]
-#[case::executed_application_error(2, "application_error", Some(OrderStatus::Rejected), 1)]
-#[case::executed_after_two_reconnects(2, "valid", Some(OrderStatus::Accepted), 1)]
-#[case::post_only_rejection(2, "post_only", Some(OrderStatus::Rejected), 1)]
-#[case::unreceived(21500, "valid", None, 3)]
-#[case::wrong_receipt_account(2, "wrong_account", None, 1)]
-#[case::nonfinal_status(1, "application_error", None, 3)]
-#[case::malformed_application_error(2, "nonstring_error", None, 3)]
-#[case::missing_application_error(2, "missing_error", None, 3)]
-#[case::positional_application_result(2, "positional_event", None, 3)]
-#[case::failed_positional_application_result(0, "positional_event", Some(OrderStatus::Rejected), 1)]
-#[case::positional_order_receipt(2, "positional_order", None, 3)]
-#[case::positional_transaction_info(2, "positional_info", None, 3)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_reconnect_checks_unanswered_create_receipt(
-    #[case] status: u32,
-    #[case] event_shape: &str,
-    #[case] expected: Option<OrderStatus>,
-    #[case] lookups: usize,
-) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    assert!(client.retain_unresolved_submissions());
-    let post_only = event_shape == "post_only";
-
-    let order = make_limit_order(
-        "O-RECONNECT-RECEIPT",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        if post_only {
-            TimeInForce::Gtc
-        } else {
-            TimeInForce::Ioc
-        },
-        post_only,
-        false,
-    );
-
-    let cloid = order.client_order_id();
-    let index = client.dispatch.derive_client_order_index(&cloid);
-    let venue_id = VenueOrderId::new("281476929510555");
-
-    // Receipt fields captured from Lighter mainnet `/tx` with identifiers replaced
-    let mut receipt = load_json("http_create_order_receipt_event.json");
-    receipt["to"]["u"] = json!(index);
-    receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX);
-    let reason = "reduce only increases position";
-
-    match event_shape {
-        "valid" | "post_only" | "positional_info" => {}
-        "application_error" => receipt = json!({"ae": reason}),
-        "wrong_account" => receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX + 1),
-        "nonstring_error" => receipt["ae"] = json!(4),
-        "missing_error" => {
-            receipt.as_object_mut().unwrap().remove("ae");
-        }
-        "positional_event" => receipt = json!(["post-only"]),
-        "positional_order" => {
-            receipt["to"] = json!([receipt["to"]["i"], index, TEST_ACCOUNT_INDEX]);
-        }
-        _ => unreachable!(),
-    }
-
-    let mut tx = if status == 21500 {
-        json!({"code":21500,"message":"transaction not found"})
-    } else {
-        json!({"status":status,"event_info":receipt.to_string()})
-    };
-
-    if event_shape == "positional_info" {
-        tx["info"] = json!(json!([index]).to_string());
-    }
-
-    state
-        .tx_responses
-        .lock()
-        .await
-        .extend(std::iter::repeat_n(tx, lookups));
-    let mut receipt_requested = state.tx_response_started.subscribe();
-    let reconnect_again = expected == Some(OrderStatus::Accepted);
-    state
-        .tx_response_blocked
-        .store(reconnect_again, Ordering::Release);
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == cloid,
-    ));
-    await_tx_calls(&state, lookups).await;
-
-    if reconnect_again {
-        tokio::time::timeout(Duration::from_secs(2), receipt_requested.recv())
-            .await
-            .expect("receipt lookup started before reconnect")
-            .expect("receipt lookup notification");
-        let mut nonce_requests = state.next_nonce_requested.subscribe();
-        state.close_after_next_frame.store(true, Ordering::Release);
-        client
-            .ws_client
-            .subscribe_book(eth_perp_id())
-            .await
-            .expect("send book subscription");
-        tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
-            .await
-            .expect("nonce refresh after second reconnect")
-            .expect("nonce refresh notification");
-        state.tx_response_release.notify_one();
-    }
-
-    if post_only {
-        wait_until_async(
-            || async { client.dispatch.lookup_venue_order_id(&cloid) == Some(venue_id) },
-            Duration::from_secs(2),
-        )
-        .await;
-        assert!(!client.dispatch.accepted_was_emitted(&cloid));
-
-        let nonce = send_tx_info(&state.send_txs().await[0])["Nonce"]
-            .as_i64()
-            .unwrap();
-        let mut venue_order =
-            account_all_orders_open_entry(index, venue_id.as_str(), &index.to_string(), nonce);
-        venue_order["order_index"] = receipt["to"]["i"].clone();
-        venue_order["status"] = json!("canceled-post-only");
-        venue_order["time_in_force"] = json!("post-only");
-        state.push_frame(&json!({
-            "type": "update/account_all_orders",
-            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-            "orders": {"0": [venue_order]},
-        }));
-    }
-
-    let received = next_order_event(&mut rx, Duration::from_millis(500)).await;
-
-    let expected_reason = match event_shape {
-        "post_only" => "post-only",
-        "positional_event" => "transaction failed without an application error",
-        _ => reason,
-    };
-
-    match expected {
-        Some(OrderStatus::Accepted) => assert!(matches!(received,
-            Some(OrderEventAny::Accepted(event)) if event.client_order_id == cloid && event.venue_order_id == venue_id)),
-        Some(OrderStatus::Rejected) => assert!(matches!(received,
-            Some(OrderEventAny::Rejected(event)) if event.client_order_id == cloid
-                && event.reason.contains(expected_reason) && event.due_post_only == post_only)),
-        None => {
-            assert_eq!(received, None);
-            let nonce = send_tx_info(&state.send_txs().await[0])["Nonce"]
-                .as_i64()
-                .unwrap();
-            assert!(
-                client
-                    .dispatch
-                    .create_submission_is_pending(&cloid, index, nonce)
-            );
-        }
-        _ => unreachable!(),
-    }
-
-    assert_eq!(state.send_txs().await.len(), 1);
-    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
-    // Only an order that can rest is looked up by its client index
-    assert_eq!(
-        state.account_orders_calls.load(Ordering::Relaxed),
-        usize::from(post_only),
-    );
-    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
-    client.disconnect().await.expect("disconnect");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-
-    let original = make_limit_order(
-        "O-UNANSWERED",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Ioc,
-        false,
-        false,
-    );
-    let original_id = original.client_order_id();
-    let original_index = client.dispatch.derive_client_order_index(&original_id);
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    cache_order(&cache, original.clone());
-    client.submit_order(submit_command(&original)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == original_id,
-    ));
-    await_tx_calls(&state, 3).await;
-
-    let replacement = make_limit_order(
-        "O-REPLACEMENT",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let replacement_id = replacement.client_order_id();
-    let replacement_index = client.dispatch.derive_client_order_index(&replacement_id);
-    cache_order(&cache, replacement.clone());
-    client.submit_order(submit_command(&replacement)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == replacement_id,
-    ));
-    await_send_tx_count(&state, 2).await;
-    let frames = state.send_txs().await;
-    let chain_id = state.chain_id.load(Ordering::Relaxed);
-    let original_info = send_tx_info(&frames[0]);
-    let replacement_info = send_tx_info(&frames[1]);
-    let nonce = original_info["Nonce"].as_i64().unwrap();
-    assert_eq!(replacement_info["Nonce"], nonce);
-    let original_hash = order_tx_hash(send_tx_type(&frames[0]), &original_info, chain_id);
-    let replacement_hash = order_tx_hash(send_tx_type(&frames[1]), &replacement_info, chain_id);
-    assert_ne!(original_hash, replacement_hash);
-
-    let proof = json!({
-        "type": "update/account_tx",
-        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
-        "txs": [{
-            "type": send_tx_type(&frames[1]),
-            "status": 2,
-            "hash": replacement_hash,
-            "account_index": TEST_ACCOUNT_INDEX,
-            "api_key_index": TEST_API_KEY_INDEX,
-            "nonce": nonce,
-            "event_info": r#"{"ae":""}"#,
-        }],
-    });
-
-    for (field, value) in [
-        ("account_index", json!(TEST_ACCOUNT_INDEX + 1)),
-        ("api_key_index", json!(TEST_API_KEY_INDEX + 1)),
-        ("nonce", json!(nonce + 1)),
-        ("status", json!(1)),
-        ("type", json!(7)),
-        ("hash", json!("0x")),
-        ("nonce", json!("not a nonce")),
-    ] {
-        let mut unproven = proof.clone();
-        unproven["txs"][0][field] = value;
-        state.push_frame(&unproven);
-    }
-
-    let venue_id = VenueOrderId::new("281476929510556");
-    state.push_frame(&json!({
-        "type": "update/account_all_orders",
-        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {"0": [account_all_orders_open_entry(
-            replacement_index,
-            venue_id.as_str(),
-            &replacement_index.to_string(),
-            TEST_ORDER_NONCE,
-        )]},
-    }));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(event))
-            if event.client_order_id == replacement_id && event.venue_order_id == venue_id,
-    ));
-    assert!(
-        client
-            .dispatch
-            .create_submission_is_pending(&original_id, original_index, nonce)
-    );
-
-    state.push_frame(&proof);
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Rejected(event))
-            if event.client_order_id == original_id
-                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
-                && !event.due_post_only,
-    ));
-    assert!(
-        !client
-            .dispatch
-            .create_submission_is_pending(&original_id, original_index, nonce)
-    );
-    assert_eq!(state.send_txs().await.len(), 2);
-    client.disconnect().await.unwrap();
-}
-
 /// Applies the next create, which reports its venue order as an IOC that found no liquidity.
 async fn apply_next_ioc_create(
     state: &TestServerState,
@@ -4252,8 +2899,6 @@ async fn apply_next_ioc_create(
     (nonce, index)
 }
 
-// Tokyo RWA 2026-12-06: an IOC exit was lost on a connection reset; the next create reused
-// its nonce, which the venue never consumed, and the venue applied that create
 #[rstest]
 #[case::superseded(TEST_NEXT_NONCE, true)]
 #[case::nonce_already_consumed(TEST_NEXT_NONCE + 1, false)]
@@ -4481,526 +3126,6 @@ async fn test_expired_unanswered_create_settles_by_next_nonce(
 }
 
 #[rstest]
-#[case::executed("executed")]
-#[case::unknown("unknown")]
-#[case::wrong_nonce("wrong_nonce")]
-#[case::delayed_history("delayed_history")]
-#[case::in_progress("in_progress")]
-#[case::reused_active_index("reused_active_index")]
-#[case::drained("drained")]
-#[case::retained("retained")]
-#[case::drained_unknown("drained_unknown")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_recovers_unanswered_ioc_on_connected_socket(#[case] scenario: &str) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-    await_subscribe_count(&state, 4).await;
-    let epoch = client.ws_client.connection_epoch();
-    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
-
-    let venue_id = VenueOrderId::new("562947905631053");
-    let mut receipt = load_json("http_create_order_receipt_event.json");
-    receipt["to"]["i"] = json!(venue_id.as_str().parse::<i64>().unwrap());
-    receipt["to"]["u"] = json!(index);
-    receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX);
-
-    let mut tx = if matches!(scenario, "unknown" | "drained_unknown") {
-        json!({"code": 21500, "message": "transaction not found"})
-    } else {
-        json!({"status": 2, "event_info": receipt.to_string()})
-    };
-
-    if scenario == "wrong_nonce" {
-        tx["nonce"] = json!(nonce + 1);
-    }
-
-    state.tx_responses_by_nonce.lock().await.insert(nonce, tx);
-
-    let mut terminal =
-        http_order_fixture(venue_id.as_str(), &index.to_string(), "canceled", "0.0020");
-    terminal["nonce"] = json!(nonce);
-    terminal["remaining_base_amount"] = json!("0.0030");
-    terminal["time_in_force"] = json!("immediate-or-cancel");
-    let mut reused = http_order_fixture("562947905631054", &index.to_string(), "filled", "0.0050");
-    reused["nonce"] = json!(nonce);
-    let mut latest = reused.clone();
-    if scenario == "reused_active_index" {
-        latest["status"] = json!("open");
-        latest["filled_base_amount"] = json!("0.0000");
-    }
-
-    let in_progress = scenario == "in_progress";
-    if in_progress {
-        latest = terminal.clone();
-        latest["status"] = json!("in-progress");
-    }
-
-    *state.account_orders_response.lock().await = Some(http_orders_payload(&[latest], None));
-    *state.active_orders_response.lock().await = Some(json!("unavailable active-orders endpoint"));
-
-    let history = http_orders_payload(&[reused.clone(), terminal], None);
-    let delayed_history = scenario == "delayed_history";
-    *state.inactive_orders_response.lock().await = Some(if delayed_history {
-        http_orders_payload(&[reused], None)
-    } else {
-        history.clone()
-    });
-
-    let mut trade = http_trade_fixture(19_209_006_991, 0);
-    trade["size"] = json!("0.0020");
-    trade["usd_amount"] = json!("4.70546");
-    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [trade.clone()]}));
-
-    if delayed_history {
-        query_submitted_order(&client, cloid);
-        wait_until_async(
-            || async {
-                state.account_orders_calls.load(Ordering::Acquire) == 1
-                    && state.inactive_orders_calls.load(Ordering::Acquire) == 1
-            },
-            Duration::from_secs(2),
-        )
-        .await;
-
-        assert!(
-            next_order_event(&mut rx, Duration::from_millis(400))
-                .await
-                .is_none()
-        );
-        assert!(
-            client
-                .dispatch
-                .create_submission_is_pending(&cloid, index, nonce)
-        );
-        *state.account_orders_response.lock().await = None;
-        *state.inactive_orders_response.lock().await = Some(history);
-    }
-
-    if matches!(scenario, "drained" | "retained" | "drained_unknown") {
-        assert_eq!(client.dispatch.drain_pending_sendtx(epoch).len(), 1);
-        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
-    }
-
-    if matches!(
-        scenario,
-        "reused_active_index" | "drained" | "retained" | "drained_unknown"
-    ) {
-        let cmd = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(eth_perp_id()),
-            Some(cloid),
-            None,
-            None,
-            None,
-        );
-
-        for worker in [false, true] {
-            let error = generate_order_status_report(&client, &cmd, worker)
-                .await
-                .expect_err("targeted report must not confirm a reused client index");
-            assert_eq!(
-                error.to_string(),
-                "Lighter order report deferred pending the unanswered IOC receipt"
-            );
-        }
-
-        let cached = cache.borrow().order_owned(&cloid).unwrap();
-        assert_eq!(cached.status(), OrderStatus::Submitted);
-        assert_eq!(cached.venue_order_id(), None);
-        assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 0);
-        assert!(
-            client
-                .dispatch
-                .create_submission_is_pending(&cloid, index, nonce)
-        );
-    }
-
-    if scenario == "retained" {
-        let diagnostic = SubmissionRecoveryExhausted {
-            trader_id: trader_id(),
-            client_id: Some(client_id()),
-            strategy_id: strategy_id(),
-            instrument_id: eth_perp_id(),
-            client_order_id: cloid,
-            source: SubmissionRecoverySource::Inflight,
-            retry_count: 5,
-            ts_event: UnixNanos::default(),
-        };
-        nautilus_common::msgbus::publish_any(
-            MessagingSwitchboard::submission_recovery_exhausted_topic(),
-            &diagnostic,
-        );
-        assert!(client.retained_iocs.lock().contains(&cloid));
-        let cmd = GenerateOrderStatusReports::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            true,
-            Some(eth_perp_id()),
-            None,
-            None,
-            None,
-            None,
-        );
-        // The slow recovery must run after the native budget expires, independently
-        // of the old ACK queue and without dispatching a new signed order.
-        drop(client.generate_order_status_reports_task(&cmd).unwrap());
-    } else {
-        query_submitted_order(&client, cloid);
-    }
-    await_tx_calls(&state, 1 + usize::from(delayed_history)).await;
-
-    let recovered = !matches!(scenario, "unknown" | "wrong_nonce" | "drained_unknown");
-    if recovered {
-        let accepted = next_order_event(&mut rx, Duration::from_secs(3))
-            .await
-            .expect("receipt recovered acceptance");
-        assert!(matches!(&accepted, OrderEventAny::Accepted(event)
-            if event.client_order_id == cloid && event.venue_order_id == venue_id));
-        cache.borrow_mut().update_order(&accepted).unwrap();
-
-        let filled = next_order_event(&mut rx, Duration::from_secs(5))
-            .await
-            .expect("actual partial fill from trade history");
-        assert!(matches!(&filled, OrderEventAny::Filled(event)
-            if event.client_order_id == cloid && event.venue_order_id == venue_id
-                && event.last_qty == Quantity::from("0.0020")
-                && event.last_px == Price::from("2352.73")
-                && event.trade_id == TradeId::from("19209006991")));
-        cache.borrow_mut().update_order(&filled).unwrap();
-
-        let canceled = next_order_event(&mut rx, Duration::from_secs(3))
-            .await
-            .expect("IOC canceled after its partial fill");
-        assert!(matches!(&canceled, OrderEventAny::Canceled(event)
-            if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)));
-        cache.borrow_mut().update_order(&canceled).unwrap();
-
-        state.push_frame(&json!({
-            "type": "update/account_all_trades",
-            "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
-            "trades": {"0": [trade]},
-        }));
-    }
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_millis(400), |event| matches!(
-            event,
-            ExecutionEvent::Order(_)
-                | ExecutionEvent::Report(ExecutionReport::Fill(_) | ExecutionReport::Order(_))
-        ))
-        .await
-        .is_none()
-    );
-    let cached = cache.borrow().order_owned(&cloid).unwrap();
-
-    if recovered {
-        assert_eq!(cached.status(), OrderStatus::Canceled);
-        assert_eq!(cached.venue_order_id(), Some(venue_id));
-        assert_eq!(cached.filled_qty(), Quantity::from("0.0020"));
-    } else {
-        assert_eq!(cached.status(), OrderStatus::Submitted);
-        assert_eq!(cached.venue_order_id(), None);
-        assert_eq!(cached.filled_qty(), Quantity::zero(4));
-        assert!(
-            client
-                .dispatch
-                .create_submission_is_pending(&cloid, index, nonce)
-        );
-    }
-
-    assert_eq!(state.send_txs().await.len(), 1);
-    assert_eq!(
-        state.tx_calls.load(Ordering::Relaxed),
-        1 + usize::from(delayed_history)
-    );
-    assert_eq!(
-        state.inactive_orders_calls.load(Ordering::Relaxed),
-        usize::from(recovered) + usize::from(delayed_history),
-    );
-    assert_eq!(
-        state.trades_calls.load(Ordering::Relaxed),
-        usize::from(recovered)
-    );
-    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(client.ws_client.connection_epoch(), epoch);
-
-    if scenario == "executed" {
-        assert_late_response_preserves_create(&client, &mut rx, &cache, &state, nonce).await;
-    }
-
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::full("0.0050", "0.0030", "7.05819", false)]
-#[case::reduced("0.0040", "0.0020", "4.70546", false)]
-#[case::invalid_trade("0.0050", "0.0030", "7.05819", true)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_retries_unanswered_filled_ioc_until_trade_history_is_complete(
-    #[case] quantity: &str,
-    #[case] last_qty: &str,
-    #[case] usd_amount: &str,
-    #[case] invalid_trade: bool,
-) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-    await_subscribe_count(&state, 4).await;
-    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
-
-    let venue_id = VenueOrderId::new("562947905631053");
-    let receipt = json!({
-        "m": TEST_MARKET_INDEX,
-        "to": {"i": 562_947_905_631_053_i64, "u": index, "a": TEST_ACCOUNT_INDEX},
-        "ae": "",
-    });
-    state.tx_responses_by_nonce.lock().await.insert(
-        nonce,
-        json!({"status": 2, "event_info": receipt.to_string()}),
-    );
-    let mut terminal =
-        http_order_fixture(venue_id.as_str(), &index.to_string(), "filled", quantity);
-    terminal["time_in_force"] = json!("immediate-or-cancel");
-    terminal["remaining_base_amount"] = json!("0.0000");
-    terminal["nonce"] = json!(nonce);
-    *state.account_orders_response.lock().await = Some(http_orders_payload(&[terminal], None));
-
-    let mut first = http_trade_fixture(19_209_006_991, 0);
-    first["size"] = json!("0.0020");
-    first["usd_amount"] = json!("4.70546");
-    let mut second = http_trade_fixture(19_209_006_992, 0);
-    second["size"] = json!(last_qty);
-    second["usd_amount"] = json!(usd_amount);
-    let mut initial_trades = vec![first.clone()];
-
-    if invalid_trade {
-        let mut invalid = second.clone();
-        invalid["timestamp"] = json!(-1);
-        initial_trades.push(invalid);
-    }
-
-    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": initial_trades}));
-
-    query_submitted_order(&client, cloid);
-    wait_until_async(
-        || async { state.trades_calls.load(Ordering::Acquire) == 1 },
-        Duration::from_secs(2),
-    )
-    .await;
-    assert!(
-        next_order_event(&mut rx, Duration::from_millis(400))
-            .await
-            .is_none()
-    );
-    assert!(
-        client
-            .dispatch
-            .create_submission_is_pending(&cloid, index, nonce)
-    );
-    assert_eq!(client.dispatch.lookup_venue_order_id(&cloid), None);
-
-    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [second, first]}));
-    query_submitted_order(&client, cloid);
-    let accepted = next_order_event(&mut rx, Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert!(matches!(&accepted, OrderEventAny::Accepted(event)
-        if event.client_order_id == cloid && event.venue_order_id == venue_id));
-    cache.borrow_mut().update_order(&accepted).unwrap();
-
-    if quantity != "0.0050" {
-        let updated = next_order_event(&mut rx, Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert!(matches!(&updated, OrderEventAny::Updated(event)
-            if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)
-                && event.quantity == Quantity::from(quantity)));
-        cache.borrow_mut().update_order(&updated).unwrap();
-    }
-
-    for (trade_id, qty) in [("19209006991", "0.0020"), ("19209006992", last_qty)] {
-        let fill = next_order_event(&mut rx, Duration::from_secs(3))
-            .await
-            .unwrap();
-        assert!(matches!(&fill, OrderEventAny::Filled(event)
-            if event.client_order_id == cloid && event.venue_order_id == venue_id
-                && event.trade_id == TradeId::from(trade_id) && event.last_qty == Quantity::from(qty)));
-        cache.borrow_mut().update_order(&fill).unwrap();
-    }
-
-    let cached = cache.borrow().order_owned(&cloid).unwrap();
-    assert_eq!(cached.status(), OrderStatus::Filled);
-    assert_eq!(cached.quantity(), Quantity::from(quantity));
-    assert_eq!(cached.filled_qty(), Quantity::from(quantity));
-    assert_eq!(state.send_txs().await.len(), 1);
-    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 2);
-    client.disconnect().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_unanswered_conditional_ioc_can_report_pending_trigger() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-    let order = make_conditional_order_for(
-        eth_perp_id(),
-        OrderType::StopLimit,
-        "O-RESTING-CONDITIONAL-IOC",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Ioc,
-    );
-    let cloid = order.client_order_id();
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).unwrap();
-    await_send_tx_count(&state, 1).await;
-    let info = send_tx_info(&state.send_txs().await[0]);
-    let index = info["ClientOrderIndex"].as_i64().unwrap();
-    let venue_id = VenueOrderId::new("562947905631062");
-    let mut pending =
-        http_order_fixture(venue_id.as_str(), &index.to_string(), "pending", "0.0000");
-    pending["type"] = json!("stop-loss-limit");
-    pending["price"] = json!("2401.00");
-    pending["trigger_price"] = json!("2400.00");
-    pending["time_in_force"] = json!("immediate-or-cancel");
-    *state.account_orders_response.lock().await = Some(http_orders_payload(&[pending], None));
-
-    query_submitted_order(&client, cloid);
-
-    let report = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
-        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
-    })
-    .await;
-
-    assert!(
-        matches!(report, Some(ExecutionEvent::Report(ExecutionReport::Order(report)))
-        if report.client_order_id == Some(cloid) && report.venue_order_id == venue_id
-            && report.order_type == OrderType::StopLimit && report.order_status == OrderStatus::Accepted)
-    );
-    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 0);
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::venue_rejection(false)]
-#[case::local_denial(true)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_query_unanswered_ioc_preserves_zero_fill_cancel_held_by_modify(
-    #[case] local_denial: bool,
-) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-    let peer = ClientOrderId::new("O-IOC-MODIFY-PEER");
-    let (_, peer_venue) = seed_open_order(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        peer.as_str(),
-        "562947905631061",
-    )
-    .await;
-    let modify = modify_command(peer, peer_venue, "2362.00");
-
-    let modify_hash = if local_denial {
-        assert!(client.admit_modify_order(&modify));
-        None
-    } else {
-        *state.next_send_tx_ack.lock().await = Some(Value::Null);
-        client.modify_order(modify.clone()).unwrap();
-        await_send_tx_count(&state, 2).await;
-        let modify_frame = &state.send_txs().await[1];
-        Some(order_tx_hash(
-            send_tx_type(modify_frame),
-            &send_tx_info(modify_frame),
-            state.chain_id.load(Ordering::Relaxed),
-        ))
-    };
-
-    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
-    let venue_id = VenueOrderId::new("562947905631053");
-    let receipt = json!({
-        "m": TEST_MARKET_INDEX,
-        "to": {"i": 562_947_905_631_053_i64, "u": index, "a": TEST_ACCOUNT_INDEX},
-        "ae": "",
-    });
-    state.tx_responses_by_nonce.lock().await.insert(
-        nonce,
-        json!({"status": 2, "event_info": receipt.to_string()}),
-    );
-    let mut terminal =
-        http_order_fixture(venue_id.as_str(), &index.to_string(), "canceled", "0.0000");
-    terminal["time_in_force"] = json!("immediate-or-cancel");
-    terminal["nonce"] = json!(nonce);
-    *state.account_orders_response.lock().await = Some(http_orders_payload(&[terminal], None));
-
-    query_submitted_order(&client, cloid);
-    wait_until_async(
-        || async {
-            client
-                .dispatch
-                .order_events
-                .lock()
-                .get(&cloid)
-                .is_some_and(|events| events.order.is_some())
-        },
-        Duration::from_secs(2),
-    )
-    .await;
-
-    assert!(rx.try_recv().is_err());
-
-    if let Some(modify_hash) = modify_hash {
-        state.push_frame(&json!({"type": "jsonapi/sendtx", "tx_hash": modify_hash,
-            "code": 21149, "message": "integrator is not approved"}));
-    } else {
-        let plan = client.prepare_modify_order_plan(&modify).unwrap();
-        let context = client
-            .fanout_dispatch_context(client.credential.as_ref().unwrap())
-            .unwrap();
-        context.reject_batch_plan(&BatchOrderPlan::Modify(plan), "signing failed");
-    }
-
-    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .unwrap();
-
-    match rejected {
-        OrderEventAny::ModifyRejected(event) if !local_denial => {
-            assert_eq!(event.client_order_id, peer);
-        }
-        OrderEventAny::ModifyDenied(event) if local_denial => {
-            assert_eq!(event.client_order_id, peer);
-        }
-        event => panic!("unexpected modify outcome {event:?}"),
-    }
-
-    let accepted = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert!(matches!(&accepted, OrderEventAny::Accepted(event)
-        if event.client_order_id == cloid && event.venue_order_id == venue_id));
-    cache.borrow_mut().update_order(&accepted).unwrap();
-    let canceled = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert!(matches!(&canceled, OrderEventAny::Canceled(event)
-        if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)));
-    cache.borrow_mut().update_order(&canceled).unwrap();
-    let order = cache.borrow().order_owned(&cloid).unwrap();
-    assert_eq!(order.status(), OrderStatus::Canceled);
-    assert_eq!(order.filled_qty(), Quantity::zero(4));
-    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
 #[case::synthetic_enabled(true)]
 #[case::synthetic_disabled(false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5220,528 +3345,6 @@ async fn test_native_ioc_position_coverage_before_original_fill(
     client.disconnect().await.unwrap();
 }
 
-async fn submit_unanswered_ioc(
-    client: &LighterExecutionClient,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    cache: &Rc<RefCell<Cache>>,
-    state: &TestServerState,
-) -> (ClientOrderId, i64, i64) {
-    let order = make_limit_order(
-        "O-UNANSWERED-IOC-QUERY",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Ioc,
-        false,
-        false,
-    );
-    let baseline = state.send_txs().await.len();
-    let cloid = order.client_order_id();
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    cache_order(cache, order.clone());
-    client.submit_order(submit_command(&order)).unwrap();
-    await_send_tx_count(state, baseline + 1).await;
-    let info = send_tx_info(&state.send_txs().await[baseline]);
-    let index = info["ClientOrderIndex"].as_i64().unwrap();
-    let nonce = info["Nonce"].as_i64().unwrap();
-    let submitted = next_order_event(rx, Duration::from_secs(2))
-        .await
-        .expect("submitted IOC");
-    assert!(
-        matches!(&submitted, OrderEventAny::Submitted(event) if event.client_order_id == cloid)
-    );
-    cache.borrow_mut().update_order(&submitted).unwrap();
-    (cloid, index, nonce)
-}
-
-fn query_submitted_order(client: &LighterExecutionClient, cloid: ClientOrderId) {
-    client
-        .query_order(QueryOrder::new(
-            trader_id(),
-            Some(client_id()),
-            strategy_id(),
-            eth_perp_id(),
-            cloid,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-}
-
-async fn assert_late_response_preserves_create(
-    client: &LighterExecutionClient,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    cache: &Rc<RefCell<Cache>>,
-    state: &TestServerState,
-    recovered_nonce: i64,
-) {
-    let later = make_limit_order(
-        "O-SECOND-SUBMISSION",
-        OrderSide::Sell,
-        Quantity::from("0.0100"),
-        Price::from("2362.42"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let cloid = later.client_order_id();
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    cache_order(cache, later.clone());
-    client.submit_order(submit_command(&later)).unwrap();
-    await_send_tx_count(state, 2).await;
-    let info = send_tx_info(&state.send_txs().await[1]);
-    let index = info["ClientOrderIndex"].as_i64().unwrap();
-    let nonce = info["Nonce"].as_i64().unwrap();
-    let submitted = next_order_event(rx, Duration::from_secs(2)).await.unwrap();
-    assert!(matches!(submitted, OrderEventAny::Submitted(event) if event.client_order_id == cloid));
-
-    state.push_frame(
-        &json!({"type": "jsonapi/sendtx", "code": 21149, "message": "integrator is not approved"}),
-    );
-    assert!(
-        next_order_event(rx, Duration::from_millis(400))
-            .await
-            .is_none()
-    );
-    assert!(
-        client
-            .dispatch
-            .create_submission_is_pending(&cloid, index, nonce)
-    );
-    let pending_nonces: Vec<_> = client
-        .dispatch
-        .pending_sendtx
-        .lock()
-        .iter()
-        .map(|entry| entry.nonce)
-        .collect();
-    assert_eq!(pending_nonces, [recovered_nonce, nonce]);
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_acknowledged_create_pending_final_remains_reconcilable() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    state.tx_responses.lock().await.extend((0..3).map(|_| {
-        json!({
-            "status": 3,
-            "event_info": json!({"ae":""}).to_string(),
-        })
-    }));
-
-    let order = make_limit_order(
-        "O-ACK-CREATE-PENDING-FINAL",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_count(&state, 1).await;
-    let info = send_tx_info(&state.send_txs().await[0]);
-    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
-    let nonce = info["Nonce"].as_i64().unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
-    ));
-
-    await_tx_calls(&state, 3).await;
-    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 3);
-    assert!(
-        next_event_matching(&mut rx, Duration::from_millis(200), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
-        })
-        .await
-        .is_none(),
-        "pending-final transaction status must remain unresolved",
-    );
-
-    state.push_frame(&json!({
-        "type": "update/account_all_orders",
-        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {
-            "0": [account_all_orders_open_entry(
-                client_order_index,
-                "281476929510502",
-                &client_order_index.to_string(),
-                nonce,
-            )]
-        }
-    }));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_submit_order_subscription_error_does_not_reject() {
-    // A bare subscription error (30003 "Already Subscribed", typical of
-    // reconnect replay) arriving while a create is pending is outside the
-    // venue's transaction code range: it must not pop the pending queue and
-    // must not emit OrderRejected for the live order.
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    // Respond to the sendTx with a wrapped bare error instead of an ack so
-    // the create entry is still pending when the frame is classified.
-    *state.next_send_tx_ack.lock().await = Some(json!({
-        "error": {"code": 30003, "message": "Already Subscribed to : ticker:3"},
-    }));
-
-    let order = make_limit_order(
-        "O-SUB-ERROR",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-
-    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderSubmitted");
-    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
-
-    let follow_up = next_order_event(&mut rx, Duration::from_secs(1)).await;
-    assert!(
-        follow_up.is_none(),
-        "subscription error must not reject the pending order, was {follow_up:?}",
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-const RATE_LIMITED: &str = "Too Many Requests!: L1Address ratelimit reached \
-    0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed";
-
-#[rstest]
-#[case::nested(false)]
-#[case::flat(true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_rejection_echoing_request_id_rejects_its_order(#[case] flat: bool) {
-    // The venue rejects a rate-limited sendTx with a frame that carries no
-    // `tx_hash` and a code outside the transaction range, echoing only the
-    // request ID. The ID names the signed transaction, so its order is
-    // rejected and its nonce, still the latest issued, is signed again.
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let baseline = state.send_txs().await.len();
-    let mut completions = state.send_tx_completed.subscribe();
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    let order = make_limit_order(
-        "O-RATE-LIMITED",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).expect("submit");
-    await_send_tx_completions(&mut completions, 1).await;
-
-    let frame = state.send_txs().await[baseline].clone();
-    let info = send_tx_info(&frame);
-    let tx_hash = order_tx_hash(14, &info, state.chain_id.load(Ordering::Relaxed));
-    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
-
-    let error = if flat {
-        json!({"type": "error", "code": 23000, "message": RATE_LIMITED, "id": frame["data"]["id"]})
-    } else {
-        json!({"error": {"code": 23000, "message": RATE_LIMITED}, "id": frame["data"]["id"]})
-    };
-
-    state.push_frame(&error);
-
-    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderSubmitted");
-    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
-
-    match next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderRejected")
-    {
-        OrderEventAny::Rejected(r) => {
-            assert_eq!(r.client_order_id, order.client_order_id());
-            assert_eq!(r.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
-        }
-        other => panic!("expected OrderRejected, was {other:?}"),
-    }
-
-    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
-
-    let retry = make_limit_order(
-        "O-RATE-LIMITED-RETRY",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, retry.clone());
-    client
-        .submit_order(submit_command(&retry))
-        .expect("submit retry");
-    await_send_tx_count(&state, baseline + 2).await;
-    assert_eq!(
-        send_tx_info(&state.send_txs().await[baseline + 1])["Nonce"],
-        info["Nonce"],
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
-    // Three creates in flight, as when a burst exceeds the venue's rate limit:
-    // the first two are rate-limited and the third, signed after a rejected
-    // nonce, is refused for its nonce. The rejections arrive out of order and
-    // name their transactions only by request ID. Each rejects its own order,
-    // the invalid nonce refreshes the baseline, and the next order re-signs the
-    // first rejected nonce, since rejected transactions consume none.
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let baseline = state.send_txs().await.len();
-    let mut orders = Vec::new();
-    let mut completions = state.send_tx_completed.subscribe();
-    for i in 0..3 {
-        *state.next_send_tx_ack.lock().await = Some(Value::Null);
-        let order = make_limit_order(
-            &format!("O-IN-FLIGHT-{i}"),
-            OrderSide::Buy,
-            Quantity::from("0.0050"),
-            Price::from("2361.31"),
-            TimeInForce::Gtc,
-            false,
-            false,
-        );
-        cache_order(&cache, order.clone());
-        client.submit_order(submit_command(&order)).expect("submit");
-        // The mock records the request before it consumes the one-shot override.
-        await_send_tx_completions(&mut completions, 1).await;
-        orders.push(order);
-    }
-
-    let frames = state.send_txs().await;
-    let sent = &frames[baseline..baseline + 3];
-    for (i, frame) in sent.iter().enumerate() {
-        assert_eq!(
-            send_tx_info(frame)["Nonce"],
-            json!(TEST_NEXT_NONCE + i as i64)
-        );
-    }
-
-    let first_reason = format!("{RATE_LIMITED} (first request)");
-    let second_reason = format!("{RATE_LIMITED} (second request)");
-
-    for (i, code, message) in [
-        (2, 21104, "invalid nonce"),
-        (1, 23000, second_reason.as_str()),
-        (0, 23000, first_reason.as_str()),
-    ] {
-        state.push_frame(&json!({
-            "error": {"code": code, "message": message},
-            "id": sent[i]["data"]["id"],
-        }));
-    }
-
-    let mut rejected = std::collections::HashMap::new();
-    while rejected.len() < 3 {
-        match next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .expect("expected an order event")
-        {
-            OrderEventAny::Submitted(_) => {}
-            OrderEventAny::Rejected(r) => {
-                rejected.insert(r.client_order_id, r.reason.to_string());
-            }
-            other => panic!("expected OrderSubmitted or OrderRejected, was {other:?}"),
-        }
-    }
-
-    assert_eq!(
-        rejected[&orders[0].client_order_id()],
-        format!("LIGHTER_23000: {first_reason}")
-    );
-    assert_eq!(
-        rejected[&orders[1].client_order_id()],
-        format!("LIGHTER_23000: {second_reason}")
-    );
-    assert_eq!(
-        rejected[&orders[2].client_order_id()],
-        "LIGHTER_21104: invalid nonce"
-    );
-    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
-
-    wait_until_async(
-        || async {
-            client.nonce_ready_connection_epoch.load(Ordering::Acquire)
-                == client.ws_client.connection_epoch()
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let next = make_limit_order(
-        "O-AFTER-REJECTIONS",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, next.clone());
-    client.submit_order(submit_command(&next)).expect("submit");
-    await_send_tx_count(&state, baseline + 4).await;
-    assert_eq!(
-        send_tx_info(&state.send_txs().await[baseline + 3])["Nonce"],
-        json!(TEST_NEXT_NONCE)
-    );
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_cancel_rejection_echoing_request_id_emits_cancel_rejected() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-CANCEL-RATE-LIMITED",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let client_order_id = order.client_order_id();
-    let venue_order_id = VenueOrderId::from("281476929510112");
-    cache_pending_cancel_order(&cache, order, venue_order_id);
-
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    let baseline = state.send_txs().await.len();
-
-    let cmd = CancelOrder::new(
-        trader_id(),
-        Some(client_id()),
-        strategy_id(),
-        eth_perp_id(),
-        client_order_id,
-        Some(venue_order_id),
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-    );
-
-    client.cancel_order(cmd).expect("cancel_order");
-    await_send_tx_count(&state, baseline + 1).await;
-
-    let frame = state.send_txs().await[baseline].clone();
-    assert_eq!(send_tx_type(&frame), 15);
-    let tx_hash = cancel_tx_hash(
-        &send_tx_info(&frame),
-        state.chain_id.load(Ordering::Relaxed),
-    );
-    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
-
-    state.push_frame(&json!({
-        "error": {"code": 23000, "message": RATE_LIMITED},
-        "id": frame["data"]["id"],
-    }));
-
-    match next_order_event(&mut rx, Duration::from_secs(2))
-        .await
-        .expect("expected OrderCancelRejected")
-    {
-        OrderEventAny::CancelRejected(e) => {
-            assert_eq!(e.client_order_id, client_order_id);
-            assert_eq!(e.venue_order_id, Some(venue_order_id));
-            assert_eq!(e.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
-        }
-        other => panic!("expected OrderCancelRejected, was {other:?}"),
-    }
-
-    assert_eq!(client.dispatch.pending_sendtx_len(), 0);
-
-    client.disconnect().await.expect("disconnect");
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_cancel_order_signs_cancel_sendtx() {
-    let (addr, state) = start_server().await;
-    let (mut client, _rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-
-    let order = make_limit_order(
-        "O-CANCEL-1",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let client_order_id = order.client_order_id();
-    cache_order(&cache, order);
-
-    let voi = VenueOrderId::from("281476929510110");
-
-    let cmd = CancelOrder::new(
-        trader_id(),
-        Some(client_id()),
-        strategy_id(),
-        eth_perp_id(),
-        client_order_id,
-        Some(voi),
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-    );
-
-    client.cancel_order(cmd).expect("cancel_order");
-    await_send_tx_count(&state, 1).await;
-
-    let frames = state.send_txs().await;
-    assert_eq!(send_tx_type(&frames[0]), 15); // CancelOrder
-    let info = send_tx_info(&frames[0]);
-    assert_eq!(info["MarketIndex"], TEST_MARKET_INDEX);
-    assert_eq!(info["Index"], 281_476_929_510_110_i64);
-
-    client.disconnect().await.expect("disconnect");
-}
-
 /// Cancels `order` without its venue ID. `ask` is the command's `lighter_cancel_unaccepted` param.
 fn cancel_unaccepted_command(order: &OrderAny, ask: Option<bool>) -> CancelOrder {
     CancelOrder::new(
@@ -5911,7 +3514,10 @@ async fn test_cancel_awaits_acceptance_unless_asked_for_a_post_only_order(
     let config = if maker_key {
         build_maker_config(addr)
     } else {
-        build_config(addr)
+        LighterExecutionClientConfig {
+            guard_early_cancels: true,
+            ..build_config(addr)
+        }
     };
     let (mut client, mut rx, cache) = build_client_with(config);
     client.connect().await.expect("connect");
@@ -7049,6 +4655,6602 @@ async fn test_refused_cancel_before_acceptance_can_be_repeated_by_venue_index() 
     client.disconnect().await.expect("disconnect");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_private_frame_delivers_split_fills_in_match_order() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let order = make_limit_order(
+        "O-SPLIT-MATCH",
+        OrderSide::Buy,
+        Quantity::from("0.2672"),
+        Price::from("2352.73"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).unwrap();
+    let _ = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    await_send_tx_count(&state, 1).await;
+    let id = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let second = http_trade_fixture(19_209_006_903, id);
+    let mut first = http_trade_fixture(19_209_006_902, id);
+    first["transaction_time"] = json!(1_777_941_384_181_525_i64);
+    state.push_frame(&json!({"type":"update/account_all_trades","channel":format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),"trades":{"0":[second,first]}}));
+    let mut ts = Vec::new();
+
+    for _ in 0..2 {
+        let Some(ExecutionEvent::Order(OrderEventAny::Filled(f))) =
+            next_event_matching(&mut rx, Duration::from_secs(2), |e| {
+                matches!(e, ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            })
+            .await
+        else {
+            panic!("missing typed fill")
+        };
+        ts.push(f.ts_event.as_u64());
+    }
+    assert_eq!(ts, [1_777_941_384_181_525_000, 1_777_941_384_181_586_000]);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_order_batches_chunk_disconnect_denies_queued_children() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let orders: Vec<_> = (0..31)
+        .map(|i| {
+            make_limit_order(
+                &format!("O-CHUNK-DISCONNECT-{i}"),
+                OrderSide::Buy,
+                Quantity::from("0.0050"),
+                Price::from("2361.31"),
+                TimeInForce::Gtc,
+                true,
+                false,
+            )
+        })
+        .collect();
+
+    for order in &orders {
+        cache_order(&cache, order.clone());
+    }
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(submit_order_list_command(&orders, "OL-CHUNK-DISCONNECT"))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+    client.disconnect().await.unwrap();
+    assert_order_batches(&state.send_txs().await, &[15], 14, TEST_NEXT_NONCE);
+
+    for order in &orders[..15] {
+        let event = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let OrderEventAny::Submitted(e) = event else {
+            panic!("expected Submitted, was {event:?}");
+        };
+
+        assert_eq!(e.client_order_id, order.client_order_id());
+    }
+
+    // Children not yet signed when the session stops are denied, never dropped
+    for order in &orders[15..] {
+        let event = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let OrderEventAny::Denied(e) = event else {
+            panic!("expected Denied, was {event:?}");
+        };
+
+        assert_eq!(e.client_order_id, order.client_order_id());
+        assert!(e.reason.contains("session stopped"), "{}", e.reason);
+    }
+
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(250))
+            .await
+            .is_none()
+    );
+    assert_eq!(state.send_txs().await.len(), 1);
+}
+
+#[rstest]
+#[case::scheduled(true, false)]
+#[case::immediate(false, false)]
+#[case::executed_with_application_error(true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_account_cancel_receipt_settles_unanswered_create(
+    #[case] scheduled: bool,
+    #[case] application_error: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+    await_tx_calls(&state, 3).await;
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&cloid, index, nonce)
+    );
+
+    if application_error {
+        state.tx_responses_by_nonce.lock().await.insert(
+            nonce,
+            json!({
+                "type": LighterTxType::CancelAllOrders as u8,
+                "status": 2,
+                "event_info": r#"{"ae":"rejected schedule"}"#,
+            }),
+        );
+    }
+
+    let result = if scheduled {
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        context.refresh_scheduled_cancel(420, "reconnect").await
+    } else {
+        client.cancel_all_orders_account().await.map(|_| ())
+    };
+
+    if application_error {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .ends_with("failed: rejected schedule")
+        );
+    } else {
+        result.unwrap();
+    }
+
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 2);
+    let info = send_tx_info(&frames[1]);
+    let kind = send_tx_type(&frames[1]);
+    assert_eq!(kind, LighterTxType::CancelAllOrders as u8);
+    assert_eq!(info["Nonce"], nonce);
+    assert_eq!(info["TimeInForce"], u8::from(scheduled));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event))
+            if event.client_order_id == cloid
+                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+    ));
+    assert!(
+        !client
+            .dispatch
+            .create_submission_is_pending(&cloid, index, nonce)
+    );
+    client.disconnect().await.unwrap();
+}
+
+const MAKER_API_KEY_INDEX: u8 = 6;
+
+const MAKER_PRIVATE_KEY_HEX: &str =
+    "1c9f1074d35e9cbbde0e3abe5f0b5c84d5b9e3cc9c27ed50aae8d3f2e4b9c2f1f9e4b5d6c7f8a002";
+
+const MAKER_NEXT_NONCE: i64 = 50_000;
+
+const BTC_MARKET_INDEX: i64 = 1;
+
+fn build_maker_config(addr: SocketAddr) -> LighterExecutionClientConfig {
+    LighterExecutionClientConfig {
+        maker_api_key_index: Some(MAKER_API_KEY_INDEX),
+        maker_private_key: Some(MAKER_PRIVATE_KEY_HEX.into()),
+        ..build_config(addr)
+    }
+}
+
+async fn start_maker_server() -> (SocketAddr, Arc<TestServerState>) {
+    let (addr, state) = start_server().await;
+    state
+        .next_nonce_by_key
+        .lock()
+        .await
+        .insert(MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE);
+    (addr, state)
+}
+
+/// Each transaction of a `sendTx` or `sendTxBatch` frame as `(type, api key index, nonce)`.
+fn frame_transactions(frame: &Value) -> Vec<(u8, u8, i64)> {
+    let transactions: Vec<(u8, Value)> = if frame["type"] == "jsonapi/sendtxbatch" {
+        let types: Vec<u8> =
+            serde_json::from_str(frame["data"]["tx_types"].as_str().unwrap()).unwrap();
+        types.into_iter().zip(batch_tx_infos(frame)).collect()
+    } else {
+        vec![(send_tx_type(frame), send_tx_info(frame))]
+    };
+
+    transactions
+        .into_iter()
+        .map(|(kind, info)| {
+            (
+                kind,
+                u8::try_from(info["ApiKeyIndex"].as_u64().unwrap()).unwrap(),
+                info["Nonce"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn signed_transactions(state: &TestServerState) -> Vec<Vec<(u8, u8, i64)>> {
+    state
+        .send_txs()
+        .await
+        .iter()
+        .map(frame_transactions)
+        .collect()
+}
+
+fn register_btc_perp(client: &LighterExecutionClient, cache: &Rc<RefCell<Cache>>) -> InstrumentId {
+    let instrument_id = client.registry.insert(
+        BTC_MARKET_INDEX,
+        "BTC",
+        crate::common::enums::LighterProductType::Perp,
+    );
+    let instrument = InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(instrument_id)
+            .raw_symbol(Symbol::new("BTC-PERP"))
+            .base_currency(Currency::from("BTC"))
+            .quote_currency(Currency::from("USDC"))
+            .settlement_currency(Currency::from("USDC"))
+            .is_inverse(false)
+            .price_precision(1)
+            .size_precision(5)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.00001"))
+            .min_notional(Money::from("10.000000 USDC"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap(),
+    );
+    cache
+        .borrow_mut()
+        .add_instrument(instrument)
+        .expect("add BTC instrument");
+    instrument_id
+}
+
+fn make_quote(id: &str, instrument_id: InstrumentId, side: OrderSide, price: &str) -> OrderAny {
+    let quantity = if instrument_id == eth_perp_id() {
+        "0.0050"
+    } else {
+        "0.00100"
+    };
+
+    OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(trader_id())
+        .strategy_id(strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from(id))
+        .side(side)
+        .quantity(Quantity::from(quantity))
+        .price(Price::from(price))
+        .time_in_force(TimeInForce::Gtc)
+        .post_only(true)
+        .build()
+}
+
+fn make_take(id: &str) -> OrderAny {
+    make_limit_order(
+        id,
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    )
+}
+
+fn pack_list_command(orders: &[OrderAny], pack: &str, cancels: usize) -> SubmitOrderList {
+    let mut command = submit_order_list_command(orders, &format!("OL-{pack}"));
+    command.params = Some(
+        serde_json::from_value(json!({
+            "lighter_pack": pack,
+            "lighter_pack_cancels": cancels,
+        }))
+        .unwrap(),
+    );
+    command
+}
+
+fn cancel_command_for(
+    order: &OrderAny,
+    venue_order_id: VenueOrderId,
+    pack: Option<&str>,
+) -> CancelOrder {
+    CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        Some(venue_order_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        pack.map(|pack| serde_json::from_value(json!({"lighter_pack": pack})).unwrap()),
+        None,
+    )
+}
+
+/// Caches a working quote with its venue order ID and returns the order.
+fn cache_working_quote(
+    cache: &Rc<RefCell<Cache>>,
+    id: &str,
+    instrument_id: InstrumentId,
+    venue_order_id: &str,
+) -> (OrderAny, VenueOrderId) {
+    let order = make_quote(
+        id,
+        instrument_id,
+        OrderSide::Buy,
+        if instrument_id == eth_perp_id() {
+            "2300.00"
+        } else {
+            "90000.0"
+        },
+    );
+    let venue_order_id = VenueOrderId::from(venue_order_id);
+    cache_accepted_order(cache, order.clone(), venue_order_id);
+    (order, venue_order_id)
+}
+
+/// Stops a held pack's deadline from releasing it, so a test controls the release.
+fn disarm_pack_deadline(client: &LighterExecutionClient) {
+    client
+        .packs
+        .held
+        .lock()
+        .as_mut()
+        .expect("pack is held")
+        .generation = u64::MAX;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_maker_key_signs_post_only_creates_cancels_and_modifies(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.expect("connect");
+    // The main key is read again after the startup integrator approval
+    assert_eq!(
+        *state.next_nonce_queries.lock().await,
+        [TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX, TEST_API_KEY_INDEX]
+    );
+
+    let take = make_take("O-TAKE");
+    let rest = make_limit_order(
+        "O-REST",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+
+    for (sent, order) in [take, rest, quote].iter().enumerate() {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(order)).unwrap();
+        await_send_tx_count(&state, sent + 1).await;
+    }
+
+    let (modified, modified_venue_id) =
+        cache_working_quote(&cache, "O-MODIFIED", eth_perp_id(), "281476929510110");
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            modified.client_order_id(),
+            Some(modified_venue_id),
+            None,
+            Some(Price::from("2310.00")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 4).await;
+
+    let (canceled, canceled_venue_id) =
+        cache_working_quote(&cache, "O-CANCELED", eth_perp_id(), "281476929510111");
+    client
+        .cancel_order(cancel_command_for(&canceled, canceled_venue_id, None))
+        .unwrap();
+    await_send_tx_count(&state, 5).await;
+
+    client.cancel_all_orders_account().await.unwrap();
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (17, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
+            (16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 2),
+        ]
+    );
+    let maker = if separate_maker_ws { 2 } else { 1 };
+    assert_eq!(*state.connection_count.lock().await, maker);
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        [1, 1, maker, maker, maker, 1]
+    );
+    assert!(
+        state
+            .subscription_connections
+            .lock()
+            .await
+            .iter()
+            .all(|id| *id == 1)
+    );
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(3),
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_without_maker_key_main_key_signs_maker_transactions() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    assert_eq!(
+        *state.next_nonce_queries.lock().await,
+        [TEST_API_KEY_INDEX, TEST_API_KEY_INDEX]
+    );
+
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let (canceled, venue_order_id) =
+        cache_working_quote(&cache, "O-CANCELED", eth_perp_id(), "281476929510111");
+    client
+        .cancel_order(cancel_command_for(&canceled, venue_order_id, None))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+            (15, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::missing_slot(json!([]), "missing the configured account and slot")]
+#[case::registered(json!(null), "")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_verifies_maker_ecdsa_key(#[case] keys: Value, #[case] error: &str) {
+    let (addr, state) = start_maker_server().await;
+    let vector: Value = serde_json::from_str(crate::signing::fixtures::ECDSA_ORACLE_JSON).unwrap();
+    let registered = json!([{
+        "account_index": TEST_ACCOUNT_INDEX,
+        "api_key_index": MAKER_API_KEY_INDEX,
+        "key_type": 1,
+        "public_key": vector["address"],
+    }]);
+    let keys = if keys.is_null() { registered } else { keys };
+    *state.api_keys.lock().await = serde_json::from_value(keys).unwrap();
+
+    let mut config = build_maker_config(addr);
+    config.maker_private_key = Some(crate::signing::fixtures::SYNTHETIC_ECDSA_SECRET.into());
+    let (mut client, _rx, _cache) = build_client_with(config);
+
+    let result = client.connect().await;
+
+    assert_eq!(
+        *state.api_key_queries.lock().await,
+        [std::collections::HashMap::from([
+            ("account_index".to_owned(), TEST_ACCOUNT_INDEX.to_string()),
+            ("api_key_index".to_owned(), MAKER_API_KEY_INDEX.to_string()),
+        ])]
+    );
+
+    if error.is_empty() {
+        result.unwrap();
+        client.disconnect().await.unwrap();
+    } else {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("failed to verify the Lighter maker API key"),
+            "{message}"
+        );
+        assert!(message.contains(error), "{message}");
+        assert!(state.next_nonce_queries.lock().await.is_empty());
+        assert_eq!(*state.connection_count.lock().await, 0);
+    }
+}
+
+#[rstest]
+#[case::maker_key(true)]
+#[case::main_key_only(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_order_list_needing_both_keys_is_denied(#[case] maker_key: bool) {
+    let (addr, state) = start_maker_server().await;
+    let config = if maker_key {
+        build_maker_config(addr)
+    } else {
+        build_config(addr)
+    };
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    let rest = make_limit_order(
+        "O-REST",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let orders = [quote, rest];
+    for order in &orders {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(submit_order_list_command(&orders, "OL-BOTH-KEYS"))
+        .unwrap();
+
+    if maker_key {
+        for order in &orders {
+            assert!(matches!(
+                next_order_event(&mut rx, Duration::from_secs(2)).await,
+                Some(OrderEventAny::Denied(event))
+                    if event.client_order_id == order.client_order_id()
+                        && event.reason.starts_with("VALIDATION_FAILED:")
+                        && event.reason.contains("must not mix post-only orders"),
+            ));
+        }
+        assert!(state.send_txs().await.is_empty());
+    } else {
+        // Without a maker key one key signs the whole list, as before
+        await_send_tx_count(&state, 1).await;
+        assert_eq!(
+            signed_transactions(&state).await,
+            [vec![
+                (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+                (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
+            ]]
+        );
+    }
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_maker_socket_cancels_but_never_quotes_across_main_outage() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws: true,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.unwrap();
+    let old_epoch = client.ws_client.connection_epoch();
+    let admitted = client.ws_client.account_session(old_epoch);
+    let (old, venue) = cache_working_quote(&cache, "O-CANCEL", eth_perp_id(), "281476929510111");
+    let (modified, other) =
+        cache_working_quote(&cache, "O-MODIFY", eth_perp_id(), "281476929510112");
+    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, held.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&held), "P-MAIN", 1))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    let gate = state.upgrade_gate.lock().await;
+    state.close_after_next_frame.store(true, Ordering::Release);
+    client
+        .schedule_cancel(Some(client.clock.get_time_ms() + 600_000))
+        .await
+        .unwrap();
+    wait_until_async(
+        || async { !client.ws_client.is_active() },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(client.maker_socket().unwrap().is_active());
+    client
+        .cancel_order(cancel_command_for(&old, venue, Some("P-MAIN")))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
+    );
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == held.client_order_id())
+    );
+    let quote = make_quote("O-BLACKOUT", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == quote.client_order_id())
+    );
+    client
+        .modify_order(modify_command(modified.client_order_id(), other, "2310.00"))
+        .unwrap();
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::ModifyDenied(e)) if e.client_order_id == modified.client_order_id())
+    );
+    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
+    state
+        .auto_emit_account_subscribed_frames
+        .store(false, Ordering::Release);
+    drop(gate);
+    wait_until_async(
+        || async {
+            let epoch = client.ws_client.connection_epoch();
+            epoch > old_epoch
+                && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    let context = || client.order_dispatch_context(client.credential.as_ref().unwrap(), true);
+    assert!(context().is_err());
+
+    for name in [
+        "account_all_orders",
+        "account_all_trades",
+        "account_all_positions",
+        "account_all_assets",
+        "user_stats",
+    ] {
+        state.push_frame(
+            &account_subscribed_frame(&format!("{name}:{TEST_ACCOUNT_INDEX}")).unwrap(),
+        );
+    }
+    wait_until_async(
+        || async { client.dispatch.account_streams_ready.all_ready() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let now = client.clock.get_time_ns();
+    let position = PositionStatusReport::new(
+        account_id(),
+        eth_perp_id(),
+        PositionSide::Long,
+        Quantity::from("0.0020"),
+        now,
+        now,
+        None,
+        None,
+        Some(Decimal::from(2352)),
+    );
+    client
+        .dispatch
+        .replace_position_snapshot(&[position], &[], &[], None);
+    assert!(matches!(context(), Err(e) if e.to_string().contains("position reconciliation")));
+    client
+        .dispatch
+        .replace_position_snapshot(&[], &[], &[0], None);
+    assert!(context().is_err());
+    client
+        .dispatch
+        .replace_position_snapshot(&[], &[], &[], None);
+    context().unwrap();
+
+    // A queued command from the original generation is stale even now.
+    let maker = client.maker_socket().unwrap();
+    let result = maker
+        .send_tx_on_connection(
+            LighterTxType::CreateOrder as u8,
+            serde_json::value::to_raw_value(&json!({})).unwrap(),
+            None,
+            maker.connection_epoch(),
+            Some(admitted),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::websocket::LighterWsError::Transport(
+            SendError::ConnectionChanged
+        ))
+    ));
+    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_separate_socket_reconnect_refreshes_only_its_key(
+    #[values(false, true)] maker_lost: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws: true,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.unwrap();
+    let maker = client.maker_key.as_ref().unwrap();
+    let main_epoch = client.ws_client.connection_epoch();
+    let maker_epoch = client.maker_socket().unwrap().connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+    let lost = if maker_lost {
+        make_quote("O-LOST", eth_perp_id(), OrderSide::Buy, "2350.00")
+    } else {
+        make_take("O-LOST")
+    };
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, lost.clone());
+    client.submit_order(submit_command(&lost)).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let (changed, previous, ready, key) = if maker_lost {
+        (
+            client.maker_socket().unwrap(),
+            maker_epoch,
+            &maker.nonce_ready_connection_epoch,
+            MAKER_API_KEY_INDEX,
+        )
+    } else {
+        (
+            &client.ws_client,
+            main_epoch,
+            &client.nonce_ready_connection_epoch,
+            TEST_API_KEY_INDEX,
+        )
+    };
+    wait_until_async(
+        || async {
+            let epoch = changed.connection_epoch();
+            epoch > previous && ready.load(Ordering::Acquire) == epoch
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(state.next_nonce_queries.lock().await[queries..], [key]);
+    if maker_lost {
+        assert_eq!(client.ws_client.connection_epoch(), main_epoch);
+    } else {
+        assert_eq!(
+            client.maker_socket().unwrap().connection_epoch(),
+            maker_epoch
+        );
+    }
+    assert_eq!(state.send_txs().await.len(), 1);
+
+    if !maker_lost {
+        // A fresh nonce is insufficient while the missing IOC can still change inventory.
+        wait_until_async(
+            || async { client.dispatch.account_streams_ready.all_ready() },
+            Duration::from_secs(5),
+        )
+        .await;
+        let blocked = make_quote("O-RECOVERING", eth_perp_id(), OrderSide::Buy, "2350.00");
+        cache_order(&cache, blocked.clone());
+        client.submit_order(submit_command(&blocked)).unwrap();
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&submitted, OrderEventAny::Submitted(e) if e.client_order_id == lost.client_order_id())
+        );
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        assert!(
+            matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Denied(e)) if e.client_order_id == blocked.client_order_id())
+        );
+        apply_next_ioc_create(&state, 1, "281476929518888").await;
+
+        for _ in 0..2 {
+            let event = next_order_event(&mut rx, Duration::from_secs(2))
+                .await
+                .unwrap();
+            cache.borrow_mut().update_order(&event).unwrap();
+        }
+        assert!(
+            cache
+                .borrow()
+                .order(&lost.client_order_id())
+                .unwrap()
+                .is_closed()
+        );
+    }
+
+    let quote = make_quote("O-NEXT-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    let take = make_take("O-NEXT-TAKE");
+    for (sent, order) in [quote, take].iter().enumerate() {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(order)).unwrap();
+        await_send_tx_count(&state, sent + 2).await;
+    }
+    assert_eq!(
+        signed_transactions(&state).await.concat()[1..],
+        [
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+        ]
+    );
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        if maker_lost { [2, 3, 1] } else { [1, 2, 3] }
+    );
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_reuses_each_key_nonce_lost_on_closed_connection() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let first_epoch = client.ws_client.connection_epoch();
+
+    // Neither create is answered before the connection closes
+    let lost_quote = make_quote("O-LOST-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    cache_order(&cache, lost_quote.clone());
+    client.submit_order(submit_command(&lost_quote)).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let lost_take = make_take("O-LOST-TAKE");
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, lost_take.clone());
+    client.submit_order(submit_command(&lost_take)).unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    let maker = client.maker_key.clone().unwrap();
+    wait_until_async(
+        || {
+            let client = &client;
+            let maker = &maker;
+            async move {
+                let epoch = client.ws_client.connection_epoch();
+                epoch > first_epoch
+                    && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        state.next_nonce_queries.lock().await[3..]
+            .iter()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from_iter([TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX])
+    );
+
+    // Transactions written to the closed connection hold no nonce on either key
+    let next_quote = make_quote("O-NEXT-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, next_quote.clone());
+    client.submit_order(submit_command(&next_quote)).unwrap();
+    await_send_tx_count(&state, 3).await;
+
+    let next_take = make_take("O-NEXT-TAKE");
+    cache_order(&cache, next_take.clone());
+    client.submit_order(submit_command(&next_take)).unwrap();
+    await_send_tx_count(&state, 4).await;
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+        ]
+    );
+
+    for order in [&lost_quote, &lost_take, &next_quote, &next_take] {
+        assert!(
+            next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Submitted(submitted))
+                    if submitted.client_order_id == order.client_order_id()
+            ))
+            .await
+            .is_some()
+        );
+    }
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_maker_key_nonce_recovery_does_not_block_main_key(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.expect("connect");
+    let epoch = client.ws_client.connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+
+    *state.next_nonce_held_key.lock().await = Some(MAKER_API_KEY_INDEX);
+    *state.next_send_tx_ack.lock().await =
+        Some(json!({"type":"jsonapi/sendtx","code":21104,"message":"invalid nonce"}));
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == quote.client_order_id(),
+    ));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event)) if event.client_order_id == quote.client_order_id(),
+    ));
+
+    // The rejection resyncs only the key that signed it
+    wait_until_async(
+        || async { state.next_nonce_queries.lock().await.len() > queries },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        state.next_nonce_queries.lock().await[queries..],
+        [MAKER_API_KEY_INDEX]
+    );
+    let maker = client.maker_key.clone().unwrap();
+    assert_eq!(
+        maker.nonce_ready_connection_epoch.load(Ordering::Acquire),
+        NONCE_CONNECTION_EPOCH_UNAVAILABLE
+    );
+    assert_eq!(
+        client.nonce_ready_connection_epoch.load(Ordering::Acquire),
+        epoch
+    );
+
+    // The main key keeps signing while the maker key recovers
+    let take = make_take("O-TAKE");
+    cache_order(&cache, take.clone());
+    client.submit_order(submit_command(&take)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == take.client_order_id(),
+    ));
+    await_send_tx_count(&state, 2).await;
+
+    let refused = make_quote("O-QUOTE-REFUSED", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, refused.clone());
+    client.submit_order(submit_command(&refused)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(event))
+            if event.client_order_id == refused.client_order_id()
+                && event.reason.contains("nonce refresh is pending"),
+    ));
+
+    *state.next_nonce_held_key.lock().await = None;
+    state.next_nonce_release.notify_waiters();
+    wait_until_async(
+        || async { maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let next = make_quote("O-QUOTE-NEXT", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, next.clone());
+    client.submit_order(submit_command(&next)).unwrap();
+    await_send_tx_count(&state, 3).await;
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_maker_key_gate_blocks_only_its_own_signing() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let maker = client.maker_key.clone().unwrap();
+
+    for (maker_blocked, sent) in [(true, 1), (false, 2)] {
+        let gate = if maker_blocked {
+            Arc::clone(&maker.nonce_submission_gate)
+        } else {
+            Arc::clone(&client.nonce_submission_gate)
+        };
+        let _refresh = gate.write().await;
+
+        let suffix = if maker_blocked { "MAKER" } else { "MAIN" };
+        let quote = make_quote(
+            &format!("O-QUOTE-{suffix}"),
+            eth_perp_id(),
+            OrderSide::Buy,
+            "2350.00",
+        );
+        let take = make_take(&format!("O-TAKE-{suffix}"));
+        for order in [&quote, &take] {
+            cache_order(&cache, order.clone());
+            client.submit_order(submit_command(order)).unwrap();
+        }
+
+        let (allowed, refused) = if maker_blocked {
+            (&take, &quote)
+        } else {
+            (&quote, &take)
+        };
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            events.push(
+                next_order_event(&mut rx, Duration::from_secs(2))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            OrderEventAny::Submitted(e) if e.client_order_id == allowed.client_order_id()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            OrderEventAny::Denied(e)
+                if e.client_order_id == refused.client_order_id()
+                    && e.reason.contains("nonce refresh is in progress")
+        )));
+        await_send_tx_count(&state, sent).await;
+    }
+
+    assert_eq!(
+        signed_transactions(&state).await.concat(),
+        [
+            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_sends_cancels_then_creates_of_several_markets_as_one_request(
+    #[values(false, true)] separate_maker_ws: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
+    let mut config = build_maker_config(addr);
+    config.separate_maker_ws = separate_maker_ws;
+    config.tx_activity = Some(activity.clone());
+    config.sendtx_quota_per_min = Some(10);
+    config.cancel_quota_per_min = Some(10);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+    let _ = activity.take();
+
+    let (old_eth, old_eth_venue) =
+        cache_working_quote(&cache, "O-OLD-ETH", eth_perp_id(), "281476929510201");
+    let (old_btc, old_btc_venue) = cache_working_quote(&cache, "O-OLD-BTC", btc, "281476929510202");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+
+    client
+        .submit_order_list(pack_list_command(
+            &[new_eth.clone(), new_btc.clone()],
+            "P-1",
+            2,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old_eth, old_eth_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+    assert!(state.send_txs().await.is_empty());
+
+    client
+        .cancel_order(cancel_command_for(&old_btc, old_btc_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().complete, 1);
+    await_send_tx_count(&state, 1).await;
+
+    assert_eq!(
+        *state.tx_connections.lock().await,
+        [if separate_maker_ws { 2 } else { 1 }]
+    );
+    let frames = state.send_txs().await;
+    assert_eq!(
+        frame_transactions(&frames[0]),
+        [
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 3),
+        ]
+    );
+    let infos = batch_tx_infos(&frames[0]);
+    assert_eq!(
+        infos
+            .iter()
+            .map(|info| info["MarketIndex"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX
+        ]
+    );
+    assert_eq!(infos[0]["Index"], 281_476_929_510_201_i64);
+    assert_eq!(infos[1]["Index"], 281_476_929_510_202_i64);
+
+    for order in [&new_eth, &new_btc] {
+        assert!(matches!(
+            next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Submitted(event)) if event.client_order_id == order.client_order_id(),
+        ));
+    }
+
+    client.disconnect().await.unwrap();
+    let counts = activity.take();
+    assert_eq!(
+        (counts.ordinary, counts.cancels, counts.transactions),
+        (1, 0, 4)
+    );
+}
+
+#[rstest]
+#[case::over_one_batch(14, 2, true, "exceeds 15 transactions")]
+#[case::taker_order(1, 0, false, "orders must be post-only")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_invalid_pack_denies_its_list(
+    #[case] count: usize,
+    #[case] cancels: usize,
+    #[case] post_only: bool,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let orders: Vec<_> = (0..count)
+        .map(|index| {
+            let id = format!("O-PACK-{index}");
+            if post_only {
+                make_quote(&id, eth_perp_id(), OrderSide::Buy, "2300.00")
+            } else {
+                make_take(&id)
+            }
+        })
+        .collect();
+
+    for order in &orders {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_list_command(&orders, "P-INVALID", cancels))
+        .unwrap();
+
+    for order in &orders {
+        assert!(matches!(
+            next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Denied(event))
+                if event.client_order_id == order.client_order_id()
+                    && event.reason.starts_with("VALIDATION_FAILED:")
+                    && event.reason.contains(reason),
+        ));
+    }
+    assert!(client.packs.held.lock().is_none());
+    assert!(state.send_txs().await.is_empty());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_cancel_before_its_list_goes_alone_and_list_is_not_held() {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    config.sendtx_quota_per_min = Some(1);
+    config.cancel_quota_per_min = Some(1);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    let send_bucket =
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
+            .expect("free send request");
+
+    // A list denied or delayed by the RiskEngine has not reached the client: its cancel goes
+    // alone at once, as a plain cancel in the cancel bucket, with the send bucket full
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510301");
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-LATE")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 1).await;
+    assert_eq!(send_tx_type(&state.send_txs().await[0]), 15);
+    assert!(
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, true).is_none()
+    );
+    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
+    drop(send_bucket);
+
+    // When the list arrives after its cancels went, it is sent at once
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-LATE", 1))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 2).await;
+
+    assert_eq!(
+        signed_transactions(&state).await,
+        [
+            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
+        ]
+    );
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == new.client_order_id(),
+    ));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_other_command_releases_held_pack() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510401");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-SHORT", 2))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+
+    // A query sends no transaction and leaves the pack held
+    client
+        .query_order(QueryOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            old.client_order_id(),
+            Some(old_venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+
+    let take = make_take("O-TAKE");
+    cache_order(&cache, take.clone());
+    client.submit_order(submit_command(&take)).unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().command, 1);
+    await_send_tx_count(&state, 2).await;
+
+    let mut signed = signed_transactions(&state).await;
+    signed.sort();
+    assert_eq!(
+        signed,
+        [
+            vec![(14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)],
+            vec![
+                (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+                (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            ],
+        ]
+    );
+
+    // The pack and the order are sent by separate tasks, in either order
+    let mut unsubmitted = AHashSet::from_iter([new.client_order_id(), take.client_order_id()]);
+    while !unsubmitted.is_empty() {
+        let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Submitted(_)))
+        })
+        .await;
+        let Some(ExecutionEvent::Order(OrderEventAny::Submitted(submitted))) = event else {
+            panic!("missing OrderSubmitted for {unsubmitted:?}");
+        };
+        unsubmitted.remove(&submitted.client_order_id);
+    }
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_short_of_declared_cancels_is_released_by_its_deadline() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510501");
+    let (late, late_venue) =
+        cache_working_quote(&cache, "O-LATE", eth_perp_id(), "281476929510502");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-SHORT", 2))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
+        .unwrap();
+
+    await_send_tx_count(&state, 1).await;
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().deadline, 1);
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+
+    // A cancel of the released pack goes alone
+    client
+        .cancel_order(cancel_command_for(&late, late_venue, Some("P-SHORT")))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_without_send_capacity_denies_creates_and_still_cancels() {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    config.sendtx_quota_per_min = Some(1);
+    config.cancel_quota_per_min = Some(1);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    let _send_bucket =
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
+            .expect("free send request");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510601");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-FULL", 1))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-FULL")))
+        .unwrap();
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(event))
+            if event.client_order_id == new.client_order_id()
+                && event.reason.contains("LIGHTER_TX_CAPACITY"),
+    ));
+    await_send_tx_count(&state, 1).await;
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_held_pack_is_denied_when_session_stops() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510701");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-STOP", 2))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    let cancel = cancel_command_for(&old, old_venue, Some("P-STOP"));
+    let command_id = cancel.command_id;
+    client.cancel_order(cancel).unwrap();
+
+    client.stop().unwrap();
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::CancelDenied(event))
+            if event.client_order_id == old.client_order_id()
+                && event.causation_id == Some(command_id)
+                && event.reason.contains("session stopped"),
+    ));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(event))
+            if event.client_order_id == new.client_order_id()
+                && event.reason.contains("session stopped"),
+    ));
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().stopped, 1);
+    assert!(state.send_txs().await.is_empty());
+    client.disconnect().await.unwrap();
+}
+
+fn pack_lists_command(
+    orders: &[OrderAny],
+    pack: &str,
+    list: usize,
+    lists: usize,
+    cancels: usize,
+) -> SubmitOrderList {
+    let mut command = submit_order_list_command(orders, &format!("OL-{pack}-{list}"));
+    command.params = Some(
+        serde_json::from_value(json!({
+            "lighter_pack": pack,
+            "lighter_pack_lists": lists,
+            "lighter_pack_cancels": cancels,
+        }))
+        .unwrap(),
+    );
+    command
+}
+
+/// Waits for one event per order matching `event_for`, in any order.
+async fn await_order_events<F>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    orders: &[&OrderAny],
+    mut event_for: F,
+) where
+    F: FnMut(&OrderEventAny) -> Option<ClientOrderId>,
+{
+    let mut waiting: AHashSet<_> = orders.iter().map(|order| order.client_order_id()).collect();
+    while !waiting.is_empty() {
+        let event = next_event_matching(
+            rx,
+            Duration::from_secs(2),
+            |event| matches!(event, ExecutionEvent::Order(order) if event_for(order).is_some()),
+        )
+        .await;
+        let Some(ExecutionEvent::Order(order)) = event else {
+            panic!("missing events for {waiting:?}");
+        };
+        let id = event_for(&order).unwrap();
+        assert!(waiting.remove(&id), "unexpected event for {id}");
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_of_several_lists_sends_cancels_then_creates_as_one_request() {
+    let (addr, state) = start_maker_server().await;
+    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
+    let mut config = build_maker_config(addr);
+    config.tx_activity = Some(activity.clone());
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+    let _ = activity.take();
+
+    let (old_eth, old_eth_venue) =
+        cache_working_quote(&cache, "O-OLD-ETH", eth_perp_id(), "281476929511601");
+    let (old_btc, old_btc_venue) = cache_working_quote(&cache, "O-OLD-BTC", btc, "281476929511602");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc_bid = make_quote("O-NEW-BTC-BID", btc, OrderSide::Buy, "90010.0");
+    let new_btc_ask = make_quote("O-NEW-BTC-ASK", btc, OrderSide::Sell, "90090.0");
+    for order in [&new_eth, &new_btc_bid, &new_btc_ask] {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-1",
+            1,
+            2,
+            2,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            &[new_btc_bid.clone(), new_btc_ask.clone()],
+            "P-1",
+            2,
+            2,
+            2,
+        ))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old_eth, old_eth_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+    assert!(state.send_txs().await.is_empty());
+
+    client
+        .cancel_order(cancel_command_for(&old_btc, old_btc_venue, Some("P-1")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            complete: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 1).await;
+
+    let frames = state.send_txs().await;
+    assert_eq!(
+        frame_transactions(&frames[0]),
+        [
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 3),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 4),
+        ]
+    );
+    assert_eq!(
+        batch_tx_infos(&frames[0])
+            .iter()
+            .map(|info| info["MarketIndex"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+            TEST_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+            BTC_MARKET_INDEX,
+        ]
+    );
+
+    // Every order gets its own events, as in a single list
+    await_order_events(
+        &mut rx,
+        &[&new_eth, &new_btc_bid, &new_btc_ask],
+        |event| match event {
+            OrderEventAny::Submitted(submitted) => Some(submitted.client_order_id),
+            _ => None,
+        },
+    )
+    .await;
+    client.disconnect().await.unwrap();
+    let counts = activity.take();
+    assert_eq!(
+        (counts.ordinary, counts.cancels, counts.transactions),
+        (1, 0, 5)
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_missing_a_list_goes_out_at_its_deadline_and_a_late_list_alone() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511611");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-SHORT",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
+        .unwrap();
+
+    await_send_tx_count(&state, 1).await;
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            deadline: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_btc),
+            "P-SHORT",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 2).await;
+    let late = state.send_txs().await[1].clone();
+    assert_eq!(
+        frame_transactions(&late),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)]
+    );
+    assert_eq!(first_tx_info(&late)["MarketIndex"], BTC_MARKET_INDEX);
+    assert_eq!(client.packs.releases.counts().deadline, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_of_another_pack_releases_the_held_pack_first() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let first = make_quote("O-A-1", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let other = make_quote("O-B-1", eth_perp_id(), OrderSide::Buy, "2302.00");
+    let late = make_quote("O-A-2", eth_perp_id(), OrderSide::Buy, "2303.00");
+    for order in [&first, &other, &late] {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&first),
+            "P-A",
+            1,
+            2,
+            0,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&other),
+            "P-B",
+            1,
+            1,
+            0,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            command: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 2).await;
+
+    // P-A's second list arrives after P-A went out: it goes alone
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&late),
+            "P-A",
+            2,
+            2,
+            0,
+        ))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    await_send_tx_count(&state, 3).await;
+
+    let mut signed = signed_transactions(&state).await;
+    signed.sort();
+    assert_eq!(
+        signed,
+        [
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
+        ]
+    );
+    assert_eq!(client.packs.releases.counts().command, 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::over_one_batch(5, 2, 1, true, false, "exceeds 15 transactions")]
+#[case::different_list_count(1, 3, 1, true, false, "declares 3 lists and 1 cancels")]
+#[case::different_cancel_count(1, 2, 2, true, false, "declares 2 lists and 2 cancels")]
+#[case::not_post_only(1, 2, 1, false, false, "orders must be post-only")]
+#[case::extra_list(1, 2, 1, true, true, "already has its 2 declared lists")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_list_that_cannot_join_is_denied_alone_and_counts_as_arrived(
+    #[case] joiner_orders: usize,
+    #[case] joiner_lists: usize,
+    #[case] joiner_cancels: usize,
+    #[case] joiner_post_only: bool,
+    #[case] second_list_first: bool,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511621");
+    let first = post_only_quotes("O-FIRST", 10);
+    let second = make_quote("O-SECOND", eth_perp_id(), OrderSide::Sell, "2400.00");
+    let joiner = if joiner_post_only {
+        post_only_quotes("O-JOINER", joiner_orders)
+    } else {
+        vec![make_take("O-JOINER-TAKE")]
+    };
+
+    for order in first.iter().chain(&joiner).chain([&second]) {
+        cache_order(&cache, order.clone());
+    }
+
+    client
+        .submit_order_list(pack_lists_command(&first, "P-J", 1, 2, 1))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    if second_list_first {
+        client
+            .submit_order_list(pack_lists_command(
+                std::slice::from_ref(&second),
+                "P-J",
+                2,
+                2,
+                1,
+            ))
+            .unwrap();
+    }
+
+    client
+        .submit_order_list(pack_lists_command(
+            &joiner,
+            "P-J",
+            3,
+            joiner_lists,
+            joiner_cancels,
+        ))
+        .unwrap();
+    await_order_events(
+        &mut rx,
+        &joiner.iter().collect::<Vec<_>>(),
+        |event| match event {
+            OrderEventAny::Denied(denied)
+                if denied.reason.starts_with("VALIDATION_FAILED:")
+                    && denied.reason.contains(reason) =>
+            {
+                Some(denied.client_order_id)
+            }
+            _ => None,
+        },
+    )
+    .await;
+
+    // The pack's other lists are unaffected, and it has all its lists
+    {
+        let held = client.packs.held.lock();
+        let pack = held.as_ref().expect("the pack still waits for its cancel");
+        assert_eq!(pack.lists_received, 2);
+        assert_eq!(pack.creates.len(), 10 + usize::from(second_list_first));
+    }
+
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-J")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            complete: 1,
+            ..Default::default()
+        }
+    );
+    assert!(client.packs.released.lock().is_empty());
+    await_send_tx_count(&state, 1).await;
+
+    let sent = frame_transactions(&state.send_txs().await[0]);
+    assert_eq!(sent.len(), 11 + usize::from(second_list_first));
+    assert_eq!(sent[0], (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE));
+    assert!(sent[1..].iter().all(|(kind, _, _)| *kind == 14));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_list_with_every_order_denied_counts_as_arrived() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511641");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    // No instrument in the cache: the adapter denies the order before signing
+    let unknown = make_quote(
+        "O-UNKNOWN",
+        InstrumentId::from("SOL-PERP.LIGHTER"),
+        OrderSide::Buy,
+        "150.00",
+    );
+    cache_order(&cache, new.clone());
+    cache_order(&cache, unknown.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new),
+            "P-E",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&unknown),
+            "P-E",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+    await_order_events(&mut rx, &[&unknown], |event| match event {
+        OrderEventAny::Denied(denied) => Some(denied.client_order_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        client
+            .packs
+            .held
+            .lock()
+            .as_ref()
+            .expect("the pack waits for its cancel")
+            .lists_received,
+        2
+    );
+
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-E")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().complete, 1);
+    await_send_tx_count(&state, 1).await;
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_cancel_denies_a_withdrawn_packs_late_list() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let late = make_quote("O-LATE", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, held.clone());
+    cache_order(&cache, late.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&held),
+            "P-W",
+            1,
+            2,
+            0,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client.cancel_all_orders_account().await.unwrap();
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&late),
+            "P-W",
+            2,
+            2,
+            0,
+        ))
+        .unwrap();
+
+    await_order_events(&mut rx, &[&held, &late], |event| match event {
+        OrderEventAny::Denied(denied)
+            if denied
+                .reason
+                .contains("Lighter account-wide cancellation withdrew the pack") =>
+        {
+            Some(denied.client_order_id)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(client.packs.held.lock().is_none());
+    assert!(client.packs.released.lock().is_empty());
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_beyond_the_declared_cancels_releases_the_pack_and_goes_alone() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (declared, declared_venue) =
+        cache_working_quote(&cache, "O-DECLARED", eth_perp_id(), "281476929511651");
+    let (extra, extra_venue) =
+        cache_working_quote(&cache, "O-EXTRA", eth_perp_id(), "281476929511652");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new),
+            "P-X",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&declared, declared_venue, Some("P-X")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_some());
+
+    client
+        .cancel_order(cancel_command_for(&extra, extra_venue, Some("P-X")))
+        .unwrap();
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(
+        client.packs.releases.counts(),
+        PackReleaseCounts {
+            command: 1,
+            ..Default::default()
+        }
+    );
+    await_send_tx_count(&state, 2).await;
+
+    // The pack and the lone cancel are sent by separate tasks, in either order
+    let frames = state.send_txs().await;
+    let mut sent: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            let kinds: Vec<_> = frame_transactions(frame)
+                .into_iter()
+                .map(|(kind, key, _)| (kind, key))
+                .collect();
+            (kinds, first_tx_info(frame)["Index"].as_i64().unwrap())
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            (vec![(15, MAKER_API_KEY_INDEX)], 281_476_929_511_652),
+            (
+                vec![(15, MAKER_API_KEY_INDEX), (14, MAKER_API_KEY_INDEX)],
+                281_476_929_511_651
+            ),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_cancel_before_any_of_its_lists_goes_alone_and_so_do_the_lists() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511661");
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-C")))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    for (index, order) in [&new_eth, &new_btc].into_iter().enumerate() {
+        client
+            .submit_order_list(pack_lists_command(
+                std::slice::from_ref(order),
+                "P-C",
+                index + 1,
+                2,
+                1,
+            ))
+            .unwrap();
+        assert!(client.packs.held.lock().is_none());
+        await_send_tx_count(&state, index + 2).await;
+    }
+
+    assert_eq!(
+        signed_transactions(&state).await,
+        [
+            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
+            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
+        ]
+    );
+    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
+    assert!(client.packs.released.lock().is_empty());
+    client.disconnect().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PackDenial {
+    SessionStop,
+    NonceWindow,
+    AccountCancel,
+}
+
+#[rstest]
+#[case::session_stop(PackDenial::SessionStop, "session stopped")]
+#[case::nonce_window(PackDenial::NonceWindow, "LIGHTER_NONCE_WINDOW")]
+#[case::account_cancel(PackDenial::AccountCancel, "account-wide cancellation")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_denials_reach_the_orders_of_every_list(
+    #[case] denial: PackDenial,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let btc = register_btc_perp(&client, &cache);
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511631");
+    if matches!(denial, PackDenial::NonceWindow) {
+        fill_maker_nonce_window(&client, &state, &cache).await;
+    }
+
+    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
+    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
+    cache_order(&cache, new_eth.clone());
+    cache_order(&cache, new_btc.clone());
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_eth),
+            "P-D",
+            1,
+            2,
+            1,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .submit_order_list(pack_lists_command(
+            std::slice::from_ref(&new_btc),
+            "P-D",
+            2,
+            2,
+            1,
+        ))
+        .unwrap();
+
+    match denial {
+        PackDenial::SessionStop => client.stop().unwrap(),
+        // The pack completes; its cancel waits for the window and its creates cannot
+        PackDenial::NonceWindow => client
+            .cancel_order(cancel_command_for(&old, old_venue, Some("P-D")))
+            .unwrap(),
+        PackDenial::AccountCancel => {
+            client.cancel_all_orders_account().await.unwrap();
+        }
+    }
+
+    await_order_events(&mut rx, &[&new_eth, &new_btc], |event| match event {
+        OrderEventAny::Denied(denied) if denied.reason.contains(reason) => {
+            Some(denied.client_order_id)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(client.packs.held.lock().is_none());
+    let creates = signed_transactions(&state)
+        .await
+        .concat()
+        .into_iter()
+        .filter(|(kind, key, _)| *kind == 14 && *key == MAKER_API_KEY_INDEX)
+        .count();
+    // Only the window's sixteen earlier quotes were sent
+    assert_eq!(
+        creates,
+        if matches!(denial, PackDenial::NonceWindow) {
+            16
+        } else {
+            0
+        }
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::untagged(json!({}), None)]
+#[case::list(json!({"lighter_pack": "P", "lighter_pack_cancels": 3}), Some(("P", 3)))]
+#[case::no_cancels(json!({"lighter_pack": "P"}), Some(("P", 0)))]
+fn test_list_pack_tag_reads_params(#[case] params: Value, #[case] expected: Option<(&str, usize)>) {
+    let params: Params = serde_json::from_value(params).unwrap();
+    assert_eq!(
+        list_pack_tag(Some(&params)).unwrap(),
+        expected.map(|(id, cancels)| PackTag {
+            id: id.to_string(),
+            cancels,
+            lists: 1,
+        })
+    );
+}
+
+#[rstest]
+#[case::one(json!({"lighter_pack": "P", "lighter_pack_lists": 1}), 1)]
+#[case::several(json!({"lighter_pack": "P", "lighter_pack_lists": 3, "lighter_pack_cancels": 2}), 3)]
+#[case::fills_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 14, "lighter_pack_cancels": 1}), 14)]
+fn test_list_pack_tag_reads_list_count(#[case] params: Value, #[case] lists: usize) {
+    let params: Params = serde_json::from_value(params).unwrap();
+    assert_eq!(list_pack_tag(Some(&params)).unwrap().unwrap().lists, lists);
+}
+
+#[rstest]
+#[case::empty_id(json!({"lighter_pack": ""}))]
+#[case::numeric_id(json!({"lighter_pack": 7}))]
+#[case::negative_count(json!({"lighter_pack": "P", "lighter_pack_cancels": -1}))]
+#[case::count_without_id(json!({"lighter_pack_cancels": 1}))]
+#[case::zero_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 0}))]
+#[case::fractional_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 1.5}))]
+#[case::lists_without_id(json!({"lighter_pack_lists": 2}))]
+#[case::lists_beyond_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 15, "lighter_pack_cancels": 1}))]
+#[case::lists_without_room(json!({"lighter_pack": "P", "lighter_pack_lists": 2, "lighter_pack_cancels": 15}))]
+fn test_list_pack_tag_rejects_malformed_params(#[case] params: Value) {
+    let params: Params = serde_json::from_value(params).unwrap();
+    assert!(list_pack_tag(Some(&params)).is_err());
+}
+
+#[rstest]
+#[case::same_key(
+    Some(NonceResync::Key(6)),
+    Some(NonceResync::Key(6)),
+    Some(NonceResync::Key(6))
+)]
+#[case::one_side(None, Some(NonceResync::Key(5)), Some(NonceResync::Key(5)))]
+#[case::two_keys(
+    Some(NonceResync::Key(5)),
+    Some(NonceResync::Key(6)),
+    Some(NonceResync::Unattributed)
+)]
+#[case::none(None, None, None)]
+fn test_nonce_resync_merges_keys(
+    #[case] left: Option<NonceResync>,
+    #[case] right: Option<NonceResync>,
+    #[case] expected: Option<NonceResync>,
+) {
+    assert_eq!(NonceResync::merge(left, right), expected);
+}
+
+/// The venue's acknowledgement of a recorded `sendTxBatch` frame.
+fn batch_ack(state: &TestServerState, frame: &Value) -> Value {
+    let chain_id = state.chain_id.load(Ordering::Relaxed);
+    let types: Vec<u8> = serde_json::from_str(frame["data"]["tx_types"].as_str().unwrap()).unwrap();
+    let hashes: Vec<_> = types
+        .into_iter()
+        .zip(batch_tx_infos(frame))
+        .map(|(kind, info)| order_tx_hash(kind, &info, chain_id))
+        .collect();
+    json!({
+        "type": "jsonapi/sendtxbatch",
+        "id": frame["data"]["id"],
+        "code": 200,
+        "tx_hash": hashes,
+    })
+}
+
+async fn await_keys_ready(client: &LighterExecutionClient, after_epoch: u64) -> u64 {
+    let maker = client.maker_key.clone().unwrap();
+    wait_until_async(
+        || {
+            let maker = &maker;
+            async move {
+                let epoch = client.ws_client.connection_epoch();
+                epoch > after_epoch
+                    && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    client.ws_client.connection_epoch()
+}
+
+fn post_only_quotes(prefix: &str, count: usize) -> Vec<OrderAny> {
+    (0..count)
+        .map(|index| {
+            make_quote(
+                &format!("{prefix}-{index}"),
+                eth_perp_id(),
+                OrderSide::Buy,
+                "2300.00",
+            )
+        })
+        .collect()
+}
+
+#[rstest]
+#[case::lost_main_take(false)]
+#[case::lost_maker_quote(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce(
+    #[case] lost_on_maker: bool,
+) {
+    // Both keys read the same venue nonce, so their numbers coincide
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let first_epoch = client.ws_client.connection_epoch();
+    let (lost_key, applied_key) = if lost_on_maker {
+        (MAKER_API_KEY_INDEX, TEST_API_KEY_INDEX)
+    } else {
+        (TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX)
+    };
+
+    // The venue resets the connection before answering the create, and never finds it
+    state.tx_responses.lock().await.extend(std::iter::repeat_n(
+        json!({"code":21500,"message":"transaction not found"}),
+        ACKED_ORDER_PROBE_ATTEMPTS,
+    ));
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let lost = if lost_on_maker {
+        make_quote("O-LOST-QUOTE", eth_perp_id(), OrderSide::Buy, "2300.00")
+    } else {
+        make_take("O-LOST-TAKE")
+    };
+    let lost_id = lost.client_order_id();
+    cache_order(&cache, lost.clone());
+    client.submit_order(submit_command(&lost)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == lost_id,
+    ));
+    await_tx_calls(&state, ACKED_ORDER_PROBE_ATTEMPTS).await;
+    await_keys_ready(&client, first_epoch).await;
+
+    let lost_info = send_tx_info(&state.send_txs().await[0]);
+    let lost_index = lost_info["ClientOrderIndex"].as_i64().unwrap();
+    assert_eq!(lost_info["ApiKeyIndex"], lost_key);
+    assert_eq!(lost_info["Nonce"], TEST_NEXT_NONCE);
+
+    // The other key applies a resting order at the same nonce number
+    let applied = if lost_on_maker {
+        make_limit_order(
+            "O-APPLIED-REST",
+            OrderSide::Sell,
+            Quantity::from("0.0050"),
+            Price::from("2400.00"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        )
+    } else {
+        make_quote("O-APPLIED-QUOTE", eth_perp_id(), OrderSide::Buy, "2361.31")
+    };
+    let applied_id = applied.client_order_id();
+    cache_order(&cache, applied.clone());
+    client.submit_order(submit_command(&applied)).unwrap();
+    await_send_tx_count(&state, 2).await;
+    let applied_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(applied_info["ApiKeyIndex"], applied_key);
+    assert_eq!(applied_info["Nonce"], TEST_NEXT_NONCE);
+    let applied_index = applied_info["ClientOrderIndex"].as_i64().unwrap();
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [account_all_orders_open_entry(
+            applied_index,
+            "281476929510901",
+            &applied_index.to_string(),
+            TEST_NEXT_NONCE,
+        )]},
+    }));
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
+                if accepted.client_order_id == applied_id
+        ))
+        .await
+        .is_some()
+    );
+
+    // The settlement check runs every second; nothing proves the lost create was not applied
+    let rejected = next_event_matching(
+        &mut rx,
+        Duration::from_secs(3),
+        |event| matches!(event, ExecutionEvent::Order(order) if order.client_order_id() == lost_id),
+    )
+    .await;
+    assert!(rejected.is_none(), "was {rejected:?}");
+    assert!(
+        client
+            .dispatch
+            .create_submission_is_pending(&lost_id, lost_index, TEST_NEXT_NONCE)
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_second_pack_in_one_round_trip_denies_creates_and_waits_cancels() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let queries = state.next_nonce_queries.lock().await.len();
+
+    let (old_a, old_a_venue) =
+        cache_working_quote(&cache, "O-OLD-A", eth_perp_id(), "281476929511001");
+    let (old_b, old_b_venue) =
+        cache_working_quote(&cache, "O-OLD-B", eth_perp_id(), "281476929511002");
+
+    // The first pack of 15 is not answered yet
+    let first = post_only_quotes("O-FIRST", 15);
+    for order in &first {
+        cache_order(&cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(pack_list_command(&first, "P-FIRST", 0))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    // The second pack finds one free nonce, which its first cancel takes
+    let second = post_only_quotes("O-SECOND", 13);
+    for order in &second {
+        cache_order(&cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(pack_list_command(&second, "P-SECOND", 2))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old_a, old_a_venue, Some("P-SECOND")))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old_b, old_b_venue, Some("P-SECOND")))
+        .unwrap();
+
+    // Its creates are denied at once, never sent later at an old price
+    let mut denied = AHashSet::new();
+    while denied.len() < second.len() {
+        let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Denied(_)))
+        })
+        .await;
+        let Some(ExecutionEvent::Order(OrderEventAny::Denied(event))) = event else {
+            panic!("missing OrderDenied, have {denied:?}");
+        };
+        assert!(
+            event.reason.contains("LIGHTER_NONCE_WINDOW"),
+            "{}",
+            event.reason
+        );
+        denied.insert(event.client_order_id);
+    }
+    assert_eq!(
+        denied,
+        second
+            .iter()
+            .map(OrderAny::client_order_id)
+            .collect::<AHashSet<_>>()
+    );
+
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 15)]
+    );
+
+    // The second cancel waits for an acknowledgement, without a venue resync
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state.send_txs().await.len(), 2);
+    let cancel_frame = state.send_txs().await[1].clone();
+    state.push_frame(&batch_ack(&state, &cancel_frame));
+    await_send_tx_count(&state, 3).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[2]),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
+    );
+    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+
+    let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
+    })
+    .await;
+    assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
+    client.disconnect().await.unwrap();
+}
+
+/// Fills the maker key's nonce window with sixteen unanswered transactions: a list of fifteen
+/// quotes, then one quote.
+async fn fill_maker_nonce_window(
+    client: &LighterExecutionClient,
+    state: &TestServerState,
+    cache: &Rc<RefCell<Cache>>,
+) {
+    let sent = state.send_txs().await.len();
+    let quotes = post_only_quotes("O-INFLIGHT", 15);
+    for order in &quotes {
+        cache_order(cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(submit_order_list_command(&quotes, "OL-INFLIGHT"))
+        .unwrap();
+    await_send_tx_count(state, sent + 1).await;
+    let last = make_quote("O-INFLIGHT-LAST", eth_perp_id(), OrderSide::Buy, "2300.00");
+    cache_order(cache, last.clone());
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client.submit_order(submit_command(&last)).unwrap();
+    await_send_tx_count(state, sent + 2).await;
+}
+
+/// The first transaction of a `sendTx` or `sendTxBatch` frame.
+fn first_tx_info(frame: &Value) -> Value {
+    if frame["type"] == "jsonapi/sendtxbatch" {
+        batch_tx_infos(frame).swap_remove(0)
+    } else {
+        send_tx_info(frame)
+    }
+}
+
+async fn await_nonce_window_denial(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &OrderAny,
+) {
+    assert!(
+        next_event_matching(rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Denied(denied))
+                if denied.client_order_id == order.client_order_id()
+                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
+        ))
+        .await
+        .is_some(),
+        "missing LIGHTER_NONCE_WINDOW denial for {}",
+        order.client_order_id(),
+    );
+}
+
+#[rstest]
+#[case::acknowledged(true, false)]
+#[case::session_stopped(false, false)]
+#[case::acknowledged_with_cancel_bucket(true, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lone_cancel_waits_for_a_full_nonce_window(
+    #[case] acknowledged: bool,
+    #[case] cancel_bucket: bool,
+) {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    if cancel_bucket {
+        config.sendtx_quota_per_min = Some(60);
+        config.cancel_quota_per_min = Some(60);
+    }
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+    assert_eq!(client.tx_rate_limiter.separate_cancels(), cancel_bucket);
+    let queries = state.next_nonce_queries.lock().await.len();
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511101");
+
+    // Sixteen maker transactions await acknowledgement
+    fill_maker_nonce_window(&client, &state, &cache).await;
+
+    let cancel = cancel_command_for(&old, old_venue, None);
+    let command_id = cancel.command_id;
+    client.cancel_order(cancel).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    if acknowledged {
+        let inflight = state.send_txs().await[0].clone();
+        state.push_frame(&batch_ack(&state, &inflight));
+        await_send_tx_count(&state, 3).await;
+        assert_eq!(
+            frame_transactions(&state.send_txs().await[2]),
+            [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
+        );
+        let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
+        })
+        .await;
+        assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
+        assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+        client.disconnect().await.unwrap();
+    } else {
+        // Work still waiting when the session stops is denied, not dropped
+        client.stop().unwrap();
+        assert!(
+            next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::CancelDenied(denied))
+                    if denied.client_order_id == old.client_order_id()
+                        && denied.causation_id == Some(command_id)
+                        && denied.reason.contains("session stopped")
+            ))
+            .await
+            .is_some()
+        );
+        assert_eq!(state.send_txs().await.len(), 2);
+        client.disconnect().await.unwrap();
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_order_on_a_full_nonce_window_is_denied_at_once() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let queries = state.next_nonce_queries.lock().await.len();
+
+    // Sixteen main-key transactions await acknowledgement
+    let rests: Vec<_> = (0..15)
+        .map(|index| {
+            make_limit_order(
+                &format!("O-REST-{index}"),
+                OrderSide::Sell,
+                Quantity::from("0.0050"),
+                Price::from("2400.00"),
+                TimeInForce::Gtc,
+                false,
+                false,
+            )
+        })
+        .collect();
+
+    for order in &rests {
+        cache_order(&cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(submit_order_list_command(&rests, "OL-RESTS"))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+    let take = make_take("O-TAKE");
+    cache_order(&cache, take.clone());
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client.submit_order(submit_command(&take)).unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    let late = make_take("O-TAKE-LATE");
+    cache_order(&cache, late.clone());
+    client.submit_order(submit_command(&late)).unwrap();
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Denied(denied))
+                if denied.client_order_id == late.client_order_id()
+                    && denied.reason.as_str() == "LIGHTER_NONCE_WINDOW"
+        ))
+        .await
+        .is_some()
+    );
+
+    // The maker key is not blocked, and no venue resync ran
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    await_send_tx_count(&state, 3).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[2]),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
+    );
+    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+    client.disconnect().await.unwrap();
+}
+
+async fn await_waiting_cancels(client: &LighterExecutionClient, count: usize) {
+    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
+    wait_until_async(
+        || {
+            let nonce_manager = Arc::clone(&nonce_manager);
+            async move {
+                nonce_manager.waiting_cancel_count(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX)
+                    == count
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_waiting_cancel_takes_freed_slots_before_later_creates() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
+    let (quote_a, quote_a_venue) =
+        cache_working_quote(&cache, "O-QUOTE-A", eth_perp_id(), "281476929511301");
+    fill_maker_nonce_window(&client, &state, &cache).await;
+
+    // An earlier cancel of the key waits first; holding its turn here keeps the freed window
+    // observable before A's cancel runs
+    let earlier = nonce_manager.queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX);
+
+    // Pack P2 replaces quote A: its cancel waits and its create is denied
+    let quote_b = make_quote("O-QUOTE-B", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, quote_b.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_b), "P-2", 1))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&quote_a, quote_a_venue, Some("P-2")))
+        .unwrap();
+    await_nonce_window_denial(&mut rx, &quote_b).await;
+    await_waiting_cancels(&client, 2).await;
+
+    // An acknowledgement frees the window. Pack P3 has no cancel, quote A being pending cancel;
+    // its create is denied while cancels wait, and so is a single quote
+    nonce_manager
+        .ack_success(
+            TEST_ACCOUNT_INDEX as i64,
+            MAKER_API_KEY_INDEX,
+            MAKER_NEXT_NONCE + 14,
+        )
+        .unwrap();
+    let quote_c = make_quote("O-QUOTE-C", eth_perp_id(), OrderSide::Buy, "2302.00");
+    let quote_d = make_quote("O-QUOTE-D", eth_perp_id(), OrderSide::Buy, "2303.00");
+    cache_order(&cache, quote_c.clone());
+    cache_order(&cache, quote_d.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_c), "P-3", 0))
+        .unwrap();
+    await_nonce_window_denial(&mut rx, &quote_c).await;
+    client.submit_order(submit_command(&quote_d)).unwrap();
+    await_nonce_window_denial(&mut rx, &quote_d).await;
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    // A's cancel takes the first freed nonce, and the next quote follows it
+    drop(earlier);
+    await_send_tx_count(&state, 3).await;
+    let cancel_frame = state.send_txs().await[2].clone();
+    assert_eq!(
+        frame_transactions(&cancel_frame),
+        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
+    );
+    assert_eq!(
+        first_tx_info(&cancel_frame)["Index"],
+        281_476_929_511_301_i64
+    );
+    await_waiting_cancels(&client, 0).await;
+
+    let quote_e = make_quote("O-QUOTE-E", eth_perp_id(), OrderSide::Buy, "2304.00");
+    cache_order(&cache, quote_e.clone());
+    client.submit_order(submit_command(&quote_e)).unwrap();
+    await_send_tx_count(&state, 4).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[3]),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_waiting_cancels_go_out_in_arrival_order() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let targets: Vec<_> = (0..3)
+        .map(|index| {
+            cache_working_quote(
+                &cache,
+                &format!("O-OLD-{index}"),
+                eth_perp_id(),
+                &format!("28147692951140{index}"),
+            )
+        })
+        .collect();
+    fill_maker_nonce_window(&client, &state, &cache).await;
+
+    for (index, (order, venue_order_id)) in targets.iter().enumerate() {
+        client
+            .cancel_order(cancel_command_for(order, *venue_order_id, None))
+            .unwrap();
+        await_waiting_cancels(&client, index + 1).await;
+    }
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    let inflight = state.send_txs().await[0].clone();
+    state.push_frame(&batch_ack(&state, &inflight));
+    await_send_tx_count(&state, 5).await;
+
+    let sent: Vec<_> = state.send_txs().await[2..]
+        .iter()
+        .map(|frame| {
+            (
+                frame_transactions(frame),
+                first_tx_info(frame)["Index"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)],
+                281_476_929_511_400
+            ),
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)],
+                281_476_929_511_401
+            ),
+            (
+                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 18)],
+                281_476_929_511_402
+            ),
+        ]
+    );
+    await_waiting_cancels(&client, 0).await;
+
+    let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
+    })
+    .await;
+    assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_cancel_waits_for_a_full_nonce_window_without_a_send_request() {
+    let (addr, state) = start_maker_server().await;
+    let mut config = build_maker_config(addr);
+    config.sendtx_quota_per_min = Some(3);
+    config.cancel_quota_per_min = Some(3);
+    let (mut client, _rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    // Sixteen main-key transactions await acknowledgement, in two of the three send requests
+    let rests: Vec<_> = (0..15)
+        .map(|index| {
+            make_limit_order(
+                &format!("O-REST-{index}"),
+                OrderSide::Sell,
+                Quantity::from("0.0050"),
+                Price::from("2400.00"),
+                TimeInForce::Gtc,
+                false,
+                false,
+            )
+        })
+        .collect();
+
+    for order in &rests {
+        cache_order(&cache, order.clone());
+    }
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .submit_order_list(submit_order_list_command(&rests, "OL-RESTS"))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+    let rest = make_limit_order(
+        "O-REST-LAST",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, rest.clone());
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client.submit_order(submit_command(&rest)).unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    {
+        let cancel_all = client.cancel_all_orders_account();
+        tokio::pin!(cancel_all);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut cancel_all)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.send_txs().await.len(), 2);
+
+        // It waits without holding the last send request
+        let free = crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
+            .expect("the waiting cancel-all holds no send request");
+        drop(free);
+
+        let inflight = state.send_txs().await[0].clone();
+        state.push_frame(&batch_ack(&state, &inflight));
+        cancel_all.await.unwrap();
+    }
+
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[2]),
+        [(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 16)]
+    );
+    assert!(
+        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false).is_none()
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::full_window(true)]
+#[case::cancel_waiting(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_without_a_nonce_slot_is_denied_at_once(#[case] full_window: bool) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let (quote, venue_order_id) =
+        cache_working_quote(&cache, "O-QUOTE", eth_perp_id(), "281476929511501");
+    let _waiting = if full_window {
+        fill_maker_nonce_window(&client, &state, &cache).await;
+        None
+    } else {
+        Some(
+            client
+                .dispatch
+                .nonce_manager
+                .queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX),
+        )
+    };
+    let sent = state.send_txs().await.len();
+
+    let command_id = UUID4::new();
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            quote.client_order_id(),
+            Some(venue_order_id),
+            Some(quote.quantity()),
+            Some(Price::from("2299.00")),
+            None,
+            command_id,
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))
+                if denied.client_order_id == quote.client_order_id()
+                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
+        ))
+        .await
+        .is_some()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.send_txs().await.len(), sent);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_cancel_withdraws_a_held_packs_creates() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511201");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-STOP", 2))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-STOP")))
+        .unwrap();
+
+    client.cancel_all_orders_account().await.unwrap();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Denied(denied))
+                if denied.client_order_id == new.client_order_id()
+                    && denied.reason.contains("account-wide cancellation")
+        ))
+        .await
+        .is_some()
+    );
+    assert!(client.packs.held.lock().is_none());
+    assert_eq!(client.packs.releases.counts().account_cancel, 1);
+
+    await_send_tx_count(&state, 2).await;
+    let mut signed = signed_transactions(&state).await;
+    signed.sort();
+    assert_eq!(
+        signed,
+        [
+            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
+            vec![(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)],
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejected_pack_reports_each_order(#[values(false, true)] separate_maker_ws: bool) {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        separate_maker_ws,
+        ..build_maker_config(addr)
+    });
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511301");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    *state.next_send_tx_ack.lock().await =
+        Some(json!({"code": 21120, "message": "invalid signature"}));
+    client
+        .submit_order_list(pack_list_command(
+            std::slice::from_ref(&new),
+            "P-REJECTED",
+            1,
+        ))
+        .unwrap();
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-REJECTED")))
+        .unwrap();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Rejected(rejected))
+                if rejected.client_order_id == new.client_order_id()
+        ))
+        .await
+        .is_some()
+    );
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::CancelRejected(rejected))
+                if rejected.client_order_id == old.client_order_id()
+        ))
+        .await
+        .is_some()
+    );
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pack_held_across_a_reconnect_goes_out_on_the_new_connection() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let first_epoch = client.ws_client.connection_epoch();
+
+    let (old_a, old_a_venue) =
+        cache_working_quote(&cache, "O-OLD-A", eth_perp_id(), "281476929511401");
+    let (old_b, old_b_venue) =
+        cache_working_quote(&cache, "O-OLD-B", eth_perp_id(), "281476929511402");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(
+            std::slice::from_ref(&new),
+            "P-RECONNECT",
+            2,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old_a, old_a_venue, Some("P-RECONNECT")))
+        .unwrap();
+
+    // Arming scheduled cancellation is no immediate cancel-all: the pack stays held while the
+    // venue closes the connection after that frame
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let deadline = client.clock.get_time_ms() + 10 * 60 * 1_000;
+    client.schedule_cancel(Some(deadline)).await.unwrap();
+    assert!(client.packs.held.lock().is_some());
+    await_keys_ready(&client, first_epoch).await;
+
+    client
+        .cancel_order(cancel_command_for(&old_b, old_b_venue, Some("P-RECONNECT")))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_retries_a_failed_maker_key_refresh() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let first_epoch = client.ws_client.connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+
+    state
+        .next_nonce_failures
+        .lock()
+        .await
+        .insert(MAKER_API_KEY_INDEX, 1);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let take = make_take("O-TAKE");
+    cache_order(&cache, take.clone());
+    client.submit_order(submit_command(&take)).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    // The maker key recovers through its own retry, a second later
+    let epoch = await_keys_ready(&client, first_epoch).await;
+    let mut reads = state.next_nonce_queries.lock().await[queries..].to_vec();
+    reads.sort_unstable();
+    assert_eq!(
+        reads,
+        [TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX, MAKER_API_KEY_INDEX],
+        "one main read, and a failed maker read with its retry",
+    );
+    assert_eq!(
+        client.nonce_ready_connection_epoch.load(Ordering::Acquire),
+        epoch
+    );
+
+    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    cache_order(&cache, quote.clone());
+    client.submit_order(submit_command(&quote)).unwrap();
+    await_send_tx_count(&state, 2).await;
+    assert_eq!(
+        frame_transactions(&state.send_txs().await[1]),
+        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unattributed_invalid_nonce_resyncs_both_keys() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, _cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+    let queries = state.next_nonce_queries.lock().await.len();
+
+    state.push_frame(&json!({"type":"error","code":21104,"message":"invalid nonce"}));
+    wait_until_async(
+        || async { state.next_nonce_queries.lock().await.len() >= queries + 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        state.next_nonce_queries.lock().await[queries..]
+            .iter()
+            .copied()
+            .collect::<AHashSet<_>>(),
+        AHashSet::from_iter([TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX])
+    );
+    let epoch = client.ws_client.connection_epoch();
+    let maker = client.maker_key.clone().unwrap();
+    wait_until_async(
+        || {
+            let client = &client;
+            let maker = &maker;
+            async move {
+                client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_same_key_order_after_a_released_pack_takes_its_own_nonce() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511501");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-ORDER", 2))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-ORDER")))
+        .unwrap();
+
+    let next = make_quote("O-NEXT", eth_perp_id(), OrderSide::Buy, "2302.00");
+    cache_order(&cache, next.clone());
+    client.submit_order(submit_command(&next)).unwrap();
+    await_send_tx_count(&state, 2).await;
+
+    let signed = signed_transactions(&state).await;
+    let pack = signed
+        .iter()
+        .find(|transactions| transactions.len() == 2)
+        .expect("the pack is one request");
+    assert_eq!(
+        pack.iter()
+            .map(|(kind, key, _)| (*kind, *key))
+            .collect::<Vec<_>>(),
+        [(15, MAKER_API_KEY_INDEX), (14, MAKER_API_KEY_INDEX)]
+    );
+    assert_eq!(pack[1].2, pack[0].2 + 1);
+    let mut nonces: Vec<_> = signed.concat().iter().map(|(_, _, nonce)| *nonce).collect();
+    nonces.sort_unstable();
+    assert_eq!(
+        nonces,
+        [MAKER_NEXT_NONCE, MAKER_NEXT_NONCE + 1, MAKER_NEXT_NONCE + 2]
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_duplicate_cancel_in_a_pack_is_denied() {
+    let (addr, state) = start_maker_server().await;
+    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
+    client.connect().await.expect("connect");
+
+    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511601");
+    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
+    cache_order(&cache, new.clone());
+    client
+        .submit_order_list(pack_list_command(
+            std::slice::from_ref(&new),
+            "P-DUPLICATE",
+            2,
+        ))
+        .unwrap();
+    disarm_pack_deadline(&client);
+    client
+        .cancel_order(cancel_command_for(&old, old_venue, Some("P-DUPLICATE")))
+        .unwrap();
+    let duplicate = cancel_command_for(&old, old_venue, Some("P-DUPLICATE"));
+    let duplicate_id = duplicate.command_id;
+    client.cancel_order(duplicate).unwrap();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::CancelDenied(denied))
+                if denied.causation_id == Some(duplicate_id)
+                    && denied.reason.contains("Duplicate cancel target in pack")
+        ))
+        .await
+        .is_some()
+    );
+    await_send_tx_count(&state, 1).await;
+    assert_eq!(
+        signed_transactions(&state).await,
+        [vec![
+            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
+            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
+        ]]
+    );
+    client.disconnect().await.unwrap();
+}
+
+fn account_order_frame(entry: &Value) -> Value {
+    json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [entry]},
+    })
+}
+
+fn canceled_entry(open: &Value) -> Value {
+    let mut entry = open.clone();
+    entry["status"] = json!("canceled");
+    entry["remaining_base_amount"] = json!("0.0000");
+    entry["updated_at"] = json!(open["updated_at"].as_i64().unwrap() + 20);
+    entry
+}
+
+fn account_fill_frame(open: &Value, trade_id: i64, size: &str) -> Value {
+    json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": {"0": [{
+            "trade_id": trade_id,
+            "trade_id_str": trade_id.to_string(),
+            "tx_hash": "000000128b1ee814",
+            "type": "trade",
+            "market_id": 0,
+            "size": size,
+            "price": "2361.31",
+            "usd_amount": "11.806550",
+            "ask_id": 562_947_905_631_053_i64,
+            "bid_id": open["order_id"].as_str().unwrap().parse::<i64>().unwrap(),
+            "ask_client_id": 0,
+            "bid_client_id": open["client_order_index"],
+            "ask_account_id": 91_249,
+            "bid_account_id": TEST_ACCOUNT_INDEX as i64,
+            "is_maker_ask": false,
+            "block_height": 227_535_535,
+            "timestamp": 1_777_941_384_181_i64,
+            "taker_fee": 196,
+            "maker_fee": 28,
+            "transaction_time": 1_777_941_384_181_586_i64,
+        }]},
+    })
+}
+
+async fn submit_and_open(
+    client: &LighterExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    name: &str,
+    order_id: &str,
+) -> Value {
+    let order = make_limit_order(
+        name,
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(cache, order.clone());
+    let sent = state.send_txs().await.len();
+    client.submit_order(submit_command(&order)).unwrap();
+    await_send_tx_count(state, sent + 1).await;
+    let info = send_tx_info(&state.send_txs().await[sent]);
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    assert!(matches!(
+        next_order_event(rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    account_all_orders_open_entry(
+        index,
+        order_id,
+        &index.to_string(),
+        info["Nonce"].as_i64().unwrap(),
+    )
+}
+
+async fn next_account_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    timeout: Duration,
+) -> Option<ExecutionEvent> {
+    next_event_matching(rx, timeout, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(_)
+                | ExecutionEvent::Report(ExecutionReport::Fill(_) | ExecutionReport::Order(_))
+        )
+    })
+    .await
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_ahead: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    assert_eq!(state.channels_of(1).await.len(), 6);
+    assert_eq!(
+        state.channels_of(2).await,
+        ["account_all_orders", "account_all_trades"]
+    );
+    let (fast, slow) = if copy_ahead { (2, 1) } else { (1, 2) };
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-1",
+        "281476929510601",
+    )
+    .await;
+    let canceled = canceled_entry(&open);
+    state.push_frame_to(fast, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    state.push_frame_to(fast, &account_order_frame(&canceled));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Canceled(_)),
+    ));
+    // The other connection is still telling that the order is open
+    state.push_frame_to(slow, &account_order_frame(&open));
+    state.push_frame_to(slow, &account_order_frame(&canceled));
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-2",
+        "281476929510602",
+    )
+    .await;
+    state.push_frame_to(slow, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    let fill = account_fill_frame(&open, 19_209_006_951, "0.0020");
+    state.push_frame_to(fast, &fill);
+    assert!(
+        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
+            Some(OrderEventAny::Filled(e)) if e.last_qty == Quantity::from("0.0020"))
+    );
+    state.push_frame_to(slow, &fill);
+    state.push_frame_to(fast, &account_order_frame(&open));
+    assert!(
+        next_account_event(&mut rx, Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+
+    // Transactions never use the second connection
+    assert_eq!(*state.tx_connections.lock().await, [1, 1]);
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+    await_connection_count(&state, 0).await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connection_candidates_leave_one_transaction_socket() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        ws_connection_candidates: NonZeroUsize::new(3).unwrap(),
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+
+    // Three were opened for the main socket and one for the connection that only listens
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    assert_eq!(state.connection_sequence.load(Ordering::Relaxed), 4);
+
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-CANDIDATE-1",
+        "281476929510601",
+    )
+    .await;
+    let main = state.tx_connections.lock().await[0];
+    assert_eq!(state.channels_of(main).await.len(), 6);
+    state.push_frame_to(main, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+
+    client.disconnect().await.unwrap();
+    await_connection_count(&state, 0).await;
+}
+
+fn account_position_frame(size: &str, transaction_time: i64) -> Value {
+    let mut frame = load_json("ws_account_all_positions_transaction_time.json");
+    frame["channel"] = json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+    frame["positions"]["0"]["position"] = json!(size);
+    frame["transaction_time"] = json!(transaction_time);
+    frame
+}
+
+/// When the trade of `account_fill_frame` was executed, in microseconds.
+const FILLED: i64 = 1_777_941_384_181_586;
+
+/// A client with a second account connection, and an order of its own that rests.
+async fn connect_twice_and_rest(
+    name: &str,
+    order_id: &str,
+) -> (
+    LighterExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Arc<TestServerState>,
+    Value,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 8).await;
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 9));
+    let open = submit_and_open(&client, &cache, &state, &mut rx, name, order_id).await;
+    state.push_frame_to(1, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    await_position_coverage(&client, true).await;
+    (client, rx, state, open)
+}
+
+async fn await_position_coverage(client: &LighterExecutionClient, expected: bool) {
+    wait_until_async(
+        || async {
+            let (_, skipped) = client.dispatch.snapshot_positions_with_coverage();
+            skipped.perp.expect("a position snapshot").is_empty() == expected
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+async fn assert_filled(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    assert!(matches!(
+        next_order_event(rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Filled(_)),
+    ));
+}
+
+/// Long enough for every frame pushed before to have been read.
+async fn assert_nothing_new(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    assert!(
+        next_account_event(rx, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+}
+
+/// Until its position includes a fill, a market has no position to compare the fills with. The
+/// main connection telling the fill as well does not change that, nor does a late repeat.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-POSITION", "281476929510604").await;
+    let fill = account_fill_frame(&open, 19_209_006_952, "0.0020");
+    state.push_frame_to(2, &fill);
+    assert_filled(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &fill);
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    let bulk = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        client
+            .generate_position_status_reports(&bulk)
+            .await
+            .is_err()
+    );
+
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
+    await_position_coverage(&client, true).await;
+    state.push_frame_to(2, &fill);
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, true).await;
+
+    // An older position that comes late replaces the newer one, and lacks the fill again
+    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED + 1));
+    await_position_coverage(&client, true).await;
+    client.disconnect().await.unwrap();
+}
+
+/// A block's time is that of its start. The venue's own example executes a trade 32 ms later, so
+/// a position from within those 32 ms must not pass for one that includes the trade.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_positions_wait_out_a_fill_without_an_execution_time() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-UNTIMED", "281476929510606").await;
+    let mut fill = account_fill_frame(&open, 19_209_006_954, "0.0020");
+    let block_start = FILLED - 32_065;
+    fill["trades"]["0"][0]["timestamp"] = json!(block_start / 1_000);
+    fill["trades"]["0"][0]["transaction_time"] = json!(0);
+    state.push_frame_to(2, &fill);
+    assert_filled(&mut rx).await;
+    let told = jiff::Timestamp::now().as_microsecond();
+
+    for time in [block_start + 2_000, FILLED] {
+        state.push_frame_to(1, &account_position_frame("1.0000", time));
+    }
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", told + 1_000));
+    await_position_coverage(&client, true).await;
+    client.disconnect().await.unwrap();
+}
+
+/// A copy with times the dispatch refuses fills nothing and holds up no position.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_refused_fill_does_not_hold_up_the_positions() {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-REFUSED", "281476929510607").await;
+    let fill = account_fill_frame(&open, 19_209_006_955, "0.0020");
+    let mut refused = fill.clone();
+    refused["trades"]["0"][0]["transaction_time"] = json!(i64::MAX);
+    state.push_frame_to(2, &refused);
+    assert_nothing_new(&mut rx).await;
+    await_position_coverage(&client, true).await;
+    state.push_frame_to(1, &fill);
+    assert_filled(&mut rx).await;
+    await_position_coverage(&client, false).await;
+    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
+    await_position_coverage(&client, true).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::second_connection_first(2, 1)]
+#[case::main_connection_first(1, 2)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_fill_that_fails_on_one_account_connection_is_taken_from_the_other(
+    #[case] fails: usize,
+    #[case] works: usize,
+) {
+    let (mut client, mut rx, state, open) =
+        connect_twice_and_rest("O-COPY-FAILS", "281476929510605").await;
+    let fill = account_fill_frame(&open, 19_209_006_953, "0.0020");
+    let mut malformed = fill.clone();
+    malformed["trades"]["0"][0]["timestamp"] = json!(-1);
+    state.push_frame_to(fails, &malformed);
+    assert_nothing_new(&mut rx).await;
+    state.push_frame_to(works, &fill);
+    assert_filled(&mut rx).await;
+    state.push_frame_to(fails, &fill);
+    assert_nothing_new(&mut rx).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_losing_the_second_account_connection_leaves_the_main_one_alone() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_connection_count(&state, 2).await;
+    await_subscribe_count(&state, 8).await;
+    let epoch = client.ws_client.connection_epoch();
+    let queries = state.next_nonce_queries.lock().await.len();
+    let open = submit_and_open(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-COPY-LOST",
+        "281476929510603",
+    )
+    .await;
+
+    let gate = state.upgrade_gate.lock().await;
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let copy = client.account_copy.clone().unwrap();
+    let token =
+        crate::signing::auth_token::build_auth_token_for(client.credential.as_ref().unwrap())
+            .unwrap();
+    copy.subscribe_account(
+        LighterWsChannel::AccountAllTrades(TEST_ACCOUNT_INDEX as i64),
+        token,
+    )
+    .await
+    .unwrap();
+    wait_until_async(|| async { !copy.is_active() }, Duration::from_secs(5)).await;
+    state.push_frame_to(1, &account_order_frame(&open));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    assert!(client.dispatch.account_streams_ready.all_ready());
+    // A rotation of the main connection's token does not wait for it
+    let subscribed = state.channels_of(1).await.len();
+    client.auth_refresh_notify.notify_one();
+    wait_until_async(
+        || async { state.channels_of(1).await.len() == subscribed + 6 },
+        Duration::from_secs(5),
+    )
+    .await;
+    drop(gate);
+
+    // It comes back by itself, with both channels and a fresh token, and is listened to again
+    wait_until_async(
+        || async {
+            let channels = state.channels_of(3).await;
+            channels.contains(&"account_all_orders".to_string())
+                && channels.contains(&"account_all_trades".to_string())
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    state.push_frame_to(3, &account_order_frame(&canceled_entry(&open)));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(5)).await,
+        Some(OrderEventAny::Canceled(_)),
+    ));
+    assert_eq!(client.ws_client.connection_epoch(), epoch);
+    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
+    client.disconnect().await.unwrap();
+    assert!(client.session_tasks_finished());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_each_account_connection_rotates_its_own_auth_token() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, _cache) = build_client_with(LighterExecutionClientConfig {
+        redundant_account_ws: true,
+        ..build_config(addr)
+    });
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 8).await;
+    client.auth_refresh_notify.notify_one();
+    await_subscribe_count(&state, 14).await;
+    assert_eq!(state.channels_of(1).await.len(), 12);
+    client.account_copy_refresh_notify.notify_one();
+    await_subscribe_count(&state, 16).await;
+    assert_eq!(state.channels_of(1).await.len(), 12);
+    assert_eq!(
+        state.channels_of(2).await,
+        [
+            "account_all_orders",
+            "account_all_trades",
+            "account_all_orders",
+            "account_all_trades"
+        ]
+    );
+    client.disconnect().await.unwrap();
+}
+
+mod serial_tests {
+    use super::*;
+
+    #[rstest]
+    fn test_credentialless_paths_in_isolated_environment() {
+        for test_name in [
+            "test_connect_without_credentials_fails_fast",
+            "test_submit_order_without_credentials_errors_synchronously",
+        ] {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test_name = format!("{module}::{test_name}");
+            let mut command =
+                Command::new(std::env::current_exe().expect("test executable must exist"));
+            command.arg(&test_name).arg("--exact").arg("--ignored");
+            for name in LIGHTER_ENV_VARS {
+                command.env_remove(name);
+            }
+
+            let output = command.output().expect("isolated test process must run");
+            assert!(
+                output.status.success(),
+                "isolated credentialless case {test_name} failed",
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "isolated credentialless case {test_name} must execute one test",
+            );
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "runs only in an isolated child process"]
+    async fn test_connect_without_credentials_fails_fast() {
+        let (addr, state) = start_server().await;
+        let (mut client, _rx, _cache) = build_client_with(build_config_no_credentials(addr));
+
+        let err = client.connect().await.unwrap_err();
+        assert!(
+            err.to_string().contains("requires credentials"),
+            "unexpected error: {err}",
+        );
+        assert!(!client.is_connected());
+        // The WS layer must never be dialed when credentials are missing.
+        let connections = *state.connection_count.lock().await;
+        assert_eq!(connections, 0, "WS must not be opened without credentials");
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "runs only in an isolated child process"]
+    async fn test_submit_order_without_credentials_errors_synchronously() {
+        let (addr, _state) = start_server().await;
+
+        let (client, cache, _rx) = {
+            let (c, rx, ca) = build_client_with(build_config_no_credentials(addr));
+            (c, ca, rx)
+        };
+
+        let order = make_limit_order(
+            "O-NO-CREDS",
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        );
+        cache_order(&cache, order.clone());
+
+        let err = client.submit_order(submit_command(&order)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot submit without credentials"),
+            "unexpected error: {err}",
+        );
+    }
+}
+
+#[rstest]
+#[case::testnet(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Testnet,
+    Some(0),
+    Value::Null
+)]
+#[case::mainnet_unavailable(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    None,
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::mainnet_standard(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(0),
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::mainnet_premium(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(1),
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::mainnet_plus(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(2),
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::mainnet_builder(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(3),
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::mainnet_unknown(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(7),
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::robinhood_mainnet(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Mainnet,
+    Some(0),
+    json!({"1": LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::robinhood_testnet(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Testnet,
+    Some(0),
+    Value::Null
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_limit_order_emits_submitted_and_signs_sendtx(
+    #[case] deployment: LighterDeployment,
+    #[case] environment: LighterEnvironment,
+    #[case] account_type: Option<u8>,
+    #[case] mut expected_attributes: Value,
+    #[values(false, true)] override_modes: bool,
+) {
+    if expected_attributes.is_null() {
+        expected_attributes = json!({});
+    }
+
+    expected_attributes["6"] = json!(u8::from(override_modes));
+    expected_attributes["7"] = json!(u8::from(override_modes));
+
+    let params = override_modes.then(|| {
+        serde_json::from_value(json!({
+            "self_trade_behavior_mode": "expire_taker",
+            "self_trade_equality_mode": "master_account_index",
+        }))
+        .unwrap()
+    });
+
+    let (addr, state) = start_server().await;
+    *state.account_type.lock().await = account_type;
+    let mut config = build_config(addr);
+    config.environment = environment;
+    config.deployment = deployment;
+    config.venue = Some(*LIGHTER_VENUE);
+    state.chain_id.store(config.chain_id(), Ordering::Relaxed);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-LIMIT-1",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+
+    let mut command = submit_command(&order);
+    command.params = params;
+    client.submit_order(command).expect("submit");
+
+    // The optimistic OrderSubmitted is emitted synchronously from the
+    // dispatch path; it must precede any venue ack on the channel.
+    let event = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+
+    match event {
+        OrderEventAny::Submitted(s) => assert_eq!(s.client_order_id, order.client_order_id()),
+        other => panic!("expected OrderSubmitted, was {other:?}"),
+    }
+
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 1, "single CreateOrder sendTx expected");
+    // CreateOrder = tx_type 14 per Lighter's L2 transaction taxonomy.
+    assert_eq!(send_tx_type(&frames[0]), 14);
+
+    let info = send_tx_info(&frames[0]);
+    assert_eq!(
+        info["MarketIndex"], TEST_MARKET_INDEX,
+        "tx_info.MarketIndex must point at the registered market",
+    );
+    assert_eq!(info["IsAsk"], 0); // buys serialize as 0
+    assert_eq!(info["Price"], 236_131); // 2361.31 * 100
+    assert_eq!(info["BaseAmount"], 50); // 0.0050 * 10_000
+    assert_eq!(info["L2TxAttributes"], expected_attributes);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::testnet(LighterDeployment::Lighter, LighterEnvironment::Testnet, Value::Null)]
+#[case::mainnet_standard(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    json!({"1": LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::robinhood_mainnet(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Mainnet,
+    json!({"1": LIGHTER_ROBINHOOD_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX}),
+)]
+#[case::robinhood_testnet(LighterDeployment::Robinhood, LighterEnvironment::Testnet, Value::Null)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_list_shares_correlated_transport_batch(
+    #[case] deployment: LighterDeployment,
+    #[case] environment: LighterEnvironment,
+    #[case] mut expected_attributes: Value,
+    #[values(false, true)] override_modes: bool,
+) {
+    if expected_attributes.is_null() {
+        expected_attributes = json!({});
+    }
+
+    expected_attributes["6"] = json!(u8::from(override_modes));
+    expected_attributes["7"] = json!(u8::from(override_modes));
+
+    let params = override_modes.then(|| {
+        serde_json::from_value(json!({
+            "self_trade_behavior_mode": "expire_taker",
+            "self_trade_equality_mode": "master_account_index",
+        }))
+        .unwrap()
+    });
+
+    let (addr, state) = start_server().await;
+    let mut config = build_config(addr);
+    config.environment = environment;
+    config.deployment = deployment;
+    config.venue = Some(*LIGHTER_VENUE);
+    state.chain_id.store(config.chain_id(), Ordering::Relaxed);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    let order_a = make_limit_order(
+        "O-LIST-A",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let order_b = make_limit_order(
+        "O-LIST-B",
+        OrderSide::Sell,
+        Quantity::from("0.0100"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        true,
+        false,
+    );
+    cache_order(&cache, order_a.clone());
+    cache_order(&cache, order_b.clone());
+
+    let mut command = submit_order_list_command(&[order_a.clone(), order_b.clone()], "OL-NATIVE");
+    command.params = params;
+    client.submit_order_list(command).expect("submit list");
+
+    let submitted_a = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted A");
+    let submitted_b = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted B");
+
+    let submitted_ids = [submitted_a, submitted_b].map(|event| match event {
+        OrderEventAny::Submitted(e) => e.client_order_id,
+        other => panic!("expected Submitted, was {other:?}"),
+    });
+
+    assert!(submitted_ids.contains(&order_a.client_order_id()));
+    assert!(submitted_ids.contains(&order_b.client_order_id()));
+
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 1);
+    let types: Vec<u8> =
+        serde_json::from_str(frames[0]["data"]["tx_types"].as_str().unwrap()).unwrap();
+    assert_eq!(types, vec![14, 14]);
+    let infos = batch_tx_infos(&frames[0]);
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0]["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(infos[0]["IsAsk"], 0);
+    assert_eq!(infos[0]["BaseAmount"], 50);
+    assert_eq!(infos[0]["Price"], 236_131);
+    assert_eq!(infos[1]["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(infos[1]["IsAsk"], 1);
+    assert_eq!(infos[1]["BaseAmount"], 100);
+    assert_eq!(infos[1]["Price"], 240_000);
+    assert_eq!(infos[1]["TimeInForce"], 2);
+    assert_eq!(infos[0]["L2TxAttributes"], expected_attributes);
+    assert_eq!(infos[1]["L2TxAttributes"], expected_attributes);
+    let first_nonce = infos[0]["Nonce"].as_i64().expect("first nonce");
+    assert_eq!(infos[1]["Nonce"].as_i64(), Some(first_nonce + 1));
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(100))
+            .await
+            .is_none(),
+        "sendTx handoff is not a per-order terminal outcome",
+    );
+
+    state.push_frame(&json!({
+        "type": "jsonapi/sendtxbatch",
+        "id": frames[0]["data"]["id"],
+        "code": 21727,
+        "message": "late duplicate batch rejection",
+    }));
+
+    for (i, order) in [&order_a, &order_b].iter().enumerate() {
+        let index = infos[i]["ClientOrderIndex"].as_i64().unwrap();
+        let venue_order_id = format!("{}", 281_476_929_510_801_i64 + i as i64);
+        let mut entry = account_all_orders_open_entry(
+            index,
+            &venue_order_id,
+            &index.to_string(),
+            TEST_ORDER_NONCE,
+        );
+        entry["is_ask"] = json!(order.order_side() == OrderSide::Sell);
+        state.push_frame(&json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [entry]},
+        }));
+    }
+
+    for (i, order) in [&order_a, &order_b].iter().enumerate() {
+        let event = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let OrderEventAny::Accepted(event) = event else {
+            panic!("expected Accepted after correlated batch acknowledgement, was {event:?}");
+        };
+
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(
+            event.venue_order_id,
+            VenueOrderId::from(format!("{}", 281_476_929_510_801_i64 + i as i64))
+        );
+        assert_eq!(event.strategy_id, strategy_id());
+        assert_eq!(event.instrument_id, eth_perp_id());
+    }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_order_list_batch_precedes_later_single_sendtx() {
+    let (addr, state) = start_server().await;
+    let mut config = build_config(addr);
+    config.sendtx_quota_per_min = Some(24_000);
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.expect("connect");
+
+    let batch_a = make_limit_order(
+        "O-SEQ-A",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let batch_b = make_limit_order(
+        "O-SEQ-B",
+        OrderSide::Sell,
+        Quantity::from("0.0100"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        true,
+        false,
+    );
+    let single = make_limit_order(
+        "O-SEQ-C",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2350.00"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, batch_a.clone());
+    cache_order(&cache, batch_b.clone());
+    cache_order(&cache, single.clone());
+
+    let command = submit_order_list_command(&[batch_a.clone(), batch_b.clone()], "OL-SEQ");
+    client.submit_order_list(command).expect("submit list");
+
+    let submitted_a = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted A");
+    let submitted_b = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted B");
+
+    let submitted_ids = [submitted_a, submitted_b].map(|event| match event {
+        OrderEventAny::Submitted(e) => e.client_order_id,
+        other => panic!("expected Submitted, was {other:?}"),
+    });
+
+    assert!(submitted_ids.contains(&batch_a.client_order_id()));
+    assert!(submitted_ids.contains(&batch_b.client_order_id()));
+
+    await_send_tx_count(&state, 1).await;
+
+    client
+        .submit_order(submit_command(&single))
+        .expect("submit");
+    let submitted_single = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted single");
+
+    match submitted_single {
+        OrderEventAny::Submitted(e) => assert_eq!(e.client_order_id, single.client_order_id()),
+        other => panic!("expected Submitted, was {other:?}"),
+    }
+
+    await_send_tx_count(&state, 2).await;
+
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 2);
+    let mut infos = batch_tx_infos(&frames[0]);
+    assert_eq!(send_tx_type(&frames[1]), 14);
+    infos.push(send_tx_info(&frames[1]));
+    assert_eq!(infos[0]["IsAsk"], 0);
+    assert_eq!(infos[1]["IsAsk"], 1);
+    assert_eq!(infos[2]["Price"], 235_000);
+    let first_nonce = infos[0]["Nonce"].as_i64().expect("first nonce");
+    assert_eq!(infos[1]["Nonce"].as_i64(), Some(first_nonce + 1));
+    assert_eq!(infos[2]["Nonce"].as_i64(), Some(first_nonce + 2));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_post_only_order_carries_post_only_tif() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-POST-ONLY",
+        OrderSide::Sell,
+        Quantity::from("0.0100"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+        true,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let info = send_tx_info(&frames[0]);
+    // Lighter's TIF taxonomy: post-only carries a dedicated tif byte
+    // (`LighterOrderTimeInForce::PostOnly = 2`).
+    assert_eq!(info["TimeInForce"], 2);
+    assert_eq!(info["IsAsk"], 1); // sells serialize as 1
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_reduce_only_flag_propagates_to_sendtx() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-REDUCE-ONLY",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        true,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let info = send_tx_info(&frames[0]);
+    assert_eq!(info["ReduceOnly"], 1);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_submit_order_list_applies_slippage_override_to_each_price() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let orders = [
+        make_stop_market_order(
+            "O-SLIPPAGE-BUY",
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2400.00"),
+        ),
+        make_stop_market_order(
+            "O-SLIPPAGE-SELL",
+            OrderSide::Sell,
+            Quantity::from("0.0100"),
+            Price::from("2300.00"),
+        ),
+    ];
+
+    for order in &orders {
+        cache_order(&cache, order.clone());
+    }
+
+    let mut command = submit_order_list_command(&orders, "OL-SLIPPAGE");
+    command.params =
+        Some(serde_json::from_value(json!({"market_order_slippage_bps": 37})).unwrap());
+
+    client.submit_order_list(command).expect("submit list");
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let infos = batch_tx_infos(&frames[0]);
+
+    for order in &orders {
+        match next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap()
+        {
+            OrderEventAny::Submitted(event) => {
+                assert_eq!(event.client_order_id, order.client_order_id());
+            }
+            event => panic!("expected submitted event, was {event:?}"),
+        }
+    }
+
+    assert_eq!(frames.len(), 1);
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0]["Price"], 240_888);
+    assert_eq!(infos[0]["TriggerPrice"], 240_000);
+    assert_eq!(infos[0]["BaseAmount"], 50);
+    assert_eq!(infos[0]["IsAsk"], 0);
+    assert_eq!(infos[1]["Price"], 229_149);
+    assert_eq!(infos[1]["TriggerPrice"], 230_000);
+    assert_eq!(infos[1]["BaseAmount"], 100);
+    assert_eq!(infos[1]["IsAsk"], 1);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_stop_market_order_uses_ioc_priced_with_slippage() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let trigger = Price::from("2400.00");
+    let order = make_stop_market_order(
+        "O-STOP-MKT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        trigger,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    let _submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let info = send_tx_info(&frames[0]);
+    // The signed payload carries the trigger price plus the slippage-bounded
+    // protection price (>= trigger for buys). The exact price is the trigger
+    // adjusted by 50 bps (config default), but only the ordering is pinned
+    // to keep the test resilient to a config tweak.
+    assert_eq!(info["TimeInForce"], 0);
+    assert!(
+        info["OrderExpiry"].as_i64().unwrap() > 0,
+        "conditional market trigger must carry a positive resting expiry",
+    );
+    let price = info["Price"].as_i64().unwrap();
+    let trigger_ticks = info["TriggerPrice"].as_i64().unwrap();
+    assert_eq!(trigger_ticks, 240_000);
+    assert!(
+        price >= trigger_ticks,
+        "buy protection price must be >= trigger; price={price} trigger={trigger_ticks}",
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::stop_limit_buy(OrderType::StopLimit, OrderSide::Buy, 3, 1)]
+#[case::market_if_touched_buy(OrderType::MarketIfTouched, OrderSide::Buy, 4, 0)]
+#[case::limit_if_touched_buy(OrderType::LimitIfTouched, OrderSide::Buy, 5, 1)]
+#[case::stop_market_sell(OrderType::StopMarket, OrderSide::Sell, 2, 0)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_conditional_order_matrix_signs_expected_wire_shape(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] expected_type: u8,
+    #[case] expected_tif: u8,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_conditional_order_for(
+        eth_perp_id(),
+        order_type,
+        &format!("O-CONDITIONAL-{order_type:?}-{side:?}"),
+        side,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Gtc,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let info = send_tx_info(&frames[0]);
+    assert_eq!(info["Type"], expected_type);
+    assert_eq!(info["TimeInForce"], expected_tif);
+    assert_eq!(info["IsAsk"], u8::from(side == OrderSide::Sell));
+    assert_eq!(info["TriggerPrice"], 240_000);
+    assert!(info["OrderExpiry"].as_i64().unwrap() > 0);
+
+    if matches!(
+        order_type,
+        OrderType::StopMarket | OrderType::MarketIfTouched
+    ) {
+        let price = info["Price"].as_i64().unwrap();
+        let trigger = info["TriggerPrice"].as_i64().unwrap();
+
+        if side == OrderSide::Buy {
+            assert!(price >= trigger);
+        } else {
+            assert!(price <= trigger);
+        }
+    } else {
+        assert_eq!(info["Price"], 240_100);
+    }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_limit_ioc_signs_zero_expiry() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-LIMIT-IOC",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    let info = send_tx_info(&frames[0]);
+    assert_eq!(info["Type"], 0);
+    assert_eq!(info["TimeInForce"], 0);
+    assert_eq!(info["OrderExpiry"], 0);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_market_order_without_quote_denies_locally() {
+    // Market orders require a cached quote to derive the worst-acceptable
+    // price; without one, dispatch fails and the order is denied. This
+    // guard exists so we never burn a nonce on an unpriced market order.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_market_order(
+        "O-MARKET-NO-QUOTE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+    );
+    cache_order(&cache, order.clone());
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("local denial should not return Err to the engine");
+    let reason = assert_local_order_denied_once(&mut rx, &state, "no cached quote").await;
+    assert!(reason.starts_with("VALIDATION_FAILED:"));
+
+    // Confirm the denied order did not consume or leak the initial nonce
+    let follow_up = make_limit_order(
+        "O-POST-NO-QUOTE-NONCE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, follow_up.clone());
+    client
+        .submit_order(submit_command(&follow_up))
+        .expect("follow-up limit order submit");
+    await_send_tx_count(&state, 1).await;
+    let frames = state.send_txs().await;
+    assert_eq!(send_tx_info(&frames[0])["Nonce"], TEST_NEXT_NONCE);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_fok_limit_order_denies_once_without_error() {
+    let (addr, state) = start_server().await;
+    let (client, mut rx, cache) = build_client(addr);
+
+    let order = make_limit_order(
+        "O-LIMIT-FOK",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Fok,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("local denial should not return Err to the engine");
+    assert_local_order_denied_once(&mut rx, &state, "UNSUPPORTED_TIME_IN_FORCE: FOK").await;
+}
+
+#[rstest]
+#[case::quote_quantity(
+    make_limit_order_with_quantity_options("O-LIMIT-QUOTE-QTY", true, None),
+    "UNSUPPORTED_QUOTE_QUANTITY"
+)]
+#[case::display_qty(
+    make_limit_order_with_quantity_options(
+        "O-LIMIT-DISPLAY-QTY",
+        false,
+        Some(Quantity::from("0.0010")),
+    ),
+    "VALIDATION_FAILED: Lighter orders do not support display_qty iceberg instructions"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_unsupported_quantity_options_deny_locally(
+    #[case] order: OrderAny,
+    #[case] expected_reason: &str,
+) {
+    let (addr, state) = start_server().await;
+    let (client, mut rx, cache) = build_client(addr);
+    cache_order(&cache, order.clone());
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("local denial should not return Err to the engine");
+    let reason = assert_local_order_denied_once(&mut rx, &state, expected_reason).await;
+    assert_eq!(reason, expected_reason);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_conditional_market_ioc_denies_once_without_error() {
+    let (addr, state) = start_server().await;
+    let (client, mut rx, cache) = build_client(addr);
+
+    let order = make_stop_market_order_with_tif(
+        "O-STOP-MARKET-IOC",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Ioc,
+    );
+    cache_order(&cache, order.clone());
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("local denial should not return Err to the engine");
+    assert_local_order_denied_once(&mut rx, &state, "positive expiry").await;
+}
+
+#[rstest]
+#[case(OrderType::StopMarket)]
+#[case(OrderType::StopLimit)]
+#[case(OrderType::MarketIfTouched)]
+#[case(OrderType::LimitIfTouched)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_spot_conditional_order_denies_locally(#[case] order_type: OrderType) {
+    let (addr, state) = start_server().await;
+    let (client, mut rx, cache) = build_client(addr);
+    cache
+        .borrow_mut()
+        .add_instrument(test_spot_instrument())
+        .expect("add spot instrument");
+
+    let order = make_conditional_order_for(
+        eth_spot_id(),
+        order_type,
+        &format!("O-SPOT-{order_type:?}"),
+        OrderSide::Buy,
+        Quantity::from("1.00"),
+        Price::from("1.2000"),
+        TimeInForce::Gtc,
+    );
+    cache_order(&cache, order.clone());
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("local denial should not return Err to the engine");
+    assert_local_order_denied_once(&mut rx, &state, "spot markets").await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_venue_rejection_emits_order_rejected() {
+    // Pins commit 5de009e15c: when the venue replies to a sendTx with a
+    // non-200 code, the adapter must emit a typed `OrderRejected` keyed on
+    // the head-of-queue pending CreateOrder cloid.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    // Install a rejection on the next sendTx ack.
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 21029,
+        "message": "insufficient margin",
+    }));
+
+    let order = make_limit_order(
+        "O-VENUE-REJECT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    // OrderSubmitted is optimistic; OrderRejected follows from the ack.
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+
+    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderRejected");
+
+    match rejected {
+        OrderEventAny::Rejected(r) => {
+            assert_eq!(r.client_order_id, order.client_order_id());
+            let reason = r.reason.as_str();
+            assert_eq!(reason, "LIGHTER_21029: insufficient margin");
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_acknowledged_create_failed_by_sequencer_emits_order_rejected() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 0,
+        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
+    }));
+
+    let order = make_limit_order(
+        "O-ACK-CREATE-REJECT",
+        OrderSide::Sell,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        true,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(&state, 1).await;
+    let first_info = send_tx_info(&state.send_txs().await[0]);
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    let rejected = next_order_event(&mut rx, Duration::from_secs(4))
+        .await
+        .expect("acknowledged create rejection");
+
+    match rejected {
+        OrderEventAny::Rejected(event) => {
+            assert_eq!(event.client_order_id, order.client_order_id());
+            assert!(
+                event.reason.contains("sequencer rejected"),
+                "unexpected rejection reason: {}",
+                event.reason,
+            );
+            assert!(
+                event.reason.contains("reduce only increases position"),
+                "unexpected rejection reason: {}",
+                event.reason,
+            );
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+
+    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
+
+    client
+        .submit_order(submit_command(&order))
+        .expect("resubmit");
+    await_send_tx_count(&state, 2).await;
+    let second_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(
+        second_info["ClientOrderIndex"],
+        first_info["ClientOrderIndex"],
+    );
+    assert_eq!(
+        second_info["Nonce"].as_i64(),
+        first_info["Nonce"].as_i64().map(|nonce| nonce + 1),
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_acknowledged_create_allows_delayed_active_order() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-ACK-CREATE-DELAYED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(&state, 1).await;
+    let info = send_tx_info(&state.send_txs().await[0]);
+    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
+    let mut active_order =
+        created_order_fixture(client_order_index, "281476929510500", "open", "0.0000");
+    // The book numbers its orders. That number never is the nonce that signed the create.
+    active_order["nonce"] = json!(281_476_929_510_500_i64);
+    state
+        .account_orders_responses
+        .lock()
+        .await
+        .push_back(http_orders_payload(&[], None));
+    *state.account_orders_response.lock().await = Some(http_orders_payload(&[active_order], None));
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 1,
+        "event_info": json!({"ae":""}).to_string(),
+    }));
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(7)).await;
+    let Some(OrderEventAny::Accepted(accepted)) = accepted else {
+        panic!("expected OrderAccepted, was {accepted:?}");
+    };
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.venue_order_id, "281476929510500".into());
+
+    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "delayed valid create must not be rejected",
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_account_order_event_wins_create_probe_race() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    state.tx_response_blocked.store(true, Ordering::Release);
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 0,
+        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
+    }));
+
+    let order = make_limit_order(
+        "O-ACK-CREATE-RACE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(&state, 1).await;
+    let info = send_tx_info(&state.send_txs().await[0]);
+    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = info["Nonce"].as_i64().unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+
+    await_tx_calls(&state, 1).await;
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {
+            "0": [account_all_orders_open_entry(
+                client_order_index,
+                "281476929510501",
+                &client_order_index.to_string(),
+                nonce,
+            )]
+        }
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+    state.tx_response_release.notify_one();
+    assert!(
+        next_event_matching(&mut rx, Duration::from_millis(2500), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await
+        .is_none(),
+        "account order event must prevent a probe rejection",
+    );
+    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 1);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::order_arrives(false)]
+#[case::transaction_failed(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_during_create_probe_preserves_identity(#[case] failed: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    state.tx_response_blocked.store(true, Ordering::Release);
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 0,
+        "event_info": json!({"ae":"reduce only increases position"}).to_string(),
+    }));
+
+    let order = make_limit_order(
+        "O-ACK-CREATE-RECONNECT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(&state, 1).await;
+    let info = send_tx_info(&state.send_txs().await[0]);
+    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = info["Nonce"].as_i64().unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_tx_calls(&state, 1).await;
+
+    let subscribe_count = state.subscribes().await.len();
+    state.close_after_next_frame.store(true, Ordering::Release);
+    let tickle = make_limit_order(
+        "O-ACK-CREATE-RECONNECT-TICKLE",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let tickle_id = tickle.client_order_id();
+    cache_order(&cache, tickle);
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            tickle_id,
+            Some(VenueOrderId::from("1")),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("reconnect tickle");
+    await_subscribe_count(&state, subscribe_count + 4).await;
+    state.tx_response_release.notify_one();
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_millis(500), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await
+        .is_none(),
+        "a stale-epoch transaction response must not reject the create",
+    );
+
+    if failed {
+        // Asked again, the transaction itself is proof on any connection
+        state.tx_response_blocked.store(false, Ordering::Release);
+        state.tx_responses.lock().await.push_back(json!({
+            "status": 0,
+            "event_info": json!({"ae":"reduce only increases position"}).to_string(),
+        }));
+        let rejected = next_event_matching(&mut rx, Duration::from_secs(3), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await;
+        assert!(
+            matches!(&rejected, Some(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
+                if event.client_order_id == order.client_order_id()),
+            "{rejected:?}"
+        );
+        client.disconnect().await.expect("disconnect");
+        return;
+    }
+
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {
+            "0": [account_all_orders_open_entry(
+                client_order_index,
+                "281476929510503",
+                &client_order_index.to_string(),
+                nonce,
+            )]
+        }
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::failed(0, "application_error", Some(OrderStatus::Rejected), 1)]
+#[case::executed_application_error(2, "application_error", Some(OrderStatus::Rejected), 1)]
+#[case::executed_after_two_reconnects(2, "valid", Some(OrderStatus::Accepted), 1)]
+#[case::post_only_rejection(2, "post_only", Some(OrderStatus::Rejected), 1)]
+#[case::unreceived(21500, "valid", None, 3)]
+#[case::wrong_receipt_account(2, "wrong_account", None, 1)]
+#[case::nonfinal_status(1, "application_error", None, 3)]
+#[case::malformed_application_error(2, "nonstring_error", None, 3)]
+#[case::missing_application_error(2, "missing_error", None, 3)]
+#[case::positional_application_result(2, "positional_event", None, 3)]
+#[case::failed_positional_application_result(0, "positional_event", Some(OrderStatus::Rejected), 1)]
+#[case::positional_order_receipt(2, "positional_order", None, 3)]
+#[case::positional_transaction_info(2, "positional_info", None, 3)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_checks_unanswered_create_receipt(
+    #[case] status: u32,
+    #[case] event_shape: &str,
+    #[case] expected: Option<OrderStatus>,
+    #[case] lookups: usize,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    assert!(client.retain_unresolved_submissions());
+    let post_only = event_shape == "post_only";
+
+    let order = make_limit_order(
+        "O-RECONNECT-RECEIPT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        if post_only {
+            TimeInForce::Gtc
+        } else {
+            TimeInForce::Ioc
+        },
+        post_only,
+        false,
+    );
+
+    let cloid = order.client_order_id();
+    let venue_id = VenueOrderId::new("281476929510555");
+
+    // Receipt fields captured from Lighter mainnet `/tx` with identifiers replaced
+    let mut receipt = load_json("http_create_order_receipt_event.json");
+    receipt["to"]["u"] = json!("__CLOID_INDEX__");
+    receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX);
+    let reason = "reduce only increases position";
+
+    match event_shape {
+        "valid" | "post_only" | "positional_info" => {}
+        "application_error" => receipt = json!({"ae": reason}),
+        "wrong_account" => receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX + 1),
+        "nonstring_error" => receipt["ae"] = json!(4),
+        "missing_error" => {
+            receipt.as_object_mut().unwrap().remove("ae");
+        }
+        "positional_event" => receipt = json!(["post-only"]),
+        "positional_order" => {
+            receipt["to"] = json!([receipt["to"]["i"], "__CLOID_INDEX__", TEST_ACCOUNT_INDEX]);
+        }
+        _ => unreachable!(),
+    }
+
+    let mut tx = if status == 21500 {
+        json!({"code":21500,"message":"transaction not found"})
+    } else {
+        json!({"status":status,"event_info":receipt.to_string()})
+    };
+
+    if event_shape == "positional_info" {
+        tx["info"] = json!(json!(["__CLOID_INDEX__"]).to_string());
+    }
+
+    state
+        .tx_responses
+        .lock()
+        .await
+        .extend(std::iter::repeat_n(tx, lookups));
+    let mut receipt_requested = state.tx_response_started.subscribe();
+    let reconnect_again = expected == Some(OrderStatus::Accepted);
+    state
+        .tx_response_blocked
+        .store(reconnect_again, Ordering::Release);
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == cloid,
+    ));
+    await_tx_calls(&state, lookups).await;
+
+    if reconnect_again {
+        tokio::time::timeout(Duration::from_secs(2), receipt_requested.recv())
+            .await
+            .expect("receipt lookup started before reconnect")
+            .expect("receipt lookup notification");
+        let mut nonce_requests = state.next_nonce_requested.subscribe();
+        state.force_close_sockets();
+        tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
+            .await
+            .expect("nonce refresh after second reconnect")
+            .expect("nonce refresh notification");
+        state.tx_response_release.notify_one();
+    }
+
+    if post_only {
+        assert!(
+            next_order_event(&mut rx, Duration::from_millis(200))
+                .await
+                .is_none()
+        );
+
+        let info = send_tx_info(&state.send_txs().await[0]);
+        let index = info["ClientOrderIndex"].as_i64().unwrap();
+        let nonce = info["Nonce"].as_i64().unwrap();
+        let mut venue_order =
+            account_all_orders_open_entry(index, venue_id.as_str(), &index.to_string(), nonce);
+        venue_order["order_index"] = receipt["to"]["i"].clone();
+        venue_order["status"] = json!("canceled-post-only");
+        venue_order["time_in_force"] = json!("post-only");
+        state.push_frame(&json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [venue_order]},
+        }));
+    }
+
+    let received = next_order_event(&mut rx, Duration::from_millis(500)).await;
+
+    let expected_reason = match event_shape {
+        "post_only" => "post-only",
+        "positional_event" => "transaction failed without an application error",
+        _ => reason,
+    };
+
+    match expected {
+        Some(OrderStatus::Accepted) => assert!(matches!(received,
+            Some(OrderEventAny::Accepted(event)) if event.client_order_id == cloid && event.venue_order_id == venue_id)),
+        Some(OrderStatus::Rejected) => assert!(matches!(received,
+            Some(OrderEventAny::Rejected(event)) if event.client_order_id == cloid
+                && event.reason.contains(expected_reason) && event.due_post_only == post_only)),
+        None => {
+            assert_eq!(received, None);
+        }
+        _ => unreachable!(),
+    }
+
+    assert_eq!(state.send_txs().await.len(), 1);
+    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
+    // Only an order that can rest is looked up by its client index
+    assert_eq!(
+        state.account_orders_calls.load(Ordering::Relaxed),
+        usize::from(post_only),
+    );
+    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
+    client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_reconnect_rejects_create_superseded_at_its_nonce() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    let connections_before = state.total_connections.load(Ordering::Acquire);
+
+    let original = make_limit_order(
+        "O-UNANSWERED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    let original_id = original.client_order_id();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    state.close_after_next_frame.store(true, Ordering::Release);
+    cache_order(&cache, original.clone());
+    client.submit_order(submit_command(&original)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == original_id,
+    ));
+    wait_until_async(
+        || async {
+            state.total_connections.load(Ordering::Acquire) > connections_before
+                && state.tx_calls.load(Ordering::Acquire) > 0
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    await_tx_calls(&state, 3).await;
+
+    let replacement = make_limit_order(
+        "O-REPLACEMENT",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let replacement_id = replacement.client_order_id();
+    cache_order(&cache, replacement.clone());
+    client.submit_order(submit_command(&replacement)).unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(event)) if event.client_order_id == replacement_id,
+    ));
+    await_send_tx_count(&state, 2).await;
+    let frames = state.send_txs().await;
+    let chain_id = state.chain_id.load(Ordering::Relaxed);
+    let original_info = send_tx_info(&frames[0]);
+    let replacement_info = send_tx_info(&frames[1]);
+    let replacement_index = replacement_info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = original_info["Nonce"].as_i64().unwrap();
+    assert_eq!(replacement_info["Nonce"], nonce);
+    let original_hash = order_tx_hash(send_tx_type(&frames[0]), &original_info, chain_id);
+    let replacement_hash = order_tx_hash(send_tx_type(&frames[1]), &replacement_info, chain_id);
+    assert_ne!(original_hash, replacement_hash);
+
+    let proof = json!({
+        "type": "update/account_tx",
+        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
+        "txs": [{
+            "type": send_tx_type(&frames[1]),
+            "status": 2,
+            "hash": replacement_hash,
+            "account_index": TEST_ACCOUNT_INDEX,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": nonce,
+            "event_info": r#"{"ae":""}"#,
+        }],
+    });
+
+    for (field, value) in [
+        ("account_index", json!(TEST_ACCOUNT_INDEX + 1)),
+        ("api_key_index", json!(TEST_API_KEY_INDEX + 1)),
+        ("nonce", json!(nonce + 1)),
+        ("status", json!(1)),
+        ("type", json!(7)),
+        ("hash", json!("0x")),
+        ("nonce", json!("not a nonce")),
+    ] {
+        let mut unproven = proof.clone();
+        unproven["txs"][0][field] = value;
+        state.push_frame(&unproven);
+    }
+
+    let venue_id = VenueOrderId::new("281476929510556");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {"0": [account_all_orders_open_entry(
+            replacement_index,
+            venue_id.as_str(),
+            &replacement_index.to_string(),
+            TEST_ORDER_NONCE,
+        )]},
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(event))
+            if event.client_order_id == replacement_id && event.venue_order_id == venue_id,
+    ));
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(50))
+            .await
+            .is_none()
+    );
+
+    state.push_frame(&proof);
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Rejected(event))
+            if event.client_order_id == original_id
+                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+                && !event.due_post_only,
+    ));
+    assert_eq!(state.send_txs().await.len(), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::executed("executed")]
+#[case::unknown("unknown")]
+#[case::wrong_nonce("wrong_nonce")]
+#[case::delayed_history("delayed_history")]
+#[case::in_progress("in_progress")]
+#[case::reused_active_index("reused_active_index")]
+#[case::drained("drained")]
+#[case::retained("retained")]
+#[case::drained_unknown("drained_unknown")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_recovers_unanswered_ioc_on_connected_socket(#[case] scenario: &str) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 4).await;
+    let connections_before = state.total_connections.load(Ordering::Acquire);
+    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+
+    let venue_id = VenueOrderId::new("562947905631053");
+    let mut receipt = load_json("http_create_order_receipt_event.json");
+    receipt["to"]["i"] = json!(venue_id.as_str().parse::<i64>().unwrap());
+    receipt["to"]["u"] = json!(index);
+    receipt["to"]["a"] = json!(TEST_ACCOUNT_INDEX);
+
+    let mut tx = if matches!(scenario, "unknown" | "drained_unknown") {
+        json!({"code": 21500, "message": "transaction not found"})
+    } else {
+        json!({"status": 2, "event_info": receipt.to_string()})
+    };
+
+    if scenario == "wrong_nonce" {
+        tx["nonce"] = json!(nonce + 1);
+    }
+
+    state.tx_responses_by_nonce.lock().await.insert(nonce, tx);
+
+    let mut terminal =
+        http_order_fixture(venue_id.as_str(), &index.to_string(), "canceled", "0.0020");
+    terminal["nonce"] = json!(nonce);
+    terminal["remaining_base_amount"] = json!("0.0030");
+    terminal["time_in_force"] = json!("immediate-or-cancel");
+    let mut reused = http_order_fixture("562947905631054", &index.to_string(), "filled", "0.0050");
+    reused["nonce"] = json!(nonce);
+    let mut latest = reused.clone();
+    if scenario == "reused_active_index" {
+        latest["status"] = json!("open");
+        latest["filled_base_amount"] = json!("0.0000");
+    }
+
+    let in_progress = scenario == "in_progress";
+    if in_progress {
+        latest = terminal.clone();
+        latest["status"] = json!("in-progress");
+    }
+
+    *state.account_orders_response.lock().await = Some(http_orders_payload(&[latest], None));
+    *state.active_orders_response.lock().await = Some(json!("unavailable active-orders endpoint"));
+
+    let history = http_orders_payload(&[reused.clone(), terminal], None);
+    let delayed_history = scenario == "delayed_history";
+    *state.inactive_orders_response.lock().await = Some(if delayed_history {
+        http_orders_payload(&[reused], None)
+    } else {
+        history.clone()
+    });
+
+    let mut trade = http_trade_fixture(19_209_006_991, 0);
+    trade["size"] = json!("0.0020");
+    trade["usd_amount"] = json!("4.70546");
+    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [trade.clone()]}));
+
+    if delayed_history {
+        query_submitted_order(&client, cloid);
+        wait_until_async(
+            || async {
+                state.account_orders_calls.load(Ordering::Acquire) == 1
+                    && state.inactive_orders_calls.load(Ordering::Acquire) == 1
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(
+            next_order_event(&mut rx, Duration::from_millis(400))
+                .await
+                .is_none()
+        );
+        *state.account_orders_response.lock().await = None;
+        *state.inactive_orders_response.lock().await = Some(history);
+    }
+
+    if matches!(scenario, "drained" | "retained" | "drained_unknown") {
+        assert_eq!(
+            client
+                .dispatch
+                .drain_pending_sendtx(client.ws_client.connection_epoch())
+                .len(),
+            1
+        );
+        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
+    }
+
+    if matches!(
+        scenario,
+        "reused_active_index" | "drained" | "retained" | "drained_unknown"
+    ) {
+        let cmd = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(eth_perp_id()),
+            Some(cloid),
+            None,
+            None,
+            None,
+        );
+
+        for worker in [false, true] {
+            let error = generate_order_status_report(&client, &cmd, worker)
+                .await
+                .expect_err("targeted report must not confirm a reused client index");
+            assert_eq!(
+                error.to_string(),
+                "Lighter order report deferred pending the unanswered IOC receipt"
+            );
+        }
+
+        let cached = cache.borrow().order_owned(&cloid).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Submitted);
+        assert_eq!(cached.venue_order_id(), None);
+        assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 0);
+    }
+
+    if scenario == "retained" {
+        let diagnostic = SubmissionRecoveryExhausted {
+            trader_id: trader_id(),
+            client_id: Some(client_id()),
+            strategy_id: strategy_id(),
+            instrument_id: eth_perp_id(),
+            client_order_id: cloid,
+            source: SubmissionRecoverySource::Inflight,
+            retry_count: 5,
+            ts_event: UnixNanos::default(),
+        };
+        nautilus_common::msgbus::publish_any(
+            MessagingSwitchboard::submission_recovery_exhausted_topic(),
+            &diagnostic,
+        );
+        assert!(client.retained_iocs.lock().contains(&cloid));
+        let cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            true,
+            Some(eth_perp_id()),
+            None,
+            None,
+            None,
+            None,
+        );
+        // The slow recovery must run after the native budget expires, independently
+        // of the old ACK queue and without dispatching a new signed order.
+        drop(client.generate_order_status_reports_task(&cmd).unwrap());
+    } else {
+        query_submitted_order(&client, cloid);
+    }
+    await_tx_calls(&state, 1 + usize::from(delayed_history)).await;
+
+    let recovered = !matches!(scenario, "unknown" | "wrong_nonce" | "drained_unknown");
+    if recovered {
+        let accepted = next_order_event(&mut rx, Duration::from_secs(3))
+            .await
+            .expect("receipt recovered acceptance");
+        assert!(matches!(&accepted, OrderEventAny::Accepted(event)
+            if event.client_order_id == cloid && event.venue_order_id == venue_id));
+        cache.borrow_mut().update_order(&accepted).unwrap();
+
+        let filled = next_order_event(&mut rx, Duration::from_secs(5))
+            .await
+            .expect("actual partial fill from trade history");
+        assert!(matches!(&filled, OrderEventAny::Filled(event)
+            if event.client_order_id == cloid && event.venue_order_id == venue_id
+                && event.last_qty == Quantity::from("0.0020")
+                && event.last_px == Price::from("2352.73")
+                && event.trade_id == TradeId::from("19209006991")));
+        cache.borrow_mut().update_order(&filled).unwrap();
+
+        let canceled = next_order_event(&mut rx, Duration::from_secs(3))
+            .await
+            .expect("IOC canceled after its partial fill");
+        assert!(matches!(&canceled, OrderEventAny::Canceled(event)
+            if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)));
+        cache.borrow_mut().update_order(&canceled).unwrap();
+
+        state.push_frame(&json!({
+            "type": "update/account_all_trades",
+            "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+            "trades": {"0": [trade]},
+        }));
+    }
+
+    assert!(
+        next_event_matching(&mut rx, Duration::from_millis(400), |event| matches!(
+            event,
+            ExecutionEvent::Order(_)
+                | ExecutionEvent::Report(ExecutionReport::Fill(_) | ExecutionReport::Order(_))
+        ))
+        .await
+        .is_none()
+    );
+    let cached = cache.borrow().order_owned(&cloid).unwrap();
+
+    if recovered {
+        assert_eq!(cached.status(), OrderStatus::Canceled);
+        assert_eq!(cached.venue_order_id(), Some(venue_id));
+        assert_eq!(cached.filled_qty(), Quantity::from("0.0020"));
+    } else {
+        assert_eq!(cached.status(), OrderStatus::Submitted);
+        assert_eq!(cached.venue_order_id(), None);
+        assert_eq!(cached.filled_qty(), Quantity::zero(4));
+    }
+
+    assert_eq!(state.send_txs().await.len(), 1);
+    assert_eq!(
+        state.tx_calls.load(Ordering::Relaxed),
+        1 + usize::from(delayed_history)
+    );
+    assert_eq!(
+        state.inactive_orders_calls.load(Ordering::Relaxed),
+        usize::from(recovered) + usize::from(delayed_history),
+    );
+    assert_eq!(
+        state.trades_calls.load(Ordering::Relaxed),
+        usize::from(recovered)
+    );
+    assert_eq!(state.active_orders_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        state.total_connections.load(Ordering::Acquire),
+        connections_before
+    );
+
+    if scenario == "executed" {
+        assert_late_response_preserves_create(&client, &mut rx, &cache, &state).await;
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::full("0.0050", "0.0030", "7.05819", false)]
+#[case::reduced("0.0040", "0.0020", "4.70546", false)]
+#[case::invalid_trade("0.0050", "0.0030", "7.05819", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_retries_unanswered_filled_ioc_until_trade_history_is_complete(
+    #[case] quantity: &str,
+    #[case] last_qty: &str,
+    #[case] usd_amount: &str,
+    #[case] invalid_trade: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    await_subscribe_count(&state, 4).await;
+    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+
+    let venue_id = VenueOrderId::new("562947905631053");
+    let receipt = json!({
+        "m": TEST_MARKET_INDEX,
+        "to": {"i": 562_947_905_631_053_i64, "u": index, "a": TEST_ACCOUNT_INDEX},
+        "ae": "",
+    });
+    state.tx_responses_by_nonce.lock().await.insert(
+        nonce,
+        json!({"status": 2, "event_info": receipt.to_string()}),
+    );
+    let mut terminal =
+        http_order_fixture(venue_id.as_str(), &index.to_string(), "filled", quantity);
+    terminal["time_in_force"] = json!("immediate-or-cancel");
+    terminal["remaining_base_amount"] = json!("0.0000");
+    terminal["nonce"] = json!(nonce);
+    *state.account_orders_response.lock().await = Some(http_orders_payload(&[terminal], None));
+
+    let mut first = http_trade_fixture(19_209_006_991, 0);
+    first["size"] = json!("0.0020");
+    first["usd_amount"] = json!("4.70546");
+    let mut second = http_trade_fixture(19_209_006_992, 0);
+    second["size"] = json!(last_qty);
+    second["usd_amount"] = json!(usd_amount);
+    let mut initial_trades = vec![first.clone()];
+
+    if invalid_trade {
+        let mut invalid = second.clone();
+        invalid["timestamp"] = json!(-1);
+        initial_trades.push(invalid);
+    }
+
+    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": initial_trades}));
+
+    query_submitted_order(&client, cloid);
+    wait_until_async(
+        || async { state.trades_calls.load(Ordering::Acquire) == 1 },
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(400))
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        cache.borrow().order_owned(&cloid).unwrap().venue_order_id(),
+        None
+    );
+
+    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [second, first]}));
+    query_submitted_order(&client, cloid);
+    let accepted = next_order_event(&mut rx, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(matches!(&accepted, OrderEventAny::Accepted(event)
+        if event.client_order_id == cloid && event.venue_order_id == venue_id));
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    if quantity != "0.0050" {
+        let updated = next_order_event(&mut rx, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(matches!(&updated, OrderEventAny::Updated(event)
+            if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)
+                && event.quantity == Quantity::from(quantity)));
+        cache.borrow_mut().update_order(&updated).unwrap();
+    }
+
+    for (trade_id, qty) in [("19209006991", "0.0020"), ("19209006992", last_qty)] {
+        let fill = next_order_event(&mut rx, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(matches!(&fill, OrderEventAny::Filled(event)
+            if event.client_order_id == cloid && event.venue_order_id == venue_id
+                && event.trade_id == TradeId::from(trade_id) && event.last_qty == Quantity::from(qty)));
+        cache.borrow_mut().update_order(&fill).unwrap();
+    }
+
+    let cached = cache.borrow().order_owned(&cloid).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Filled);
+    assert_eq!(cached.quantity(), Quantity::from(quantity));
+    assert_eq!(cached.filled_qty(), Quantity::from(quantity));
+    assert_eq!(state.send_txs().await.len(), 1);
+    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_unanswered_conditional_ioc_can_report_pending_trigger() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let order = make_conditional_order_for(
+        eth_perp_id(),
+        OrderType::StopLimit,
+        "O-RESTING-CONDITIONAL-IOC",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2400.00"),
+        TimeInForce::Ioc,
+    );
+    let cloid = order.client_order_id();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).unwrap();
+    await_send_tx_count(&state, 1).await;
+    let info = send_tx_info(&state.send_txs().await[0]);
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    let venue_id = VenueOrderId::new("562947905631062");
+    let mut pending =
+        http_order_fixture(venue_id.as_str(), &index.to_string(), "pending", "0.0000");
+    pending["type"] = json!("stop-loss-limit");
+    pending["price"] = json!("2401.00");
+    pending["trigger_price"] = json!("2400.00");
+    pending["time_in_force"] = json!("immediate-or-cancel");
+    *state.account_orders_response.lock().await = Some(http_orders_payload(&[pending], None));
+
+    query_submitted_order(&client, cloid);
+
+    let report = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await;
+
+    assert!(
+        matches!(report, Some(ExecutionEvent::Report(ExecutionReport::Order(report)))
+        if report.client_order_id == Some(cloid) && report.venue_order_id == venue_id
+            && report.order_type == OrderType::StopLimit && report.order_status == OrderStatus::Accepted)
+    );
+    assert_eq!(state.tx_calls.load(Ordering::Relaxed), 0);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_unanswered_ioc_preserves_zero_fill_cancel_held_by_modify() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let peer = ClientOrderId::new("O-IOC-MODIFY-PEER");
+    let (_, peer_venue) = seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        peer.as_str(),
+        "562947905631061",
+    )
+    .await;
+    let modify = modify_command(peer, peer_venue, "2362.00");
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client.modify_order(modify).unwrap();
+    await_send_tx_count(&state, 2).await;
+    let modify_frame = &state.send_txs().await[1];
+    let modify_hash = order_tx_hash(
+        send_tx_type(modify_frame),
+        &send_tx_info(modify_frame),
+        state.chain_id.load(Ordering::Relaxed),
+    );
+
+    let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+    let venue_id = VenueOrderId::new("562947905631053");
+    let receipt = json!({
+        "m": TEST_MARKET_INDEX,
+        "to": {"i": 562_947_905_631_053_i64, "u": index, "a": TEST_ACCOUNT_INDEX},
+        "ae": "",
+    });
+    state.tx_responses_by_nonce.lock().await.insert(
+        nonce,
+        json!({"status": 2, "event_info": receipt.to_string()}),
+    );
+    let mut terminal =
+        http_order_fixture(venue_id.as_str(), &index.to_string(), "canceled", "0.0000");
+    terminal["time_in_force"] = json!("immediate-or-cancel");
+    terminal["nonce"] = json!(nonce);
+    *state.account_orders_response.lock().await = Some(http_orders_payload(&[terminal], None));
+
+    query_submitted_order(&client, cloid);
+    wait_until_async(
+        || async { state.account_orders_calls.load(Ordering::Acquire) == 1 },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    assert!(
+        next_order_event(&mut rx, Duration::from_millis(200))
+            .await
+            .is_none()
+    );
+
+    state.push_frame(&json!({"type": "jsonapi/sendtx", "tx_hash": modify_hash,
+        "code": 21149, "message": "integrator is not approved"}));
+
+    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    match rejected {
+        OrderEventAny::ModifyRejected(event) => {
+            assert_eq!(event.client_order_id, peer);
+        }
+        event => panic!("unexpected modify outcome {event:?}"),
+    }
+
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(matches!(&accepted, OrderEventAny::Accepted(event)
+        if event.client_order_id == cloid && event.venue_order_id == venue_id));
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    let canceled = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(matches!(&canceled, OrderEventAny::Canceled(event)
+        if event.client_order_id == cloid && event.venue_order_id == Some(venue_id)));
+    cache.borrow_mut().update_order(&canceled).unwrap();
+    let order = cache.borrow().order_owned(&cloid).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), Quantity::zero(4));
+    assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
+    client.disconnect().await.unwrap();
+}
+
+async fn submit_unanswered_ioc(
+    client: &LighterExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+) -> (ClientOrderId, i64, i64) {
+    let order = make_limit_order(
+        "O-UNANSWERED-IOC-QUERY",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Ioc,
+        false,
+        false,
+    );
+    let baseline = state.send_txs().await.len();
+    let cloid = order.client_order_id();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    cache_order(cache, order.clone());
+    client.submit_order(submit_command(&order)).unwrap();
+    await_send_tx_count(state, baseline + 1).await;
+    let info = send_tx_info(&state.send_txs().await[baseline]);
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = info["Nonce"].as_i64().unwrap();
+    let submitted = next_order_event(rx, Duration::from_secs(2))
+        .await
+        .expect("submitted IOC");
+    assert!(
+        matches!(&submitted, OrderEventAny::Submitted(event) if event.client_order_id == cloid)
+    );
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    (cloid, index, nonce)
+}
+
+fn query_submitted_order(client: &LighterExecutionClient, cloid: ClientOrderId) {
+    client
+        .query_order(QueryOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            cloid,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+}
+
+async fn assert_late_response_preserves_create(
+    client: &LighterExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+) {
+    let later = make_limit_order(
+        "O-SECOND-SUBMISSION",
+        OrderSide::Sell,
+        Quantity::from("0.0100"),
+        Price::from("2362.42"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let cloid = later.client_order_id();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    cache_order(cache, later.clone());
+    client.submit_order(submit_command(&later)).unwrap();
+    await_send_tx_count(state, 2).await;
+    let info = send_tx_info(&state.send_txs().await[1]);
+    let index = info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = info["Nonce"].as_i64().unwrap();
+    let submitted = next_order_event(rx, Duration::from_secs(2)).await.unwrap();
+    assert!(matches!(submitted, OrderEventAny::Submitted(event) if event.client_order_id == cloid));
+
+    state.push_frame(
+        &json!({"type": "jsonapi/sendtx", "code": 21149, "message": "integrator is not approved"}),
+    );
+    assert!(
+        next_order_event(rx, Duration::from_millis(400))
+            .await
+            .is_none()
+    );
+
+    let mut accepted_order = http_order_fixture("999002", &index.to_string(), "open", "0.0000");
+    accepted_order["nonce"] = json!(nonce);
+    accepted_order["is_ask"] = json!(true);
+    accepted_order["side"] = json!("sell");
+    accepted_order["initial_base_amount"] = json!("0.0100");
+    accepted_order["remaining_base_amount"] = json!("0.0100");
+    accepted_order["price"] = json!("2362.42");
+    state.push_frame(&json!({
+        "channel": format!("account_all_orders:{}", TEST_ACCOUNT_INDEX),
+        "type": "update/account_all_orders",
+        "orders": { "0": [accepted_order] },
+    }));
+    assert!(matches!(
+        next_order_event(rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(event)) if event.client_order_id == cloid,
+    ));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_acknowledged_create_pending_final_remains_reconcilable() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    state.tx_responses.lock().await.extend((0..3).map(|_| {
+        json!({
+            "status": 3,
+            "event_info": json!({"ae":""}).to_string(),
+        })
+    }));
+
+    let order = make_limit_order(
+        "O-ACK-CREATE-PENDING-FINAL",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(&state, 1).await;
+    let info = send_tx_info(&state.send_txs().await[0]);
+    let client_order_index = info["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = info["Nonce"].as_i64().unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+
+    await_tx_calls(&state, 3).await;
+    assert_eq!(state.account_orders_calls.load(Ordering::Relaxed), 3);
+    assert!(
+        next_event_matching(&mut rx, Duration::from_millis(200), |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await
+        .is_none(),
+        "pending-final transaction status must remain unresolved",
+    );
+
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {
+            "0": [account_all_orders_open_entry(
+                client_order_index,
+                "281476929510502",
+                &client_order_index.to_string(),
+                nonce,
+            )]
+        }
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(_)),
+    ));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_order_subscription_error_does_not_reject() {
+    // A bare subscription error (30003 "Already Subscribed", typical of
+    // reconnect replay) arriving while a create is pending is outside the
+    // venue's transaction code range: it must not pop the pending queue and
+    // must not emit OrderRejected for the live order.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    // Respond to the sendTx with a wrapped bare error instead of an ack so
+    // the create entry is still pending when the frame is classified.
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "error": {"code": 30003, "message": "Already Subscribed to : ticker:3"},
+    }));
+
+    let order = make_limit_order(
+        "O-SUB-ERROR",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+
+    let follow_up = next_order_event(&mut rx, Duration::from_secs(1)).await;
+    assert!(
+        follow_up.is_none(),
+        "subscription error must not reject the pending order, was {follow_up:?}",
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+const RATE_LIMITED: &str = "Too Many Requests!: L1Address ratelimit reached \
+    0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed";
+
+#[rstest]
+#[case::nested(false)]
+#[case::flat(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejection_echoing_request_id_rejects_its_order(#[case] flat: bool) {
+    // The venue rejects a rate-limited sendTx with a frame that carries no
+    // `tx_hash` and a code outside the transaction range, echoing only the
+    // request ID. The ID names the signed transaction, so its order is
+    // rejected and its nonce, still the latest issued, is signed again.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let baseline = state.send_txs().await.len();
+    let mut completions = state.send_tx_completed.subscribe();
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let order = make_limit_order(
+        "O-RATE-LIMITED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_completions(&mut completions, 1).await;
+
+    let frame = state.send_txs().await[baseline].clone();
+    let info = send_tx_info(&frame);
+    let tx_hash = order_tx_hash(14, &info, state.chain_id.load(Ordering::Relaxed));
+    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
+
+    let error = if flat {
+        json!({"type": "error", "code": 23000, "message": RATE_LIMITED, "id": frame["data"]["id"]})
+    } else {
+        json!({"error": {"code": 23000, "message": RATE_LIMITED}, "id": frame["data"]["id"]})
+    };
+
+    state.push_frame(&error);
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+
+    match next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderRejected")
+    {
+        OrderEventAny::Rejected(r) => {
+            assert_eq!(r.client_order_id, order.client_order_id());
+            assert_eq!(r.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
+        }
+        other => panic!("expected OrderRejected, was {other:?}"),
+    }
+
+    let retry = make_limit_order(
+        "O-RATE-LIMITED-RETRY",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, retry.clone());
+    client
+        .submit_order(submit_command(&retry))
+        .expect("submit retry");
+    await_send_tx_count(&state, baseline + 2).await;
+    assert_eq!(
+        send_tx_info(&state.send_txs().await[baseline + 1])["Nonce"],
+        info["Nonce"],
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
+    // Three creates in flight, as when a burst exceeds the venue's rate limit:
+    // the first two are rate-limited and the third, signed after a rejected
+    // nonce, is refused for its nonce. The rejections arrive out of order and
+    // name their transactions only by request ID. Each rejects its own order,
+    // the invalid nonce refreshes the baseline, and the next order re-signs the
+    // first rejected nonce, since rejected transactions consume none.
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let baseline = state.send_txs().await.len();
+    let mut orders = Vec::new();
+    let mut completions = state.send_tx_completed.subscribe();
+    for i in 0..3 {
+        *state.next_send_tx_ack.lock().await = Some(Value::Null);
+        let order = make_limit_order(
+            &format!("O-IN-FLIGHT-{i}"),
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        );
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(&order)).expect("submit");
+        // The mock records the request before it consumes the one-shot override.
+        await_send_tx_completions(&mut completions, 1).await;
+        orders.push(order);
+    }
+
+    let frames = state.send_txs().await;
+    let sent = &frames[baseline..baseline + 3];
+    for (i, frame) in sent.iter().enumerate() {
+        assert_eq!(
+            send_tx_info(frame)["Nonce"],
+            json!(TEST_NEXT_NONCE + i as i64)
+        );
+    }
+
+    let first_reason = format!("{RATE_LIMITED} (first request)");
+    let second_reason = format!("{RATE_LIMITED} (second request)");
+
+    for (i, code, message) in [
+        (2, 21104, "invalid nonce"),
+        (1, 23000, second_reason.as_str()),
+        (0, 23000, first_reason.as_str()),
+    ] {
+        state.push_frame(&json!({
+            "error": {"code": code, "message": message},
+            "id": sent[i]["data"]["id"],
+        }));
+    }
+
+    let mut rejected = std::collections::HashMap::new();
+    while rejected.len() < 3 {
+        match next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .expect("expected an order event")
+        {
+            OrderEventAny::Submitted(_) => {}
+            OrderEventAny::Rejected(r) => {
+                rejected.insert(r.client_order_id, r.reason.to_string());
+            }
+            other => panic!("expected OrderSubmitted or OrderRejected, was {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        rejected[&orders[0].client_order_id()],
+        format!("LIGHTER_23000: {first_reason}")
+    );
+    assert_eq!(
+        rejected[&orders[1].client_order_id()],
+        format!("LIGHTER_23000: {second_reason}")
+    );
+    assert_eq!(
+        rejected[&orders[2].client_order_id()],
+        "LIGHTER_21104: invalid nonce"
+    );
+
+    let next = make_limit_order(
+        "O-AFTER-REJECTIONS",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    cache_order(&cache, next.clone());
+    submit_until_nonce_ready(&client, &mut rx, &next).await;
+    await_send_tx_count(&state, baseline + 4).await;
+    assert_eq!(
+        send_tx_info(&state.send_txs().await[baseline + 3])["Nonce"],
+        json!(TEST_NEXT_NONCE)
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_rejection_echoing_request_id_emits_cancel_rejected() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-CANCEL-RATE-LIMITED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("281476929510112");
+    cache_pending_cancel_order(&cache, order, venue_order_id);
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let baseline = state.send_txs().await.len();
+
+    let cmd = CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        eth_perp_id(),
+        client_order_id,
+        Some(venue_order_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.cancel_order(cmd).expect("cancel_order");
+    await_send_tx_count(&state, baseline + 1).await;
+
+    let frame = state.send_txs().await[baseline].clone();
+    assert_eq!(send_tx_type(&frame), 15);
+    let tx_hash = cancel_tx_hash(
+        &send_tx_info(&frame),
+        state.chain_id.load(Ordering::Relaxed),
+    );
+    assert_eq!(frame["data"]["id"], json!(format!("tx:{tx_hash}")));
+
+    state.push_frame(&json!({
+        "error": {"code": 23000, "message": RATE_LIMITED},
+        "id": frame["data"]["id"],
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderCancelRejected")
+    {
+        OrderEventAny::CancelRejected(e) => {
+            assert_eq!(e.client_order_id, client_order_id);
+            assert_eq!(e.venue_order_id, Some(venue_order_id));
+            assert_eq!(e.reason.as_str(), format!("LIGHTER_23000: {RATE_LIMITED}"));
+        }
+        other => panic!("expected OrderCancelRejected, was {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_order_signs_cancel_sendtx() {
+    let (addr, state) = start_server().await;
+    let (mut client, _rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let order = make_limit_order(
+        "O-CANCEL-1",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    cache_order(&cache, order);
+
+    let voi = VenueOrderId::from("281476929510110");
+
+    let cmd = CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        eth_perp_id(),
+        client_order_id,
+        Some(voi),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.cancel_order(cmd).expect("cancel_order");
+    await_send_tx_count(&state, 1).await;
+
+    let frames = state.send_txs().await;
+    assert_eq!(send_tx_type(&frames[0]), 15); // CancelOrder
+    let info = send_tx_info(&frames[0]);
+    assert_eq!(info["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(info["Index"], 281_476_929_510_110_i64);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+async fn cancel_before_acceptance(
+    client: &LighterExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> (ClientOrderId, [Value; 2]) {
+    let order = make_limit_order(
+        "O-CANCEL-EARLY",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    cache_order(cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(state, 1).await;
+
+    let submitted = next_order_event(rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+    let pending_cancel = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+        trader_id(),
+        strategy_id(),
+        eth_perp_id(),
+        client_order_id,
+        Some(account_id()),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+    ));
+
+    for event in [&submitted, &pending_cancel] {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            client_order_id,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .expect("cancel_order");
+    await_send_tx_count(state, 2).await;
+    let frames = state
+        .send_txs()
+        .await
+        .try_into()
+        .expect("create and cancel");
+    (client_order_id, frames)
+}
+
+#[rstest]
+#[case::canceled("open", false)]
+#[case::venue_rejected("open", true)]
+#[case::create_ended_first("canceled", true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_before_acceptance_targets_client_order_index(
+    #[case] create_status: &str,
+    #[case] rejected: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let venue_order_id = VenueOrderId::from("281476929510113");
+    let (client_order_id, [create_frame, cancel_frame]) =
+        cancel_before_acceptance(&client, &cache, &state, &mut rx).await;
+    let create = send_tx_info(&create_frame);
+    let client_order_index = create["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = create["Nonce"].as_i64().unwrap();
+    let cancel = send_tx_info(&cancel_frame);
+    let mut entry = account_all_orders_open_entry(
+        client_order_index,
+        venue_order_id.as_str(),
+        &client_order_index.to_string(),
+        nonce,
+    );
+
+    let orders_frame = |entry: &Value| {
+        json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [entry]}
+        })
+    };
+
+    let create_ended = create_status == "canceled";
+
+    // The create resolves before the cancel
+    entry["status"] = json!(create_status);
+    state.push_frame(&orders_frame(&entry));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+
+    if rejected {
+        state.push_frame(&json!({
+            "error": {"code": 21727, "message": "order is not cancelable"},
+            "id": cancel_frame["data"]["id"],
+        }));
+    } else {
+        entry["status"] = json!("canceled");
+        state.push_frame(&orders_frame(&entry));
+    }
+
+    let outcome = next_order_event(&mut rx, Duration::from_secs(2)).await;
+
+    let late_rejection = if create_ended {
+        next_order_event(&mut rx, Duration::from_secs(2)).await
+    } else {
+        None
+    };
+
+    assert_eq!(send_tx_type(&cancel_frame), 15);
+    assert_eq!(cancel["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(cancel["Index"], client_order_index);
+    assert_eq!(cancel["Nonce"], nonce + 1);
+    assert!(matches!(
+        accepted,
+        Some(OrderEventAny::Accepted(event))
+            if event.client_order_id == client_order_id && event.venue_order_id == venue_order_id
+    ));
+
+    match outcome.expect("expected cancel outcome") {
+        OrderEventAny::Canceled(event) if !rejected || create_ended => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(venue_order_id));
+        }
+        OrderEventAny::CancelRejected(event) if rejected => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(
+                event.reason.as_str(),
+                "LIGHTER_21727: order is not cancelable",
+            );
+        }
+        other => panic!("unexpected cancel outcome {other:?}"),
+    }
+
+    assert_eq!(
+        matches!(
+            &late_rejection,
+            Some(OrderEventAny::CancelRejected(event)) if event.client_order_id == client_order_id
+        ),
+        create_ended,
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_rejection_resolves_order_with_cancel_in_flight() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let (client_order_id, [create_frame, cancel_frame]) =
+        cancel_before_acceptance(&client, &cache, &state, &mut rx).await;
+
+    for (frame, code, message) in [
+        (create_frame, 21029, "insufficient margin"),
+        (cancel_frame, 21727, "order is not cancelable"),
+    ] {
+        state.push_frame(&json!({
+            "error": {"code": code, "message": message},
+            "id": frame["data"]["id"],
+        }));
+    }
+
+    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderRejected");
+    let cancel_rejected = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    cache.borrow_mut().update_order(&rejected).unwrap();
+
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Rejected,
+    );
+    assert!(matches!(
+        rejected,
+        OrderEventAny::Rejected(event) if event.reason == "LIGHTER_21029: insufficient margin"
+    ));
+    assert!(matches!(
+        cancel_rejected,
+        Some(OrderEventAny::CancelRejected(event))
+            if event.client_order_id == client_order_id
+                && event.reason == "LIGHTER_21727: order is not cancelable"
+    ));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::batch(false, true)]
+#[case::cancel_all(true, true)]
+#[case::cancel_all_before_submitted(true, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
+    #[case] cancel_all: bool,
+    #[case] submitted_applied: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let orders = ["O-CANCEL-EARLY-1", "O-CANCEL-EARLY-2"].map(|id| {
+        make_limit_order(
+            id,
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        )
+    });
+
+    for (index, order) in orders.iter().enumerate() {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(order)).expect("submit");
+        await_send_tx_count(&state, index + 1).await;
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .expect("expected OrderSubmitted");
+        let pending_cancel = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            trader_id(),
+            strategy_id(),
+            eth_perp_id(),
+            order.client_order_id(),
+            Some(account_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            None,
+        ));
+
+        if submitted_applied {
+            cache.borrow_mut().update_order(&submitted).unwrap();
+        }
+
+        // A direct cancel-all command does not mark the cached orders pending cancel
+        if !cancel_all {
+            cache.borrow_mut().update_order(&pending_cancel).unwrap();
+        }
+    }
+
+    if cancel_all {
+        client
+            .cancel_all_orders(CancelAllOrders::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                eth_perp_id(),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("cancel_all_orders");
+    } else {
+        let cancels = orders
+            .iter()
+            .map(|order| {
+                CancelOrder::new(
+                    trader_id(),
+                    Some(client_id()),
+                    strategy_id(),
+                    eth_perp_id(),
+                    order.client_order_id(),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+
+        client
+            .batch_cancel_orders(BatchCancelOrders::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                eth_perp_id(),
+                cancels,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .expect("batch_cancel_orders");
+    }
+
+    await_send_tx_count(&state, 3).await;
+
+    let frames = state.send_txs().await;
+    let client_order_index =
+        |frame: &Value| send_tx_info(frame)["ClientOrderIndex"].as_i64().unwrap();
+
+    let mut expected = [
+        client_order_index(&frames[0]),
+        client_order_index(&frames[1]),
+    ];
+
+    expected.sort_unstable();
+    let mut targets: Vec<_> = batch_cancel_infos(&frames[2])
+        .iter()
+        .map(|info| info["Index"].as_i64().unwrap())
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(targets, expected);
+
+    client.disconnect().await.expect("disconnect");
+}
+
 #[rstest]
 #[case::acknowledged(false)]
 #[case::venue_rejected(true)]
@@ -7099,17 +11301,6 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
     let frames = state.send_txs().await;
     let create_nonce = send_tx_info(&frames[0])["Nonce"].as_i64().unwrap();
     let cancel_nonce = send_tx_info(&frames[1])["Nonce"].as_i64().unwrap();
-    wait_until_async(
-        || async {
-            client
-                .dispatch
-                .nonce_manager
-                .baseline(TEST_ACCOUNT_INDEX as i64, TEST_API_KEY_INDEX)
-                == Some(cancel_nonce)
-        },
-        Duration::from_secs(2),
-    )
-    .await;
 
     let mut entry = account_all_orders_open_entry(
         index,
@@ -7138,7 +11329,6 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
     assert_eq!(event.client_order_id, id);
     assert_eq!(event.venue_order_id, Some(venue_id));
     assert_eq!(event.account_id, Some(account_id()));
-    assert_eq!(client.dispatch.pending_order_action(&id), None);
     cache.borrow_mut().update_order(&canceled).unwrap();
     let terminal = cache.borrow().order(&id).unwrap().clone();
     assert_eq!(terminal.status(), OrderStatus::Canceled);
@@ -7171,22 +11361,6 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
             ))
             .expect("repeat terminal cancel");
         await_send_tx_count(&state, offset + 3).await;
-        wait_until_async(
-            || async {
-                let nonce_manager = &client.dispatch.nonce_manager;
-                if reject {
-                    nonce_manager.last_issued(TEST_ACCOUNT_INDEX as i64, TEST_API_KEY_INDEX)
-                        == Some(expected_nonce - 1)
-                } else {
-                    nonce_manager.baseline(TEST_ACCOUNT_INDEX as i64, TEST_API_KEY_INDEX)
-                        == Some(expected_nonce)
-                        && client.dispatch.pending_cancel_nonce(&id)
-                            == Some((client.ws_client.connection_epoch(), expected_nonce))
-                }
-            },
-            Duration::from_secs(2),
-        )
-        .await;
 
         if reject {
             let event = next_order_event(&mut rx, Duration::from_secs(2))
@@ -7221,24 +11395,6 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
         assert!(unexpected.is_err(), "unexpected event: {unexpected:?}");
         assert!(drain_order_and_report_events(&mut rx).is_empty());
         assert_order_state_unchanged(&cache.borrow().order(&id).unwrap(), &terminal);
-        assert_eq!(
-            client.dispatch.pending_order_action(&id),
-            (!reject).then_some(PendingOrderAction::CancelUnmarked),
-        );
-        assert_eq!(
-            client.dispatch.pending_cancel_identity(&id),
-            (!reject).then_some((
-                command_id,
-                (client.ws_client.connection_epoch(), expected_nonce)
-            )),
-        );
-        assert_eq!(client.dispatch.pending_sendtx_len(), 0);
-        assert_eq!(
-            client
-                .dispatch
-                .resolve_client_order_index_for_venue(index, venue_id),
-            Some(id),
-        );
         let frames = state.send_txs().await;
         assert_eq!(send_tx_type(&frames[offset + 2]), 15);
         let info = send_tx_info(&frames[offset + 2]);
@@ -7388,7 +11544,8 @@ async fn test_modify_order_signs_modify_sendtx(
     #[case] deployment: LighterDeployment,
     #[case] environment: LighterEnvironment,
     #[case] account_type: Option<u8>,
-    #[case] expected_attributes: Value,
+    #[case] mut expected_attributes: Value,
+    #[values(None, Some(91_u64))] order_version: Option<u64>,
 ) {
     let (addr, state) = start_server().await;
     *state.account_type.lock().await = account_type;
@@ -7413,6 +11570,24 @@ async fn test_modify_order_signs_modify_sendtx(
 
     let voi = VenueOrderId::from("281476929510111");
 
+    if order_version.is_some() {
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+                trader_id(),
+                strategy_id(),
+                eth_perp_id(),
+                order.client_order_id(),
+                voi,
+                account_id(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                false,
+            )))
+            .unwrap();
+    }
+
     let cmd = ModifyOrder::new(
         trader_id(),
         Some(client_id()),
@@ -7425,7 +11600,8 @@ async fn test_modify_order_signs_modify_sendtx(
         None,
         UUID4::new(),
         UnixNanos::default(),
-        None,
+        order_version
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
         None,
     );
 
@@ -7440,9 +11616,66 @@ async fn test_modify_order_signs_modify_sendtx(
     assert_eq!(info["Index"], 281_476_929_510_111_i64);
     assert_eq!(info["BaseAmount"], 100);
     assert_eq!(info["Price"], 240_000);
+
+    if let Some(version) = order_version {
+        if expected_attributes.is_null() {
+            expected_attributes = json!({});
+        }
+
+        expected_attributes["8"] = json!(version);
+    }
+
     assert_eq!(info["L2TxAttributes"], expected_attributes);
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_versioned_modify_denies_another_orders_venue_id() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let id = ClientOrderId::from("O-MODIFY-WRONG-TARGET");
+    seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        id.as_str(),
+        "281476929510118",
+    )
+    .await;
+    let (_, other_venue) = seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        "O-MODIFY-OTHER-TARGET",
+        "281476929510119",
+    )
+    .await;
+
+    let mut command = modify_command(id, other_venue, "2400.00");
+    command.params = Some(serde_json::from_value(json!({"order_version": 91})).unwrap());
+    let command_id = command.command_id;
+    client.modify_order(command).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(denied.venue_order_id, Some(other_venue));
+    assert_eq!(denied.causation_id, Some(command_id));
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter modify does not match the known order",
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -7517,6 +11750,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             UnixNanos::default(),
             false,
             Some(voi),
+            None,
         ));
         cache.borrow_mut().update_order(&pending).unwrap();
         modifies.push(ModifyOrder::new(
@@ -7663,8 +11897,14 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
 }
 
 #[rstest]
+#[case(21702, None, "modify rejected by venue")]
+#[case(21751, Some(91_u64), "invalid order version")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_modify_order_venue_rejection_emits_modify_rejected() {
+async fn test_modify_order_venue_rejection_emits_modify_rejected(
+    #[case] code: i32,
+    #[case] order_version: Option<u64>,
+    #[case] message: &str,
+) {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
@@ -7682,8 +11922,8 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
 
     *state.next_send_tx_ack.lock().await = Some(json!({
         "type": "jsonapi/sendtx",
-        "code": 21702,
-        "message": "modify rejected by venue",
+        "code": code,
+        "message": message,
     }));
 
     let baseline = state.send_txs().await.len();
@@ -7700,7 +11940,8 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
         None,
         UUID4::new(),
         UnixNanos::default(),
-        None,
+        order_version
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
         None,
     );
 
@@ -7724,7 +11965,7 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected() {
             assert_eq!(e.instrument_id, eth_perp_id());
             assert_eq!(e.venue_order_id, Some(venue_order_id));
             let reason = e.reason.as_str();
-            assert_eq!(reason, "LIGHTER_21702: modify rejected by venue");
+            assert_eq!(reason, format!("LIGHTER_{code}: {message}"));
         }
         other => panic!("expected OrderModifyRejected, was {other:?}"),
     }
@@ -7940,6 +12181,7 @@ async fn test_account_cancellation_signs_modes() {
             time_in_force: mode,
             scheduled_time_ms: time as i64,
             skip_nonce: 0,
+            cancel_all_market_index: None,
         };
 
         let hash = compute_tx_hash(&tx, LIGHTER_TESTNET_CHAIN_ID).unwrap();
@@ -10531,7 +14773,7 @@ async fn test_generate_bounded_mass_status_marks_unmapped_fill_incomplete() {
     client.connect().await.expect("connect");
 
     let mut trade = http_trade_fixture(19_209_006_930, 50);
-    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    let now_ms = get_atomic_clock_realtime().get_time_ns().as_millis() as i64;
     trade["timestamp"] = json!(now_ms);
     trade["transaction_time"] = json!(now_ms * 1_000);
     trade["market_id"] = json!(999);
@@ -10568,7 +14810,7 @@ async fn test_bounded_mass_status_keeps_current_fill_with_invalid_prior_trade(
     let (mut client, _rx, _cache) = build_client(addr);
     client.connect().await.unwrap();
 
-    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    let now_ms = get_atomic_clock_realtime().get_time_ns().as_millis() as i64;
     let mut current = http_trade_fixture(19_209_006_908, 43);
     current["timestamp"] = json!(now_ms);
     current["transaction_time"] = json!(now_ms * 1_000);
@@ -10656,48 +14898,6 @@ async fn test_generate_mass_status_excludes_old_fill_without_poisoning_replay() 
     }
 
     client.disconnect().await.expect("disconnect");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_private_frame_delivers_split_fills_in_match_order() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client(addr);
-    client.connect().await.unwrap();
-    let order = make_limit_order(
-        "O-SPLIT-MATCH",
-        OrderSide::Buy,
-        Quantity::from("0.2672"),
-        Price::from("2352.73"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).unwrap();
-    let _ = next_order_event(&mut rx, Duration::from_secs(2)).await;
-    await_send_tx_count(&state, 1).await;
-    let id = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
-        .as_i64()
-        .unwrap();
-    let second = http_trade_fixture(19_209_006_903, id);
-    let mut first = http_trade_fixture(19_209_006_902, id);
-    first["transaction_time"] = json!(1_777_941_384_181_525_i64);
-    state.push_frame(&json!({"type":"update/account_all_trades","channel":format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),"trades":{"0":[second,first]}}));
-    let mut ts = Vec::new();
-
-    for _ in 0..2 {
-        let Some(ExecutionEvent::Order(OrderEventAny::Filled(f))) =
-            next_event_matching(&mut rx, Duration::from_secs(2), |e| {
-                matches!(e, ExecutionEvent::Order(OrderEventAny::Filled(_)))
-            })
-            .await
-        else {
-            panic!("missing typed fill")
-        };
-        ts.push(f.ts_event.as_u64());
-    }
-    assert_eq!(ts, [1_777_941_384_181_525_000, 1_777_941_384_181_586_000]);
-    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -11238,7 +15438,7 @@ async fn test_failed_fill_sweep_does_not_poison_live_replay() {
 
     let mut valid_trade = http_trade_fixture(19_209_006_935, 55);
     let mut invalid_trade = http_trade_fixture(19_209_006_936, 56);
-    let now_ms = client.clock.get_time_ns().as_millis() as i64;
+    let now_ms = get_atomic_clock_realtime().get_time_ns().as_millis() as i64;
 
     for trade in [&mut valid_trade, &mut invalid_trade] {
         trade["timestamp"] = json!(now_ms);
@@ -11332,7 +15532,10 @@ async fn test_commission_failure_fill_reports_recover_once(
         .await
         .expect_err("unrepresentable commission must fail the fill request");
 
-    assert!(super::is_commission_error(&e));
+    assert!(
+        format!("{e:#}").contains("failed to construct Lighter commission"),
+        "expected commission error, was: {e:#}",
+    );
     assert_order_state_unchanged(&cache.borrow().order(&cloid).unwrap(), &before);
     assert!(drain_order_and_report_events(&mut rx).is_empty());
 
@@ -11519,7 +15722,10 @@ async fn test_commission_failure_mass_status_recovers_once(
         "commission failure must abort mass status rather than return incomplete order-only reports",
     );
 
-    assert!(super::is_commission_error(&e));
+    assert!(
+        format!("{e:#}").contains("failed to construct Lighter commission"),
+        "expected commission error, was: {e:#}",
+    );
     assert_order_state_unchanged(&cache.borrow().order(&cloid).unwrap(), &before);
     assert!(drain_order_and_report_events(&mut rx).is_empty());
 
@@ -12091,6 +16297,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(2),
         false,
         Some(venue_order_id),
+        None,
     ));
     cache
         .borrow_mut()
@@ -12422,6 +16629,13 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
             "type": "subscribed/account_all_positions",
             "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
             "positions": {},
+            "bo_positions": {"4206": {
+                "market_id": 4206,
+                "sign": 1,
+                "size": "100.0000",
+                "entry_quote": "51.000000",
+                "avg_entry_price": "0.51",
+            }},
             "shares": [],
             "last_funding_round": null,
             "last_funding_discount": null,
@@ -13543,6 +17757,7 @@ async fn test_order_batches_chunk_commands(
                     UnixNanos::default(),
                     false,
                     Some(venues[i]),
+                    None,
                 )))
                 .unwrap();
 
@@ -14011,7 +18226,7 @@ async fn test_order_batches_chunk_interleaves_with_single(#[case] lost_ack: bool
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_order_batches_chunk_disconnect_denies_queued_children() {
+async fn test_order_batches_chunk_disconnect_stops_queued_children() {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.unwrap();
@@ -14230,7 +18445,12 @@ async fn test_account_tx_confirms_modify_without_rest(
     #[case] order_first: bool,
     #[values(false, true)] missing_ack: bool,
     #[values("returned-signature", "")] signature: &str,
+    #[values((None, None), (Some(91), Some(91)), (Some(91), None))] versions: (
+        Option<u64>,
+        Option<u64>,
+    ),
 ) {
+    let (order_version, echo_version) = versions;
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.unwrap();
@@ -14250,9 +18470,10 @@ async fn test_account_tx_confirms_modify_without_rest(
     }
 
     let calls_before = state.tx_calls.load(Ordering::Relaxed);
-    client
-        .modify_order(modify_command(id, venue, "2400.00"))
-        .unwrap();
+    let mut command = modify_command(id, venue, "2400.00");
+    command.params = order_version
+        .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap());
+    client.modify_order(command).unwrap();
     await_send_tx_count(&state, 2).await;
     let mut info = send_tx_info(&state.send_txs().await[1]);
     let hash = order_tx_hash(17, &info, state.chain_id.load(Ordering::Relaxed));
@@ -14262,6 +18483,18 @@ async fn test_account_tx_confirms_modify_without_rest(
     transaction["channel"] = json!(format!("account_tx:{TEST_ACCOUNT_INDEX}"));
     transaction["txs"][0]["hash"] = json!(format!("0X{}", hash.to_uppercase()));
     transaction["txs"][0]["info"] = json!(info.to_string());
+    transaction["txs"][0]["transaction_time"] = json!(1_777_941_383_577_061_i64);
+    transaction["txs"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "hash": "unrelated",
+            "status": 2,
+            "event_info": "",
+            "info": {"Nonce": 1},
+            "parent_hash": 42,
+            "expire_at": "not an integer",
+        }),
+    );
     let mut entry =
         account_all_orders_open_entry(index, venue.as_str(), &index.to_string(), TEST_ORDER_NONCE);
     state.push_frame(&json!({
@@ -14279,6 +18512,10 @@ async fn test_account_tx_confirms_modify_without_rest(
     entry["initial_base_amount"] = json!("0.0100");
     entry["remaining_base_amount"] = json!("0.0100");
     entry["base_size"] = json!(100);
+    if let Some(version) = echo_version {
+        entry["order_version"] = json!(version);
+    }
+
     let order = json!({"type":"update/account_all_orders", "channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"), "orders":{"0":[entry]}});
     let frames = if order_first {
         [&order, &transaction]
@@ -14292,6 +18529,17 @@ async fn test_account_tx_confirms_modify_without_rest(
             .await
             .is_none()
     );
+
+    if let Some(version) = order_version {
+        let mut stale = order.clone();
+        stale["orders"]["0"][0]["order_version"] = json!(version - 1);
+        if !order_first {
+            stale["orders"]["0"][0]["updated_at"] = json!(1_777_941_383_575_i64);
+        }
+
+        state.push_frame(&stale);
+    }
+
     state.push_frame(frames[1]);
     let event = next_order_event(&mut rx, Duration::from_secs(1))
         .await
@@ -14310,17 +18558,49 @@ async fn test_account_tx_confirms_modify_without_rest(
     assert_eq!(updated.quantity, Quantity::from("0.0100"));
     assert_eq!(updated.price, Some(Price::from("2400.00")));
     assert_eq!(updated.trigger_price, None);
+    assert_eq!(updated.ts_event, UnixNanos::from(1_777_941_383_576_000_000));
     assert!(!updated.reconciliation);
     assert_eq!(state.tx_calls.load(Ordering::Relaxed), calls_before);
     cache.borrow_mut().update_order(&event).unwrap();
     state.push_frame(&transaction);
     state.push_frame(&order);
+    if let Some(version) = order_version {
+        let mut replay = order.clone();
+        let row = &mut replay["orders"]["0"][0];
+        row["order_version"] = json!(version - 1);
+        row["initial_base_amount"] = json!("0.0050");
+        row["remaining_base_amount"] = json!("0.0050");
+        row["base_size"] = json!(50);
+        state.push_frame(&replay);
+    }
+
     assert!(
         next_order_event(&mut rx, Duration::from_millis(100))
             .await
             .is_none()
     );
     assert_eq!(state.send_txs().await.len(), 2);
+
+    if let Some(version) = order_version {
+        let mut stale = modify_command(id, venue, "2401.00");
+        stale.params = Some(serde_json::from_value(json!({"order_version": version})).unwrap());
+        client.modify_order(stale).unwrap();
+        let event = next_order_event(&mut rx, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let OrderEventAny::ModifyDenied(event) = event else {
+            panic!("expected ModifyDenied, was {event:?}");
+        };
+
+        assert_eq!(event.client_order_id, id);
+        assert_eq!(
+            event.reason.as_str(),
+            "Lighter modify_order failed: Lighter order_version 91 must exceed the observed version 91"
+        );
+        assert_eq!(state.send_txs().await.len(), 2);
+    }
+
     client.disconnect().await.unwrap();
 }
 
@@ -14497,6 +18777,317 @@ fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> Modify
         None,
         None,
     )
+}
+
+#[rstest]
+#[case::cached(false)]
+#[case::unbound(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[case] unbound: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+
+    let order = make_limit_order(
+        "O-MODIFY-REST-CACHED",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let venue = VenueOrderId::new("281476929510590");
+    let id = order.client_order_id();
+    let (index, base_nonce, base_send_txs) = if unbound {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(&order)).unwrap();
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(submitted, OrderEventAny::Submitted(e) if e.client_order_id == id));
+        await_send_tx_count(&state, 1).await;
+        // Flush a WS balance event to ensure the create sendTx ack is processed before modify
+        push_usdc_balance(&state, &mut rx, "10000.000000").await;
+        let index = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+            .as_i64()
+            .unwrap();
+        let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+            trader_id(),
+            strategy_id(),
+            eth_perp_id(),
+            id,
+            venue,
+            account_id(),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+        ));
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        (index, TEST_NEXT_NONCE + 1, 1)
+    } else {
+        cache_accepted_order(&cache, order, venue);
+        (42, TEST_NEXT_NONCE, 0)
+    };
+
+    for (offset, (price, ticks, version, requested)) in [
+        ("2400.00", 240_000, 91, Some(91)),
+        ("2401.00", 240_100, 93, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let nonce = base_nonce + offset as i64;
+        state
+            .tx_responses_by_nonce
+            .lock()
+            .await
+            .insert(nonce, json!({"status": 2, "event_info": ""}));
+        let mut row = account_all_orders_open_entry(
+            index,
+            venue.as_str(),
+            &index.to_string(),
+            TEST_ORDER_NONCE,
+        );
+        row["order_index"] = json!(281_476_929_510_590_i64);
+        row["price"] = json!(price);
+        row["base_price"] = json!(ticks);
+        row["initial_base_amount"] = json!("0.0100");
+        row["remaining_base_amount"] = json!("0.0100");
+        row["base_size"] = json!(100);
+        row["order_version"] = json!(version);
+        *state.active_orders_response.lock().await = Some(http_orders_payload(&[row], None));
+
+        let mut command = modify_command(id, venue, price);
+        command.params = requested
+            .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap());
+        let command_id = command.command_id;
+        client.modify_order(command).unwrap();
+        let mut event = next_order_event(&mut rx, Duration::from_secs(8))
+            .await
+            .expect("REST must confirm the executed modification");
+
+        while unbound
+            && matches!(&event, OrderEventAny::Accepted(accepted)
+                if accepted.client_order_id == id && accepted.venue_order_id == venue)
+        {
+            event = next_order_event(&mut rx, Duration::from_secs(8))
+                .await
+                .expect("REST must emit Updated after synthesized Accepted");
+        }
+
+        let OrderEventAny::Updated(updated) = &event else {
+            panic!("expected Updated, was {event:?}");
+        };
+
+        assert_eq!(updated.client_order_id, id);
+        assert_eq!(updated.venue_order_id, Some(venue));
+        assert_eq!(updated.causation_id, Some(command_id));
+        assert_eq!(updated.price, Some(Price::from(price)));
+        assert_eq!(updated.quantity, Quantity::from("0.0100"));
+        cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    let mut stale = modify_command(id, venue, "2402.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 92})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 92 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), base_send_txs + 2);
+
+    client
+        .cancel_all_orders(CancelAllOrders::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, base_send_txs + 3).await;
+    let infos = batch_cancel_infos(&state.send_txs().await[base_send_txs + 2]);
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0]["Index"], 281_476_929_510_590_i64);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::bound(true)]
+#[case::restored(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_uses_owned_version_from_rest_fill(#[case] bound: bool) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.unwrap();
+    let id = ClientOrderId::new("O-MODIFY-REST-FILL-VERSION");
+    let venue = VenueOrderId::new("562947905631053");
+
+    let index = if bound {
+        seed_open_order(
+            &client,
+            &cache,
+            &state,
+            &mut rx,
+            id.as_str(),
+            venue.as_str(),
+        )
+        .await
+        .0
+    } else {
+        let order = make_limit_order(
+            id.as_str(),
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        );
+        cache_accepted_order(&cache, order, venue);
+        42
+    };
+
+    let mut trade = http_trade_fixture(19_209_006_907, index);
+    trade["size"] = json!("0.0010");
+    trade["bid_order_version"] = json!(93);
+    trade["ask_order_version"] = json!(95);
+    *state.trades_response.lock().await = Some(json!({"code": 200, "trades": [trade]}));
+
+    let reports = client
+        .generate_fill_reports(GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(eth_perp_id()),
+            Some(venue),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, venue);
+    assert_eq!(reports[0].last_qty, Quantity::from("0.0010"));
+    assert_eq!(reports[0].trade_id, TradeId::new("19209006907"));
+
+    let mut stale = modify_command(id, venue, "2400.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 92})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(denied) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, id);
+    assert_eq!(
+        denied.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 92 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), usize::from(bound));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_order_restores_version_after_reconnect() {
+    let (addr, state) = start_server().await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| build_client(addr));
+    client.connect().await.unwrap();
+    let id = ClientOrderId::from("O-VERSION-RECONNECT");
+    let (index, venue) = seed_open_order(
+        &client,
+        &cache,
+        &state,
+        &mut rx,
+        id.as_str(),
+        "281476929510119",
+    )
+    .await;
+
+    let mut nonce_responses = state.next_nonce_response_ready.subscribe();
+    let handle = registry
+        .handle(client_id(), Ustr::from("lighter-user-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    tokio::time::timeout(Duration::from_secs(5), nonce_responses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(4),
+        true,
+        Some(eth_perp_id()),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let mut row = http_order_fixture(venue.as_str(), &index.to_string(), "open", "0.0000");
+    let baseline = state.send_txs().await.len();
+
+    for version in [93, 91] {
+        row["order_version"] = json!(version);
+        *state.active_orders_response.lock().await =
+            Some(http_orders_payload(&[row.clone()], None));
+        let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(id));
+    }
+
+    let mut stale = modify_command(id, venue, "2400.00");
+    stale.params = Some(serde_json::from_value(json!({"order_version": 93})).unwrap());
+    client.modify_order(stale).unwrap();
+    let event = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyDenied(event) = event else {
+        panic!("expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(event.client_order_id, id);
+    assert_eq!(
+        event.reason.as_str(),
+        "Lighter modify_order failed: Lighter order_version 93 must exceed the observed version 93"
+    );
+    assert_eq!(state.send_txs().await.len(), baseline);
+
+    let mut next = modify_command(id, venue, "2400.00");
+    next.params = Some(serde_json::from_value(json!({"order_version": 94})).unwrap());
+    client.modify_order(next).unwrap();
+    await_send_tx_count(&state, baseline + 1).await;
+    let frames = state.send_txs().await;
+    assert_eq!(send_tx_type(&frames[baseline]), 17);
+    assert_eq!(send_tx_info(&frames[baseline])["L2TxAttributes"]["8"], 94);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -15529,6 +20120,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
     second["price"] = json!("2352.77");
     second["usd_amount"] = json!("10.352188");
     second["timestamp"] = json!(1_777_941_384_182_i64);
+    second["transaction_time"] = json!((1_777_941_384_182_i64) * 1_000);
     rows[0]["status"] = json!(if complete_parent {
         "filled"
     } else {
@@ -15589,6 +20181,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
         "10.125412"
     });
     exit["timestamp"] = json!(1_777_941_384_183_i64);
+    exit["transaction_time"] = json!((1_777_941_384_183_i64) * 1_000);
     rows[1]["status"] = json!("filled");
     rows[1]["remaining_base_amount"] = json!("0.0000");
     rows[1]["filled_base_amount"] = json!(effective.to_string());
@@ -16085,172 +20678,6 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
 }
 
 #[rstest]
-#[tokio::test]
-async fn test_completed_cancel_backlog_does_not_delay_modify_confirmation() {
-    let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.rest_quota_per_min = Some(7);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.unwrap();
-    let target = ClientOrderId::from("O-QUOTA-MODIFY");
-    let (target_index, target_venue) = seed_open_order(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        target.as_str(),
-        "281476929510805",
-    )
-    .await;
-
-    let mut cancels = Vec::new();
-
-    for i in 0..3 {
-        let id = ClientOrderId::from(format!("O-QUOTA-CANCELED-{i}").as_str());
-        let (index, venue) = seed_open_order(
-            &client,
-            &cache,
-            &state,
-            &mut rx,
-            id.as_str(),
-            &format!("{}", 281_476_929_510_806_i64 + i),
-        )
-        .await;
-        let pending = OrderEventAny::PendingCancel(OrderPendingCancel::new(
-            trader_id(),
-            strategy_id(),
-            eth_perp_id(),
-            id,
-            Some(account_id()),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(venue),
-        ));
-        cache.borrow_mut().update_order(&pending).unwrap();
-        *state.next_send_tx_ack.lock().await = Some(Value::Null);
-        client
-            .cancel_order(CancelOrder::new(
-                trader_id(),
-                Some(client_id()),
-                strategy_id(),
-                eth_perp_id(),
-                id,
-                Some(venue),
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-        let (pending, context) =
-            take_acknowledged_order_probe(&client, &state, 3 + 2 * i as usize).await;
-        let probe = run_order_probe(Some(pending), None, context);
-        cancels.push(Box::pin(probe));
-        let mut entry = account_all_orders_open_entry(
-            index,
-            venue.as_str(),
-            &index.to_string(),
-            TEST_ORDER_NONCE,
-        );
-        entry["status"] = json!("canceled");
-        entry["remaining_base_amount"] = json!("0.0000");
-        state.push_frame(&json!({
-            "type":"update/account_all_orders", "channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-            "orders":{"0":[entry]},
-        }));
-        let event = next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(matches!(&event,OrderEventAny::Canceled(e) if e.client_order_id == id));
-        cache.borrow_mut().update_order(&event).unwrap();
-    }
-
-    let mut row = http_order_fixture(
-        target_venue.as_str(),
-        &target_index.to_string(),
-        "open",
-        "0.0000",
-    );
-    row["price"] = json!("2400.00");
-    row["initial_base_amount"] = json!("0.0100");
-    row["remaining_base_amount"] = json!("0.0100");
-    let orders_body = http_orders_payload(&[row], None);
-    *state.account_orders_response.lock().await = Some(orders_body.clone());
-    *state.active_orders_response.lock().await = Some(orders_body);
-    state
-        .tx_responses
-        .lock()
-        .await
-        .push_back(json!({"status":2,"event_info":json!({"ae":""}).to_string()}));
-    let command = modify_command(target, target_venue, "2400.00");
-    let command_id = command.command_id;
-
-    let mut pending = OrderPendingUpdate::new(
-        trader_id(),
-        strategy_id(),
-        eth_perp_id(),
-        target,
-        Some(account_id()),
-        UUID4::new(),
-        UnixNanos::default(),
-        UnixNanos::default(),
-        false,
-        Some(target_venue),
-    );
-
-    pending.causation_id = Some(command_id);
-    cache
-        .borrow_mut()
-        .update_order(&OrderEventAny::PendingUpdate(pending))
-        .unwrap();
-    tokio::time::pause();
-
-    for cancel in &mut cancels {
-        assert!(futures_util::poll!(cancel.as_mut()).is_pending());
-    }
-
-    tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
-
-    for cancel in &mut cancels {
-        assert!(futures_util::poll!(cancel.as_mut()).is_ready());
-    }
-
-    tokio::time::resume();
-
-    client.modify_order(command).unwrap();
-    let event = next_order_event(&mut rx, Duration::from_secs(8)).await;
-    client.disconnect().await.unwrap();
-
-    let Some(OrderEventAny::Updated(update)) = event else {
-        panic!("modification confirmation starved behind completed cancels")
-    };
-
-    cache
-        .borrow_mut()
-        .update_order(&OrderEventAny::Updated(update))
-        .unwrap();
-    let cached = cache.borrow().order_owned(&target).unwrap();
-    assert_eq!(update.client_order_id, target);
-    assert_eq!(update.causation_id, Some(command_id));
-    assert_eq!(update.venue_order_id, Some(target_venue));
-    assert_eq!(update.instrument_id, eth_perp_id());
-    assert_eq!(update.strategy_id, strategy_id());
-    assert_eq!(update.quantity, Quantity::from("0.0100"));
-    assert_eq!(update.price, Some(Price::from("2400.00")));
-    assert_eq!(cached.status(), OrderStatus::Accepted);
-    assert_eq!(cached.price(), Some(Price::from("2400.00")));
-    assert_eq!(cached.quantity(), Quantity::from("0.0100"));
-    assert_eq!(cached.leaves_qty(), Quantity::from("0.0100"));
-    assert_eq!(cached.filled_qty(), Quantity::from("0.0000"));
-    assert_eq!(state.account_orders_calls.load(Ordering::Acquire), 1);
-    assert_eq!(state.active_orders_calls.load(Ordering::Acquire), 0);
-    assert_eq!(state.inactive_orders_calls.load(Ordering::Acquire), 0);
-    assert_eq!(state.tx_calls.load(Ordering::Acquire), 1);
-}
-
-#[rstest]
 #[case::transaction(0)]
 #[case::active_orders(1)]
 #[case::inactive_page(2)]
@@ -16531,232 +20958,6 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
 }
 
 #[rstest]
-#[case::stream(false)]
-#[case::reconnected(true)]
-#[tokio::test]
-async fn test_completed_cancel_does_not_consume_queued_rest_token(#[case] reconnect: bool) {
-    let (addr, state) = start_server().await;
-    let registry = SocketReconnectRegistry::default();
-    let (mut client, mut rx, cache) =
-        registry.scope(|| build_client_with_rest_quota(addr, TEST_REST_REFILL_PERIOD));
-    let quota_started = tokio::time::Instant::now();
-    client.connect().await.unwrap();
-    let quota_initialized = tokio::time::Instant::now();
-    let id = ClientOrderId::from("O-CANCEL-QUEUED-REST");
-    let (index, venue) = seed_open_order(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        id.as_str(),
-        "281476929510820",
-    )
-    .await;
-    let row = http_order_fixture(venue.as_str(), &index.to_string(), "open", "0.0000");
-    *state.active_orders_response.lock().await = Some(http_orders_payload(&[row], None));
-
-    for _ in 0..3 {
-        let report = client
-            .generate_order_status_report(&GenerateOrderStatusReport::new(
-                UUID4::new(),
-                UnixNanos::default(),
-                Some(eth_perp_id()),
-                Some(id),
-                Some(venue),
-                None,
-                None,
-            ))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(report.client_order_id, Some(id));
-        assert_eq!(report.order_status, OrderStatus::Accepted);
-    }
-
-    let pending = OrderEventAny::PendingCancel(OrderPendingCancel::new(
-        trader_id(),
-        strategy_id(),
-        eth_perp_id(),
-        id,
-        Some(account_id()),
-        UUID4::new(),
-        UnixNanos::default(),
-        UnixNanos::default(),
-        false,
-        Some(venue),
-    ));
-    cache.borrow_mut().update_order(&pending).unwrap();
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client
-        .cancel_order(CancelOrder::new(
-            trader_id(),
-            Some(client_id()),
-            strategy_id(),
-            eth_perp_id(),
-            id,
-            Some(venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        ))
-        .unwrap();
-    let (pending, context) = take_acknowledged_order_probe(&client, &state, 2).await;
-    let epoch = pending.connection_epoch;
-    let mut probe =
-        get_runtime().spawn(async move { run_acked_action_probe(&pending, &context).await });
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(75), &mut probe)
-            .await
-            .is_err(),
-        "probe must stay pending while REST quota is exhausted"
-    );
-    assert_eq!(
-        state.tx_calls.load(Ordering::Acquire),
-        0,
-        "probe must still be queued for REST quota"
-    );
-
-    let resolve = async {
-        if reconnect {
-            let subscribe_count = state.subscribes().await.len();
-            let handle = registry
-                .handle(client_id(), Ustr::from("lighter-user-streams"))
-                .unwrap();
-            assert_eq!(
-                handle.request_reconnect(),
-                SocketReconnectRequestOutcome::Accepted
-            );
-            await_subscribe_count(&state, subscribe_count + 5).await;
-        } else {
-            let mut entry = account_all_orders_open_entry(
-                index,
-                venue.as_str(),
-                &index.to_string(),
-                TEST_ORDER_NONCE,
-            );
-            entry["status"] = json!("canceled");
-            entry["remaining_base_amount"] = json!("0.0000");
-            state.push_frame(&json!({"type":"update/account_all_orders","channel":format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),"orders":{"0":[entry]}}));
-            let event = next_order_event(&mut rx, Duration::from_secs(2))
-                .await
-                .unwrap();
-            assert!(matches!(&event,OrderEventAny::Canceled(e) if e.client_order_id==id));
-            cache.borrow_mut().update_order(&event).unwrap();
-        }
-    };
-
-    let first_refill = quota_started + TEST_REST_REFILL_PERIOD;
-    let ((), probe_result) =
-        tokio::time::timeout_at(first_refill, async { tokio::join!(resolve, probe) })
-            .await
-            .expect("the queued probe should release before quota refills");
-
-    probe_result.unwrap();
-
-    // Leave time for I/O without letting the next refill rescue a missed request
-    let first_refill_deadline = first_refill + TEST_REST_REFILL_PERIOD / 2;
-
-    let refill_periods = if reconnect {
-        tokio::time::timeout_at(
-            first_refill_deadline,
-            wait_until_async(
-                || async {
-                    client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch + 1
-                },
-                TEST_REST_REFILL_PERIOD,
-            ),
-        )
-        .await
-        .expect("the nonce refresh should use the first refilled token");
-
-        2
-    } else {
-        1
-    };
-
-    // Leave this refill uncontested so a surviving lookup can reach the venue
-    let refill = TEST_REST_REFILL_PERIOD * refill_periods;
-    let observe_until = quota_initialized + refill + TEST_REST_REFILL_PERIOD / 4;
-    tokio::time::sleep_until(observe_until).await;
-
-    let request_deadline = quota_started + refill + TEST_REST_REFILL_PERIOD * 3 / 4;
-    let http_client = client.http_client.clone();
-    let request =
-        get_runtime().spawn(async move { http_client.fetch_instrument_details(None).await });
-    let instruments = tokio::time::timeout_at(request_deadline, request)
-        .await
-        .expect("another REST request can use the refilled quota")
-        .unwrap()
-        .unwrap();
-    assert_eq!(instruments.code, 200);
-
-    client.disconnect().await.unwrap();
-    assert_eq!(
-        cache.borrow().order(&id).unwrap().status(),
-        if reconnect {
-            OrderStatus::PendingCancel
-        } else {
-            OrderStatus::Canceled
-        }
-    );
-    assert_eq!(state.active_orders_calls.load(Ordering::Acquire), 3);
-    assert_eq!(state.inactive_orders_calls.load(Ordering::Acquire), 0);
-    assert_eq!(
-        state.tx_calls.load(Ordering::Acquire),
-        0,
-        "completed cancellation must release its queued recovery lookup"
-    );
-}
-
-async fn take_acknowledged_order_probe(
-    client: &LighterExecutionClient,
-    state: &TestServerState,
-    sent: usize,
-) -> (PendingSendTx, AckedOrderProbeContext) {
-    // The mock withholds the wire ack so the test can drive the probe directly
-    let frame = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(frame) = state.send_txs.lock().await.get(sent - 1).cloned() {
-                break frame;
-            }
-
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("mock venue received sendTx");
-
-    let info = send_tx_info(&frame);
-    let hash = order_tx_hash(send_tx_type(&frame), &info, LIGHTER_TESTNET_CHAIN_ID);
-    let credential = client.credential.clone().unwrap();
-    let pending = handle_send_tx_ack_for_connection(
-        &client.dispatch,
-        Some(credential.account_index()),
-        client.ws_client.connection_epoch(),
-        200,
-        Some(&hash),
-    )
-    .expect("mock sendTx reached the venue");
-
-    let context = AckedOrderProbeContext {
-        http_client: client.http_client.clone(),
-        registry: Arc::clone(&client.registry),
-        credential,
-        dispatch: client.dispatch.clone(),
-        account_id: client.core.account_id,
-        clock: client.clock,
-        emitter: client.emitter.clone(),
-        connection_epoch: client.ws_client.connection_epoch_atomic(),
-        cancellation_token: client.cancellation_token.clone(),
-        pending_tasks: client.pending_tasks.spawner().unwrap(),
-    };
-
-    (pending, context)
-}
-
-#[rstest]
 #[case::pending(1)]
 #[case::pending_final(3)]
 #[tokio::test(flavor = "multi_thread")]
@@ -16787,25 +20988,27 @@ async fn test_scheduled_cancel_startup_waits_for_execution(#[case] status: i64) 
 #[case::immediate(false, false)]
 #[case::executed_with_application_error(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_account_cancel_receipt_settles_unanswered_create(
+async fn test_account_cancel_after_reconnect_uses_venue_nonce(
     #[case] scheduled: bool,
     #[case] application_error: bool,
 ) {
     let (addr, state) = start_server().await;
     let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.unwrap();
+    // A closed epoch can refresh immediately, before the receipt probes
+    // finish. Let the venue consume the create nonce before reconnect.
+    let mut nonce_ready = state.next_nonce_response_ready.subscribe();
+    let cancel_nonce = TEST_NEXT_NONCE + 1;
+    state.next_nonce.store(cancel_nonce, Ordering::Release);
     state.close_after_next_frame.store(true, Ordering::Release);
     let (cloid, index, nonce) = submit_unanswered_ioc(&client, &mut rx, &cache, &state).await;
+    assert_eq!(nonce + 1, cancel_nonce);
+    await_next_nonce_response(&mut nonce_ready, cancel_nonce, Duration::from_secs(5)).await;
     await_tx_calls(&state, 3).await;
-    assert!(
-        client
-            .dispatch
-            .create_submission_is_pending(&cloid, index, nonce)
-    );
 
     if application_error {
         state.tx_responses_by_nonce.lock().await.insert(
-            nonce,
+            cancel_nonce,
             json!({
                 "type": LighterTxType::CancelAllOrders as u8,
                 "status": 2,
@@ -16814,13 +21017,25 @@ async fn test_account_cancel_receipt_settles_unanswered_create(
         );
     }
 
-    let result = if scheduled {
-        let context = client
-            .fanout_dispatch_context(client.credential.as_ref().unwrap())
-            .unwrap();
-        context.refresh_scheduled_cancel(420, "reconnect").await
-    } else {
-        client.cancel_all_orders_account().await.map(|_| ())
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    let result = loop {
+        let attempt = if scheduled {
+            let target_ms = get_atomic_clock_realtime().get_time_ms() + 420_000;
+            client.schedule_cancel(Some(target_ms)).await.map(|_| ())
+        } else {
+            client.cancel_all_orders_account().await.map(|_| ())
+        };
+
+        match &attempt {
+            Err(e)
+                if e.to_string().contains("nonce refresh")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            _ => break attempt,
+        }
     };
 
     if application_error {
@@ -16839,19 +21054,33 @@ async fn test_account_cancel_receipt_settles_unanswered_create(
     let info = send_tx_info(&frames[1]);
     let kind = send_tx_type(&frames[1]);
     assert_eq!(kind, LighterTxType::CancelAllOrders as u8);
-    assert_eq!(info["Nonce"], nonce);
+    assert_eq!(info["Nonce"], cancel_nonce);
     assert_eq!(info["TimeInForce"], u8::from(scheduled));
+
+    // Confirm the original unanswered IOC create stayed Pending in unanswered_creates at its
+    // original nonce after the control tx: a competing executed account_tx at `nonce` triggers
+    // supersession rejection ONLY while `create_submission_is_pending(cloid, index, nonce)` holds.
+    let _ = index;
+    state.push_frame(&json!({
+        "type": "update/account_tx",
+        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
+        "txs": [{
+            "type": LighterTxType::CancelAllOrders as u8,
+            "status": 2,
+            "hash": "00000000000000000000000000000000000000000000000000000000000000000000000000000001",
+            "account_index": TEST_ACCOUNT_INDEX,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": nonce,
+            "event_info": r#"{"ae":""}"#,
+        }],
+    }));
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
         Some(OrderEventAny::Rejected(event))
             if event.client_order_id == cloid
-                && event.reason.as_str() == "Lighter create not applied: another transaction executed at its nonce"
+                && event.reason.as_str()
+                    == "Lighter create not applied: another transaction executed at its nonce"
     ));
-    assert!(
-        !client
-            .dispatch
-            .create_submission_is_pending(&cloid, index, nonce)
-    );
     client.disconnect().await.unwrap();
 }
 
@@ -16929,73 +21158,41 @@ async fn test_scheduled_cancel_pending_startup_is_bounded() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scheduled_cancel_refresh_retries_and_reconnects() {
+async fn test_scheduled_cancel_rearms_after_reconnect() {
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
     config.scheduled_cancel_timeout_secs = Some(420);
-    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
-    config.tx_activity = Some(activity.clone());
-    config.sendtx_quota_per_min = Some(10);
-    config.cancel_quota_per_min = Some(2);
     let (mut client, _, _) = build_client_with(config);
     client.connect().await.unwrap();
     client.connect().await.unwrap();
-    let first_due = activity.first_renewal_due_ns().unwrap();
-    assert_eq!(activity.take().renewal_times_ns.len(), 1);
-    state.tx_responses_by_nonce.lock().await.insert(
-        TEST_NEXT_NONCE + 1,
-        json!({"status":2,"event_info":r#"{"ae":"temporary failure"}"#}),
-    );
-    client.scheduled_cancel_notify.notify_one();
-    wait_until_async(
-        || async { state.send_txs().await.len() == 2 },
-        Duration::from_secs(5),
-    )
-    .await;
-    client.scheduled_cancel_notify.notify_one();
-    wait_until_async(
-        || async { state.send_txs().await.len() == 3 },
-        Duration::from_secs(5),
-    )
-    .await;
-    let frames = state.send_txs().await;
-    assert_eq!(send_tx_info(&frames[1])["Nonce"], TEST_NEXT_NONCE + 1);
-    assert_eq!(send_tx_info(&frames[2])["Nonce"], TEST_NEXT_NONCE + 2);
-    assert!(
-        send_tx_info(&frames[2])["Time"].as_i64().unwrap()
-            > send_tx_info(&frames[0])["Time"].as_i64().unwrap()
-    );
+
     state.next_nonce.store(777, Ordering::Release);
     let subscriptions = state.subscribes().await.len();
     state.close_after_next_frame.store(true, Ordering::Release);
     client.cancel_all_orders_account().await.unwrap();
     await_subscribe_count(&state, subscriptions + 5).await;
     wait_until_async(
-        || async { state.send_txs().await.len() == 5 },
+        || async { state.send_txs().await.len() == 3 },
         Duration::from_secs(10),
     )
     .await;
-    assert_eq!(
-        send_tx_info(&state.send_txs().await[3])["Nonce"],
-        TEST_NEXT_NONCE + 3
+    let frames = state.send_txs().await;
+    assert_eq!(send_tx_info(&frames[1])["Nonce"], TEST_NEXT_NONCE + 1);
+    assert_eq!(send_tx_info(&frames[2])["Nonce"], 777);
+    assert!(
+        send_tx_info(&frames[2])["Time"].as_i64().unwrap()
+            >= send_tx_info(&frames[0])["Time"].as_i64().unwrap()
     );
-    assert_eq!(send_tx_info(&state.send_txs().await[4])["Nonce"], 777);
     client.disconnect().await.unwrap();
-    assert_eq!(activity.first_renewal_due_ns(), Some(first_due));
-    let counts = activity.take();
-    assert_eq!(counts.ordinary, 4);
-    assert_eq!(counts.renewal_times_ns.len(), 3);
-    let retained = state.send_txs().await;
-    assert!(client.scheduled_cancel_handle.is_none());
-    assert_eq!(state.send_txs().await, retained);
+    assert_eq!(state.send_txs().await, frames);
     assert!(client.pending_tasks_all_finished());
     assert_eq!(state.rest_send_txs().await, Vec::<Value>::new());
     assert_eq!(
-        retained
+        frames
             .iter()
             .map(|frame| send_tx_info(frame)["TimeInForce"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        vec![1, 1, 1, 0, 1]
+        vec![1, 0, 1]
     );
 }
 
@@ -17033,3674 +21230,5140 @@ async fn test_scheduled_cancel_shutdown_retains_deadline_and_restarts_once(#[cas
 }
 
 #[tokio::test]
-async fn test_scheduled_cancel_timeout_preserves_order_nonce_on_wire() {
+async fn test_exec_disabled_discovery_and_robinhood_make_no_binary_endpoint_requests() {
     let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.scheduled_cancel_timeout_secs = Some(420);
-    let (mut client, mut rx, cache) = build_client_with(config);
 
-    client.tx_rate_limiter = Arc::new(crate::common::rate_limit::LighterTxRateLimiter::shared(
-        Quota::with_period(Duration::from_secs(5)).unwrap(),
-    ));
-
+    // Default disabled config makes no /events requests.
+    let (mut client, _rx, _cache) = build_client_with(build_config(addr));
     client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    // Robinhood Chain rejects opt-in binary options at construction.
+    let mut rh_opt_in = build_config(addr);
+    rh_opt_in.deployment = LighterDeployment::Robinhood;
+    rh_opt_in.account_id = AccountId::from("LIGHTER_ROBINHOOD-001");
+    rh_opt_in.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let core = ExecutionClientCore::new(
+        trader_id(),
+        ClientId::new("LIGHTER_ROBINHOOD"),
+        Venue::from("LIGHTER_ROBINHOOD"),
+        OmsType::Netting,
+        rh_opt_in.account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+
+    let err = LighterExecutionClient::new(core, rh_opt_in).unwrap_err();
+    assert!(err.to_string().contains("Lighter Core deployment"));
+
+    assert_eq!(state.events_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for_account_history() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+
+    // Bootstrap active event (Up/Down market 17815).
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["end_at"] = json!(now_ms + 3_600_000);
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 3_600_000);
+
+    // Settled multi-book event containing market 4331 (recovered via bo_positions at startup)
+    // and market 4332 (recovered during fill history sweep).
+    let settled_event = events_fixture["events"][0].clone();
 
     {
-        let earlier = client.cancel_all_orders_account();
-        tokio::pin!(earlier);
-        assert!(futures_util::poll!(&mut earlier).is_pending());
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery (active=true)
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [active_event]}));
+        // 2. Startup recovery for bo_positions market 4331
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 3. Fill-history recovery for expired binary option trade on market 4332
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
     }
 
-    let context = client
-        .fanout_dispatch_context(client.credential.as_ref().unwrap())
-        .unwrap();
-    let renewal = context.refresh_scheduled_cancel(420, "timer");
-    tokio::pin!(renewal);
-    assert!(futures_util::poll!(&mut renewal).is_pending());
-    let order = make_limit_order(
-        "AFTER-RENEWAL",
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, order.clone());
-    client.submit_order(submit_command(&order)).unwrap();
-    let event = next_order_event(&mut rx, Duration::from_secs(2))
+    *state.account_bo_positions.lock().await = Some(json!([
+        {
+            "market_id": 4331,
+            "sign": 1,
+            "size": "10.000",
+            "entry_quote": "4.500000",
+            "avg_entry_price": "0.450"
+        }
+    ]));
+
+    // No trades queued during connect so 4332 tests post-connect on-demand fill recovery.
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, _cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    let published = drain_published_instruments(&mut data_rx);
+
+    // Active market discovered during bootstrap matches data-client identity and provides bulk position coverage.
+    let active_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    assert!(published.contains_key(&active_id));
+    assert!(client.provides_bulk_position_coverage(active_id));
+    assert!(client.provides_bulk_position_coverage(InstrumentId::from("ETH-PERP.LIGHTER")));
+
+    // Settled market referenced by account bo_positions recovered at startup without polluting active_markets
+    // and opts out of bulk position coverage during/after settlement payout.
+    let pos_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    assert!(published.contains_key(&pos_id));
+    assert!(!client.provides_bulk_position_coverage(pos_id));
+
+    state.active_orders_queries.lock().await.clear();
+    let open_reports = client
+        .generate_order_status_reports(&GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(5),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
         .await
         .unwrap();
-    assert!(
-        matches!(event, OrderEventAny::Submitted(ref submitted) if submitted.client_order_id == order.client_order_id())
-    );
-    assert_eq!(state.send_txs().await.len(), 1);
-    tokio::time::pause();
-    tokio::time::advance(SCHEDULED_CANCEL_REQUEST_TIMEOUT).await;
-    tokio::time::resume();
-    assert_eq!(
-        renewal.await.unwrap_err().to_string(),
-        "scheduled cancellation request timed out"
-    );
-    wait_until_async(
-        || async { state.send_txs().await.len() == 3 },
-        Duration::from_secs(15),
-    )
-    .await;
-    let frames = state.send_txs().await;
-    assert_eq!(
-        frames.iter().map(send_tx_type).collect::<Vec<_>>(),
-        vec![16, 16, 16]
-    );
-    assert_eq!(
-        frames
-            .iter()
-            .map(|frame| send_tx_info(frame)["Nonce"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        vec![TEST_NEXT_NONCE, TEST_NEXT_NONCE + 1, TEST_NEXT_NONCE + 2]
-    );
-    assert_eq!(send_tx_info(&frames[2])["TimeInForce"], 1);
-    client.disconnect().await.unwrap();
-    assert!(client.pending_tasks_all_finished());
-    assert_eq!(state.send_txs().await, frames);
-}
-
-const MAKER_API_KEY_INDEX: u8 = 6;
-const MAKER_PRIVATE_KEY_HEX: &str =
-    "1c9f1074d35e9cbbde0e3abe5f0b5c84d5b9e3cc9c27ed50aae8d3f2e4b9c2f1f9e4b5d6c7f8a002";
-const MAKER_NEXT_NONCE: i64 = 50_000;
-const BTC_MARKET_INDEX: i64 = 1;
-
-fn build_maker_config(addr: SocketAddr) -> LighterExecutionClientConfig {
-    LighterExecutionClientConfig {
-        maker_api_key_index: Some(MAKER_API_KEY_INDEX),
-        maker_private_key: Some(MAKER_PRIVATE_KEY_HEX.into()),
-        ..build_config(addr)
-    }
-}
-
-async fn start_maker_server() -> (SocketAddr, Arc<TestServerState>) {
-    let (addr, state) = start_server().await;
-    state
-        .next_nonce_by_key
+    assert!(open_reports.is_empty());
+    let queried_markets: Vec<String> = state
+        .active_orders_queries
         .lock()
-        .await
-        .insert(MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE);
-    (addr, state)
-}
-
-/// Each transaction of a `sendTx` or `sendTxBatch` frame as `(type, api key index, nonce)`.
-fn frame_transactions(frame: &Value) -> Vec<(u8, u8, i64)> {
-    let transactions: Vec<(u8, Value)> = if frame["type"] == "jsonapi/sendtxbatch" {
-        let types: Vec<u8> =
-            serde_json::from_str(frame["data"]["tx_types"].as_str().unwrap()).unwrap();
-        types.into_iter().zip(batch_tx_infos(frame)).collect()
-    } else {
-        vec![(send_tx_type(frame), send_tx_info(frame))]
-    };
-
-    transactions
-        .into_iter()
-        .map(|(kind, info)| {
-            (
-                kind,
-                u8::try_from(info["ApiKeyIndex"].as_u64().unwrap()).unwrap(),
-                info["Nonce"].as_i64().unwrap(),
-            )
-        })
-        .collect()
-}
-
-async fn signed_transactions(state: &TestServerState) -> Vec<Vec<(u8, u8, i64)>> {
-    state
-        .send_txs()
         .await
         .iter()
-        .map(frame_transactions)
-        .collect()
-}
-
-fn register_btc_perp(client: &LighterExecutionClient, cache: &Rc<RefCell<Cache>>) -> InstrumentId {
-    let instrument_id = client.registry.insert(
-        BTC_MARKET_INDEX,
-        "BTC",
-        crate::common::enums::LighterProductType::Perp,
+        .filter_map(|q| q.get("market_id").cloned())
+        .collect();
+    assert!(
+        !queried_markets.iter().any(|m| m == "4331"),
+        "settled market 4331 must not be included in unscoped open-order fan-out: {queried_markets:?}",
     );
-    let instrument = InstrumentAny::CryptoPerpetual(
-        CryptoPerpetual::builder()
-            .instrument_id(instrument_id)
-            .raw_symbol(Symbol::new("BTC-PERP"))
-            .base_currency(Currency::from("BTC"))
-            .quote_currency(Currency::from("USDC"))
-            .settlement_currency(Currency::from("USDC"))
-            .is_inverse(false)
-            .price_precision(1)
-            .size_precision(5)
-            .price_increment(Price::from("0.1"))
-            .size_increment(Quantity::from("0.00001"))
-            .min_notional(Money::from("10.000000 USDC"))
-            .ts_event(UnixNanos::default())
-            .ts_init(UnixNanos::default())
-            .build()
-            .unwrap(),
-    );
-    cache
-        .borrow_mut()
-        .add_instrument(instrument)
-        .expect("add BTC instrument");
-    instrument_id
-}
 
-fn make_quote(id: &str, instrument_id: InstrumentId, side: OrderSide, price: &str) -> OrderAny {
-    let quantity = if instrument_id == eth_perp_id() {
-        "0.0050"
-    } else {
-        "0.00100"
-    };
+    // Fill history arriving after connect references settled market 4332 -> recovered on demand.
+    let trade_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    assert!(!published.contains_key(&trade_id));
 
-    OrderTestBuilder::new(OrderType::Limit)
-        .trader_id(trader_id())
-        .strategy_id(strategy_id())
-        .instrument_id(instrument_id)
-        .client_order_id(ClientOrderId::from(id))
-        .side(side)
-        .quantity(Quantity::from(quantity))
-        .price(Price::from(price))
-        .time_in_force(TimeInForce::Gtc)
-        .post_only(true)
-        .build()
-}
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+    bo_trade["timestamp"] = json!(now_ms - 60_000);
+    bo_trade["transaction_time"] = json!((now_ms - 60_000) * 1_000);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [bo_trade],
+    }));
 
-fn make_take(id: &str) -> OrderAny {
-    make_limit_order(
-        id,
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Ioc,
-        false,
-        false,
-    )
-}
-
-fn pack_list_command(orders: &[OrderAny], pack: &str, cancels: usize) -> SubmitOrderList {
-    let mut command = submit_order_list_command(orders, &format!("OL-{pack}"));
-    command.params = Some(
-        serde_json::from_value(json!({
-            "lighter_pack": pack,
-            "lighter_pack_cancels": cancels,
-        }))
-        .unwrap(),
-    );
-    command
-}
-
-fn cancel_command_for(
-    order: &OrderAny,
-    venue_order_id: VenueOrderId,
-    pack: Option<&str>,
-) -> CancelOrder {
-    CancelOrder::new(
-        trader_id(),
-        Some(client_id()),
-        strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
-        Some(venue_order_id),
+    let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
-        UnixNanos::default(),
-        pack.map(|pack| serde_json::from_value(json!({"lighter_pack": pack})).unwrap()),
+        UnixNanos::from(10),
         None,
-    )
-}
-
-/// Caches a working quote with its venue order ID and returns the order.
-fn cache_working_quote(
-    cache: &Rc<RefCell<Cache>>,
-    id: &str,
-    instrument_id: InstrumentId,
-    venue_order_id: &str,
-) -> (OrderAny, VenueOrderId) {
-    let order = make_quote(
-        id,
-        instrument_id,
-        OrderSide::Buy,
-        if instrument_id == eth_perp_id() {
-            "2300.00"
-        } else {
-            "90000.0"
-        },
+        None,
+        None,
+        None,
+        None,
+        None,
     );
-    let venue_order_id = VenueOrderId::from(venue_order_id);
-    cache_accepted_order(cache, order.clone(), venue_order_id);
-    (order, venue_order_id)
-}
 
-/// Stops a held pack's deadline from releasing it, so a test controls the release.
-fn disarm_pack_deadline(client: &LighterExecutionClient) {
-    client
-        .packs
-        .held
-        .lock()
-        .as_mut()
-        .expect("pack is held")
-        .generation = u64::MAX;
-}
+    let fills = generate_fill_reports(&client, fill_cmd, true)
+        .await
+        .unwrap();
 
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_maker_key_signs_post_only_creates_cancels_and_modifies(
-    #[values(false, true)] separate_maker_ws: bool,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(LighterExecutionClientConfig {
-        separate_maker_ws,
-        ..build_maker_config(addr)
-    });
-    client.connect().await.expect("connect");
-    // The main key is read again after the startup integrator approval
+    let recovered = drain_published_instruments(&mut data_rx);
+    assert!(recovered.contains_key(&trade_id));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].instrument_id, trade_id);
+    assert_eq!(fills[0].last_px, Price::from("0.425"));
+    assert_eq!(fills[0].last_qty, Quantity::from("5.000"));
+
+    let queries = state.events_queries.lock().await;
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[0].get("active").map(String::as_str), Some("true"));
     assert_eq!(
-        *state.next_nonce_queries.lock().await,
-        [TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX, TEST_API_KEY_INDEX]
+        queries[1].get("market_ids").map(String::as_str),
+        Some("4331")
     );
-
-    let take = make_take("O-TAKE");
-    let rest = make_limit_order(
-        "O-REST",
-        OrderSide::Sell,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        false,
-        false,
+    assert_eq!(queries[1].get("active"), None);
+    assert_eq!(
+        queries[2].get("market_ids").map(String::as_str),
+        Some("4332")
     );
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
+    assert_eq!(queries[2].get("active"), None);
 
-    for (sent, order) in [take, rest, quote].iter().enumerate() {
-        cache_order(&cache, order.clone());
-        client.submit_order(submit_command(order)).unwrap();
-        await_send_tx_count(&state, sent + 1).await;
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlement_reports() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Scoped mismatch probe (WRONG-4331-BO) returns settled_event, must NOT pollute registry
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 3. Single-order report recovery for expired market 4331
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event.clone()]}));
+        // 4. Unscoped settlement-trade fill recovery for expired market 4332
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
     }
 
-    let (modified, modified_venue_id) =
-        cache_working_quote(&cache, "O-MODIFIED", eth_perp_id(), "281476929510110");
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, _cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    drain_published_instruments(&mut data_rx);
+
+    // Mismatched symbol ID fails without publishing an instrument
+    let wrong_bo_id = InstrumentId::from("WRONG-4331-BO.LIGHTER");
+
+    let wrong_cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        true,
+        Some(wrong_bo_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    assert!(
+        generate_order_status_reports(&client, &wrong_cmd, true)
+            .await
+            .is_err()
+    );
+    assert!(drain_published_instruments(&mut data_rx).is_empty());
+
+    // Single-order status report recovers expired binary option 4331 before OrderReportLookup.
+    let order_bo_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+
+    let single_order_cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        Some(order_bo_id),
+        None,
+        Some(VenueOrderId::from("123456")),
+        None,
+        None,
+    );
+
+    let single_report = client
+        .generate_order_status_report(&single_order_cmd)
+        .await
+        .unwrap();
+    assert!(single_report.is_none());
+    assert!(drain_published_instruments(&mut data_rx).contains_key(&order_bo_id));
+
+    // Captured market-settlement row (ask_id=0, bid_id=0) recovers market 4332 without emitting a bogus fill.
+    let mut settlement_trade = trades_fixture["trades"][1].clone();
+    settlement_trade["market_id"] = json!(4332);
+    settlement_trade["market_symbol"] = json!("EXAMPLE-B");
+    settlement_trade["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [settlement_trade],
+    }));
+
+    // Out-of-window query must skip recovery and make no /events request.
+    let out_of_window_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        Some(UnixNanos::from(1_800_000_000_000_000_000_u64)),
+        None,
+        None,
+        None,
+    );
+
+    let empty_fills = generate_fill_reports(&client, out_of_window_cmd, true)
+        .await
+        .unwrap();
+    assert!(empty_fills.is_empty());
+    assert!(drain_published_instruments(&mut data_rx).is_empty());
+
+    // In-window query recovers settled market 4332 and excludes the zero-order-id settlement row from fills.
+    let settlement_bo_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+
+    let fill_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let fills = generate_fill_reports(&client, fill_cmd, true)
+        .await
+        .unwrap();
+    assert!(drain_published_instruments(&mut data_rx).contains_key(&settlement_bo_id));
+    assert!(fills.is_empty());
+
+    // Non-binary-option market-settlement rows remain preserved for perpetuals.
+    let mut perp_settlement = http_trade_fixture(910_099, 79);
+    perp_settlement["type"] = json!("market-settlement");
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [perp_settlement],
+    }));
+
+    let perp_fill_cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let perp_fills = generate_fill_reports(&client, perp_fill_cmd, true)
+        .await
+        .unwrap();
+    assert_eq!(perp_fills.len(), 1);
+    assert_eq!(perp_fills[0].instrument_id, eth_perp_id());
+
+    let queries = state.events_queries.lock().await;
+    assert_eq!(queries.len(), 4);
+    assert_eq!(
+        queries[2].get("market_ids").map(String::as_str),
+        Some("4331")
+    );
+    assert_eq!(queries[2].get("active"), None);
+    assert_eq!(
+        queries[3].get("market_ids").map(String::as_str),
+        Some("4332")
+    );
+    assert_eq!(queries[3].get("active"), None);
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_startup_mass_status_position_rejection_and_recovery_resilience() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Held bo_positions lookup fails with an error code; history probe must still run.
+        queue.push_back(json!({"code": 500, "message": "temporary events lookup error"}));
+        // 3. History trade probe recovers settled market 4332.
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+    }
+
+    *state.account_bo_positions.lock().await = Some(json!([
+        {
+            "market_id": 4331,
+            "sign": 1,
+            "size": "10.000",
+            "entry_quote": "4.500000",
+            "avg_entry_price": "0.450"
+        }
+    ]));
+
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+    bo_trade["timestamp"] = json!(now_ms - 60_000);
+    bo_trade["transaction_time"] = json!((now_ms - 60_000) * 1_000);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [bo_trade],
+    }));
+    *state.account_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, _cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    let published = drain_published_instruments(&mut data_rx);
+
+    // Despite the held-market lookup failure on 4331, the trade history probe still recovered 4332.
+    let failed_id = InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER");
+    let recovered_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    assert!(!published.contains_key(&failed_id));
+    assert!(published.contains_key(&recovered_id));
+
+    // Scoped binary option position queries fail while bo_positions was absent from the snapshot.
+    let pos_cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from(10),
+        Some(recovered_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let direct_err = client
+        .generate_position_status_reports(&pos_cmd)
+        .await
+        .expect_err("binary option position report must fail when bo_positions is missing");
+    assert!(
+        direct_err
+            .to_string()
+            .contains("position snapshot does not cover the requested instrument scope"),
+    );
+
+    let task = client
+        .generate_position_status_reports_task(&pos_cmd)
+        .expect("position report task should be returned");
+    let task_err = run_report_collection(task)
+        .await
+        .expect_err("binary option position report task must fail when bo_positions is missing");
+    assert!(
+        task_err
+            .to_string()
+            .contains("position snapshot does not cover the requested instrument scope"),
+    );
+
+    // An authoritative empty bo_positions snapshot establishes binary option coverage.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(recovered_id), true).await;
+
+    let direct_empty = client
+        .generate_position_status_reports(&pos_cmd)
+        .await
+        .expect("authoritative empty bo_positions snapshot must satisfy scoped query");
+    assert!(direct_empty.is_empty());
+
+    let task = client
+        .generate_position_status_reports_task(&pos_cmd)
+        .expect("position report task should be returned");
+    let task_empty = run_report_collection(task)
+        .await
+        .expect("authoritative empty bo_positions snapshot must satisfy task query");
+    assert!(task_empty.is_empty());
+
+    // Startup mass status withholds fills for settled market 4332, with or without a lookback, so
+    // settlement can replay them with the payout.
+    for lookback_mins in [Some(60), None] {
+        let mass_status = client
+            .generate_mass_status(lookback_mins)
+            .await
+            .unwrap()
+            .expect("mass status should succeed");
+        assert!(mass_status.order_reports().is_empty());
+        assert!(mass_status.fill_reports().is_empty());
+        assert!(mass_status.position_reports().is_empty());
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_multipage_connect_recovery_and_zero_startup_order_fanout() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let settled_event = events_fixture["events"][0].clone();
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery returns no active binary options.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        // 2. Connect recovery resolves market 4331 (page 1) and 4332 (page 2 of inactive orders).
+        queue.push_back(json!({"code": 200, "next_cursor": 92, "events": [settled_event]}));
+        // 3. Startup mass-status fill sweep encounters unrecoverable binary option market 4399.
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+    }
+
+    // Two pages of binary-option inactive orders during connect; market 4332 is exclusively on page 2.
+    let mut bo_order_page1 = http_order_fixture("8001", "1", "canceled", "0.000");
+    bo_order_page1["market_index"] = json!(4331);
+    let mut bo_order_page2 = http_order_fixture("8002", "2", "canceled", "0.000");
+    bo_order_page2["market_index"] = json!(4332);
+
+    {
+        let mut queue = state.inactive_orders_responses.lock().await;
+        queue.push_back(http_orders_payload(&[bo_order_page1], Some("bo-page-2")));
+        queue.push_back(http_orders_payload(&[bo_order_page2], None));
+    }
+
+    // Keep connect-time trades empty so market 4332 is proven exclusively via inactive-order page 2.
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let recent_ms = now_ms - 60_000;
+    let mut perp_order = http_order_fixture("7001", "71", "filled", "0.0050");
+    perp_order["timestamp"] = json!(recent_ms);
+    perp_order["created_at"] = json!(recent_ms);
+    perp_order["updated_at"] = json!(recent_ms);
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[perp_order], None));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, _cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    let published = drain_published_instruments(&mut data_rx);
+
+    // Multi-page inactive order probe during connect recovered both page-1 (4331) and page-2 (4332).
+    assert!(published.contains_key(&InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER")));
+    assert!(published.contains_key(&InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER")));
+
+    // Mixed account trades for startup mass status: perpetual (0), recovered BO (4332), and
+    // unrecoverable BO (4399) whose /events lookup returns empty.
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["trade_id"] = json!(910_002);
+    bo_trade["market_id"] = json!(4332);
+    bo_trade["market_symbol"] = json!("EXAMPLE-B");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("5.000");
+    bo_trade["price"] = json!("0.425");
+    bo_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["ask_account_id"] = json!(999_999);
+    bo_trade["timestamp"] = json!(recent_ms);
+    bo_trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    let mut unrecoverable_bo_trade = bo_trade.clone();
+    unrecoverable_bo_trade["trade_id"] = json!(910_003);
+    unrecoverable_bo_trade["market_id"] = json!(4399);
+    unrecoverable_bo_trade["market_symbol"] = json!("MISSING-BO");
+
+    let mut perp_trade = http_trade_fixture(910_001, 71);
+    perp_trade["bid_id"] = json!(7001);
+    perp_trade["bid_id_str"] = json!("7001");
+    perp_trade["size"] = json!("0.0050");
+    perp_trade["price"] = json!("2361.31");
+    perp_trade["timestamp"] = json!(recent_ms);
+    perp_trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [perp_trade, bo_trade, unrecoverable_bo_trade],
+    }));
+
+    // Provide authoritative empty bo_positions snapshot so mixed perp + BO mass status can complete.
+    let bo_id = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(bo_id), true).await;
+
+    // Reset REST order call counters before startup mass status.
+    state.active_orders_calls.store(0, Ordering::SeqCst);
+    state.inactive_orders_calls.store(0, Ordering::SeqCst);
+
+    // Bounded startup mass status retains perpetual (0) fills and withholds recovered settled BO
+    // (4332) fills for settlement, while unrecoverable BO 4399 marks coverage incomplete without
+    // aborting the sweep.
+    let mass_bounded = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("bounded mass status should succeed");
+
+    let perp_id = eth_perp_id();
+    assert!(!mass_bounded.reports_complete());
+    assert!(
+        mass_bounded
+            .order_reports()
+            .values()
+            .any(|report| report.instrument_id == perp_id),
+    );
+    let bounded_fill_instruments: AHashSet<InstrumentId> = mass_bounded
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|report| report.instrument_id)
+        .collect();
+    assert_eq!(bounded_fill_instruments, AHashSet::from([perp_id]));
+
+    // Unbounded startup mass status withholds the same settled BO fills.
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [],
+    }));
+    let mass_unbounded = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("unbounded mass status should succeed");
+    let unbounded_fill_instruments: AHashSet<InstrumentId> = mass_unbounded
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|report| report.instrument_id)
+        .collect();
+    assert_eq!(unbounded_fill_instruments, AHashSet::from([perp_id]));
+
+    // Unscoped inactive-order seeding skips unrecoverable BO 4399 without making doomed active/inactive
+    // calls for 4399 while preserving perp (0) order reports and marking completeness false.
+    let mut fresh_config = build_config(addr);
+    fresh_config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut fresh_client, _fresh_rx, _fresh_cache) = build_client_with(fresh_config);
+    let mut unregistered_bo_order = http_order_fixture("8099", "99", "canceled", "0.000");
+    unregistered_bo_order["market_index"] = json!(4399);
+    unregistered_bo_order["market_kind"] = json!("bo");
+    *state.inactive_orders_unscoped_response.lock().await = Some(http_orders_payload(
+        &[
+            unregistered_bo_order,
+            http_order_fixture("7001", "71", "filled", "0.0050"),
+        ],
+        None,
+    ));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": []}));
+    }
+
+    fresh_client.connect().await.unwrap();
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&fresh_client, None, true).await;
+    state.active_orders_calls.store(0, Ordering::SeqCst);
+    state.inactive_orders_calls.store(0, Ordering::SeqCst);
+
+    let seeded_mass = fresh_client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("seeded mass status should succeed");
+    assert!(!seeded_mass.reports_complete());
+    assert_eq!(seeded_mass.order_reports().len(), 1);
+    assert_eq!(state.active_orders_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.inactive_orders_calls.load(Ordering::SeqCst), 2);
+
+    fresh_client.disconnect().await.unwrap();
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo_market_stats() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["metadata"]["DelayMsOptions"] = json!({"normal": 140, "news": 1500});
+    active_event["metadata"]["ActiveDelay"] = json!("news");
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["is_frozen"] = json!(false);
+    active_event["order_books"][0]["start_timestamp"] = json!(now_ms - 60_000);
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 600_000);
+    active_event["order_books"][0]["min_base_amount"] = json!("5.0000");
+    active_event["order_books"][0]["min_quote_amount"] = json!("1.000000");
+    active_event["order_books"][0]["order_quote_limit"] = json!("100.000000");
+    active_event["order_books"][0]["stats"]["status"] = json!("active");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
+
+    // Verify bo_market_stats/all was subscribed on the execution socket
+    let subs = state.subscribes().await;
+    assert!(
+        subs.iter()
+            .any(|s| s["channel"].as_str() == Some("bo_market_stats/all")),
+        "expected bo_market_stats/all subscription, was {subs:?}",
+    );
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_instrument = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(bo_instrument).unwrap();
+
+    // Pre-sign rejection (reduce_only) consumes 0 nonces and sends 0 WS frames
+    let bad_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-BAD-RO"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .reduce_only(true)
+        .build();
+    let bad_id = bad_order.client_order_id();
+    let bad_init = bad_order.init_event().clone();
+    cache_order(&cache, bad_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            bad_id,
+            bad_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(_)),
+    ));
+    assert!(state.send_txs().await.is_empty());
+
+    // Buy Limit GTC: verify signed fields and initial nonce (proving 0 consumed on denial)
+    let buy_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-BUY-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.51"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_id = buy_order.client_order_id();
+    let buy_init = buy_order.init_event().clone();
+    cache_order(&cache, buy_order);
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 200,
+        "predicted_execution_time_ms": now_ms + 1_500,
+    }));
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_id,
+            buy_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let buy_info = send_tx_info(&state.send_txs().await[0]);
+    assert_eq!(buy_info["MarketIndex"], 17_815);
+    assert_eq!(buy_info["BaseAmount"], 100_000);
+    assert_eq!(buy_info["Price"], 51);
+    assert_eq!(buy_info["IsAsk"], 0);
+    assert_eq!(buy_info["Type"], 0);
+    assert_eq!(buy_info["TimeInForce"], 1);
+    assert_eq!(buy_info["ReduceOnly"], 0);
+    assert_eq!(buy_info["TriggerPrice"], 0);
+    assert_eq!(buy_info["Nonce"], TEST_NEXT_NONCE);
+
+    let buy_cloid_idx = buy_info["ClientOrderIndex"].as_i64().unwrap();
+    let mut buy_open = http_order_fixture("91001", &buy_cloid_idx.to_string(), "open", "4.0000");
+    buy_open["market_index"] = json!(17_815);
+    buy_open["initial_base_amount"] = json!("10.0000");
+    buy_open["remaining_base_amount"] = json!("6.0000");
+    buy_open["price"] = json!("0.51");
+    buy_open["base_size"] = json!(100_000);
+    buy_open["base_price"] = json!(51);
+    buy_open["nonce"] = json!(TEST_NEXT_NONCE);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_open] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(accepted)) if accepted.client_order_id == buy_id,
+    ));
+
+    let mut partial_trade = http_trade_fixture(920_001, buy_cloid_idx);
+    partial_trade["market_id"] = json!(17_815);
+    partial_trade["bid_id"] = json!(91_001);
+    partial_trade["bid_id_str"] = json!("91001");
+    partial_trade["size"] = json!("4.0000");
+    partial_trade["price"] = json!("0.51");
+    partial_trade["usd_amount"] = json!("2.040000");
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": { "17815": [partial_trade] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(OrderEventAny::Filled(fill)) => {
+            assert_eq!(fill.client_order_id, buy_id);
+            assert_eq!(fill.last_qty, Quantity::from("4.0000"));
+            assert_eq!(fill.last_px, Price::from("0.51"));
+        }
+        other => panic!("expected OrderFilled, was {other:?}"),
+    }
+
+    // Sell Limit GTC (NO / reduce YES), amend price/qty, then transition via bo_market_stats
+    // to waiting-for-settlement so modify is denied while cancel succeeds.
+    let sell_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-INT-SELL-1"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.62"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_id = sell_order.client_order_id();
+    let sell_init = sell_order.init_event().clone();
+    cache_order(&cache, sell_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            sell_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    let sell_submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(sell_submitted, OrderEventAny::Submitted(_)));
+    cache.borrow_mut().update_order(&sell_submitted).unwrap();
+    await_send_tx_count(&state, 2).await;
+    let sell_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(sell_info["IsAsk"], 1);
+    assert_eq!(sell_info["Price"], 62);
+    assert_eq!(sell_info["Nonce"], TEST_NEXT_NONCE + 1);
+
+    let sell_cloid_idx = sell_info["ClientOrderIndex"].as_i64().unwrap();
+    let sell_venue_id = VenueOrderId::from("91002");
+    let mut sell_open = http_order_fixture("91002", &sell_cloid_idx.to_string(), "open", "0.0000");
+    sell_open["market_index"] = json!(17_815);
+    sell_open["initial_base_amount"] = json!("10.0000");
+    sell_open["remaining_base_amount"] = json!("10.0000");
+    sell_open["price"] = json!("0.62");
+    sell_open["is_ask"] = json!(true);
+    sell_open["side"] = json!("sell");
+    sell_open["base_size"] = json!(100_000);
+    sell_open["base_price"] = json!(62);
+    sell_open["nonce"] = json!(TEST_NEXT_NONCE + 1);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_open.clone()] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(ref event @ OrderEventAny::Accepted(ref accepted))
+            if accepted.client_order_id == sell_id =>
+        {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+        other => panic!("expected OrderAccepted, was {other:?}"),
+    }
+
+    // Amend Sell Limit from 0.62 -> 0.65 and 10 -> 12 shares
     client
         .modify_order(ModifyOrder::new(
             trader_id(),
             Some(client_id()),
             strategy_id(),
-            eth_perp_id(),
-            modified.client_order_id(),
-            Some(modified_venue_id),
-            None,
-            Some(Price::from("2310.00")),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            Some(Quantity::from("12.0000")),
+            Some(Price::from("0.65")),
             None,
             UUID4::new(),
-            UnixNanos::default(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 3).await;
+    let modify_frame = state.send_txs().await[2].clone();
+    let modify_info = send_tx_info(&modify_frame);
+    let modify_hash = modify_frame["data"]["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("tx:"))
+        .expect("modify request id carries tx hash")
+        .to_string();
+    assert_eq!(modify_info["MarketIndex"], 17_815);
+    assert_eq!(modify_info["Index"], 91_002);
+    assert_eq!(modify_info["BaseAmount"], 120_000);
+    assert_eq!(modify_info["Price"], 65);
+    assert_eq!(modify_info["TriggerPrice"], 0);
+    assert_eq!(modify_info["Nonce"], TEST_NEXT_NONCE + 2);
+
+    state.push_frame(&json!({
+        "type": "update/account_tx",
+        "channel": format!("account_tx:{TEST_ACCOUNT_INDEX}"),
+        "txs": [{
+            "hash": modify_hash,
+            "type": LighterTxType::ModifyOrder as u8,
+            "info": modify_frame["data"]["tx_info"].to_string(),
+            "event_info": "{}",
+            "status": 2,
+            "account_index": TEST_ACCOUNT_INDEX as i64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": TEST_NEXT_NONCE + 2,
+        }],
+    }));
+
+    let mut sell_updated = sell_open.clone();
+    sell_updated["initial_base_amount"] = json!("12.0000");
+    sell_updated["remaining_base_amount"] = json!("12.0000");
+    sell_updated["price"] = json!("0.65");
+    sell_updated["base_size"] = json!(120_000);
+    sell_updated["base_price"] = json!(65);
+    sell_updated["updated_at"] = json!(now_ms + 500);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_updated.clone()] },
+    }));
+
+    match next_order_event(&mut rx, Duration::from_secs(2)).await {
+        Some(ref event @ OrderEventAny::Updated(ref updated)) => {
+            assert_eq!(updated.client_order_id, sell_id);
+            assert_eq!(updated.quantity, Quantity::from("12.0000"));
+            assert_eq!(updated.price, Some(Price::from("0.65")));
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+        other => panic!("expected OrderUpdated, was {other:?}"),
+    }
+
+    // Push live bo_market_stats transitioning market 17815 to waiting-for-settlement
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms + 1_000,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17815,
+                "mid_price": "0.60",
+                "best_ask_price": "0.65",
+                "best_bid_price": "0.55",
+                "last_trade_price": "0.51",
+                "daily_base_token_volume": 100,
+                "daily_quote_token_volume": 50,
+                "daily_price_low": 0.40,
+                "daily_price_high": 0.70,
+                "daily_price_change": 0.01,
+                "lifetime_quote_token_volume": 50,
+                "lifetime_base_token_volume": 100,
+                "open_interest": "10.0000",
+                "status": "waiting-for-settlement",
+                "outcome": 0
+            }
+        }
+    }));
+    wait_until_async(
+        || async { !client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    // Modify is denied without sending a WS frame or consuming a nonce
+    client
+        .modify_order(ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            Some(Quantity::from("11.0000")),
+            Some(Price::from("0.66")),
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 1_100) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::ModifyDenied(denied))
+            if denied.reason.as_str().contains("waiting for settlement"),
+    ));
+    assert_eq!(state.send_txs().await.len(), 3);
+
+    // Cancel still succeeds during waiting-for-settlement and uses nonce TEST_NEXT_NONCE + 3
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            sell_id,
+            Some(sell_venue_id),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 1_200) as u64),
             None,
             None,
         ))
         .unwrap();
     await_send_tx_count(&state, 4).await;
+    let cancel_info = send_tx_info(&state.send_txs().await[3]);
+    assert_eq!(cancel_info["MarketIndex"], 17_815);
+    assert_eq!(cancel_info["Index"], 91_002);
+    assert_eq!(cancel_info["Nonce"], TEST_NEXT_NONCE + 3);
 
-    let (canceled, canceled_venue_id) =
-        cache_working_quote(&cache, "O-CANCELED", eth_perp_id(), "281476929510111");
-    client
-        .cancel_order(cancel_command_for(&canceled, canceled_venue_id, None))
+    let mut sell_canceled = sell_updated;
+    sell_canceled["status"] = json!("canceled");
+    sell_canceled["updated_at"] = json!(now_ms + 1_300);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [sell_canceled] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Canceled(canceled)) if canceled.client_order_id == sell_id,
+    ));
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["metadata"]["DelayMsOptions"] = json!({"slow": 2_000});
+    active_event["metadata"]["ActiveDelay"] = json!("slow");
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["is_frozen"] = json!(false);
+    active_event["order_books"][0]["start_timestamp"] = json!(now_ms - 60_000);
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 600_000);
+    active_event["order_books"][0]["stats"]["status"] = json!("active");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_instrument = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(bo_instrument).unwrap();
+    cache
+        .borrow_mut()
+        .add_quote(QuoteTick::new(
+            bo_id,
+            Price::from("0.97"),
+            Price::from("0.99"),
+            Quantity::from("100.0000"),
+            Quantity::from("100.0000"),
+            UnixNanos::from_millis(now_ms as u64),
+            UnixNanos::from_millis(now_ms as u64),
+        ))
         .unwrap();
-    await_send_tx_count(&state, 5).await;
 
-    client.cancel_all_orders_account().await.unwrap();
+    // Submit Market IOC buy near payout cap (0.99 -> clamped to 99 ticks) with a 2000ms taker delay
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-MKT-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    let cloid = order.client_order_id();
+    let order_init = order.init_event().clone();
+    cache_order(&cache, order);
+
+    // Server acks with valid jsonapi/sendtx frame and predicted_execution_time_ms = now + 2000
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 200,
+        "predicted_execution_time_ms": now_ms + 2_000,
+    }));
+
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid,
+            order_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let first_info = send_tx_info(&state.send_txs().await[0]);
+    assert_eq!(first_info["Price"], 99);
+    assert_eq!(first_info["Type"], 1);
+    assert_eq!(first_info["TimeInForce"], 0);
+    assert_eq!(first_info["Nonce"], TEST_NEXT_NONCE);
+    let cloid_idx = first_info["ClientOrderIndex"].as_i64().unwrap();
+
+    // Push a follow-up WS balance frame and await its AccountState so the earlier
+    // SendTxAck (which transferred nonce N into delayed hold) is guaranteed processed.
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
+
+    // Disconnect while venue nextNonce is still TEST_NEXT_NONCE (delayed tx not yet executed)
+    let mut nonce_requests = state.next_nonce_requested.subscribe();
+    let subs_before = state.subscribes().await.len();
+    let conns_before = state.total_connections.load(Ordering::Acquire);
+    state.force_close_sockets();
+
+    // Wait for reconnect plus both the initial nextNonce refresh and a retry while venue nextNonce
+    // is still TEST_NEXT_NONCE, proving the first refresh checked the delayed hold and stayed gated
+    await_subscribe_count(&state, subs_before + 5).await;
+    tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
+        .await
+        .expect("expected initial reconnect nextNonce request")
+        .expect("nextNonce broadcast open");
+    tokio::time::timeout(Duration::from_secs(5), nonce_requests.recv())
+        .await
+        .expect("expected retry nextNonce request proving first refresh stayed gated")
+        .expect("nextNonce broadcast open");
+    assert!(state.total_connections.load(Ordering::Acquire) > conns_before);
+
+    // Nonce recovery stays gated while delayed tx at TEST_NEXT_NONCE is unresolved
+    let blocked_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-BLOCKED"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .post_only(true)
+        .build();
+    let blocked_id = blocked_order.client_order_id();
+    let blocked_init = blocked_order.init_event().clone();
+    cache_order(&cache, blocked_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            blocked_id,
+            blocked_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 500) as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Denied(denied)) if denied.client_order_id == blocked_id,
+    ));
+    assert_eq!(state.send_txs().await.len(), 1);
+
+    // Delayed fill arrives on the reconnected socket and venue advances nextNonce to N + 1
+    state
+        .next_nonce
+        .store(TEST_NEXT_NONCE + 1, Ordering::SeqCst);
+    let mut filled_order = http_order_fixture("91010", &cloid_idx.to_string(), "filled", "10.0000");
+    filled_order["market_index"] = json!(17_815);
+    filled_order["initial_base_amount"] = json!("10.0000");
+    filled_order["remaining_base_amount"] = json!("0.0000");
+    filled_order["price"] = json!("0.99");
+    filled_order["type"] = json!("market");
+    filled_order["time_in_force"] = json!("immediate-or-cancel");
+    filled_order["base_size"] = json!(100_000);
+    filled_order["base_price"] = json!(99);
+    filled_order["nonce"] = json!(TEST_NEXT_NONCE);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [filled_order] },
+    }));
+    let mut trade = http_trade_fixture(920_010, cloid_idx);
+    trade["market_id"] = json!(17_815);
+    trade["bid_id"] = json!(91_010);
+    trade["bid_id_str"] = json!("91010");
+    trade["size"] = json!("10.0000");
+    trade["price"] = json!("0.99");
+    trade["usd_amount"] = json!("9.900000");
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": { "17815": [trade] },
+    }));
+
+    let mut saw_accepted = false;
+    let mut saw_filled = false;
+    while !(saw_accepted && saw_filled) {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Accepted(accepted)) if accepted.client_order_id == cloid => {
+                saw_accepted = true;
+            }
+            Some(OrderEventAny::Filled(fill)) if fill.client_order_id == cloid => {
+                assert_eq!(fill.last_qty, Quantity::from("10.0000"));
+                assert_eq!(fill.last_px, Price::from("0.99"));
+                saw_filled = true;
+            }
+            other => panic!("unexpected event during delayed reconnect recovery: {other:?}"),
+        }
+    }
+
+    // Once the delayed order resolves and venue advances nextNonce, nonce readiness recovers
+    push_usdc_balance(&state, &mut rx, "1000.000000").await;
+
+    // Verify zero duplicate submission for the first order and next order takes nonce N + 1
+    assert_eq!(state.send_txs().await.len(), 1);
+    let follow_up = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-NEXT-2"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.55"))
+        .post_only(true)
+        .build();
+    cache_order(&cache, follow_up.clone());
+    submit_until_nonce_ready(&client, &mut rx, &follow_up).await;
+    await_send_tx_count(&state, 2).await;
+    let second_info = send_tx_info(&state.send_txs().await[1]);
+    assert_eq!(second_info["Nonce"], TEST_NEXT_NONCE + 1);
+    assert_eq!(second_info["TimeInForce"], 2);
+
+    client.disconnect().await.unwrap();
+}
+
+async fn push_usdc_balance(
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    amount: &str,
+) {
+    let ts_ms = 1_700_000_000_100_u64;
+    state.push_frame(&json!({
+        "type": "update/account_all_assets",
+        "channel": format!("account_all_assets:{TEST_ACCOUNT_INDEX}"),
+        "assets": {
+            "3": {
+                "symbol": "USDC",
+                "asset_id": 3,
+                "balance": "0.000000",
+                "locked_balance": "0.000000",
+                "margin_balance": amount,
+                "margin_mode": "enabled",
+                "multiplier": "1.000000000000000000"
+            }
+        },
+        "timestamp": ts_ms,
+    }));
+    state.push_frame(&json!({
+        "type": "update/user_stats",
+        "channel": format!("user_stats:{TEST_ACCOUNT_INDEX}"),
+        "stats": {
+            "account_trading_mode": 0,
+            "available_balance": amount,
+            "buying_power": amount,
+            "collateral": amount,
+            "leverage": "0",
+            "margin_usage": "0.00",
+            "portfolio_value": amount
+        },
+        "timestamp": ts_ms,
+    }));
+
+    let expected = Money::from(format!("{amount} USDC"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = next_event_matching(rx, remaining, |e| matches!(e, ExecutionEvent::Account(_)))
+            .await
+            .expect("expected AccountState update after pushing USDC balance");
+
+        if let ExecutionEvent::Account(account_state) = event
+            && account_state
+                .balances
+                .iter()
+                .any(|b| b.currency == Currency::USDC() && b.free == expected)
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accounting() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+
+    let mut second_book = first_book.clone();
+    second_book["market_id"] = json!(17_816);
+    second_book["symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+    second_book["stats"]["market_id"] = json!(17_816);
+    second_book["stats"]["symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+
+    active_event["order_books"] = json!([first_book, second_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let mut published = drain_published_instruments(&mut data_rx);
+    let bo_id_1 = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_id_2 = InstrumentId::from("BTC-UPDOWN-15M-1797489900-17816-BO.LIGHTER");
+    for id in [bo_id_1, bo_id_2] {
+        let inst = published
+            .remove(&id)
+            .expect("binary option instrument published");
+        cache.borrow_mut().add_instrument(inst).unwrap();
+    }
+
+    // 1. Opening Buy 100 @ 0.65 on market 17815 uses all 65 USDC
+    let buy_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-BUY-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_1_id = buy_1.client_order_id();
+    let buy_1_init = buy_1.init_event().clone();
+    cache_order(&cache, buy_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            buy_1_id,
+            buy_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 1).await;
+    let buy_1_cloid_idx = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+
+    // 2. Competing Sell 100 @ 0.65 on the SAME market (35 <= 65) succeeds with 0 extra reserve
+    let sell_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-SELL-1"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_1_id = sell_1.client_order_id();
+    let sell_1_init = sell_1.init_event().clone();
+    cache_order(&cache, sell_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            sell_1_id,
+            sell_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 2).await;
+
+    // 3. Independent market 17816 Sell 10 @ 0.65 (3.5 USDC -> total 68.5 > 65) is denied before nonce
+    let sell_2_denied = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_2)
+        .client_order_id(ClientOrderId::from("BO-COL-M2-DENY"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_2_denied_id = sell_2_denied.client_order_id();
+    let sell_2_denied_init = sell_2_denied.init_event().clone();
+    cache_order(&cache, sell_2_denied);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_2,
+            sell_2_denied_id,
+            sell_2_denied_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    let denied = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&denied, Some(OrderEventAny::Denied(e)) if e.reason.as_str().contains("insufficient Lighter USDC collateral")),
+        "expected insufficient collateral denial, was {denied:?}",
+    );
+    assert_eq!(state.send_txs().await.len(), 2);
+
+    // 4. Venue confirms cancel of buy_1 -> market 17815 reserve drops from 65 to 35 -> market 17816 now admitted
+    let mut buy_1_canceled =
+        http_order_fixture("92001", &buy_1_cloid_idx.to_string(), "canceled", "0.0000");
+    buy_1_canceled["market_index"] = json!(17_815);
+    buy_1_canceled["market_kind"] = json!("bo");
+    buy_1_canceled["is_ask"] = json!(false);
+    buy_1_canceled["price"] = json!("0.65");
+    buy_1_canceled["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_1_canceled] },
+    }));
+
+    loop {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Canceled(_)) => break,
+            Some(_) => {}
+            None => panic!("timed out waiting for buy_1 Canceled event"),
+        }
+    }
+
+    let sell_2_ok = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_2)
+        .client_order_id(ClientOrderId::from("BO-COL-M2-OK"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let sell_2_ok_id = sell_2_ok.client_order_id();
+    let sell_2_ok_init = sell_2_ok.init_event().clone();
+    cache_order(&cache, sell_2_ok);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_2,
+            sell_2_ok_id,
+            sell_2_ok_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 3).await;
+    let sell_2_cloid_idx = send_tx_info(&state.send_txs().await[2])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+
+    // 5. Verify live binary option fills: effective taker rate + integrator fee, and maker rebate
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": {
+            "17816": [
+                {
+                    "trade_id": 990_001,
+                    "trade_id_str": "990001",
+                    "tx_hash": "0xabc1",
+                    "type": "trade",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "0.51",
+                    "usd_amount": "5.100000",
+                    "ask_id": 92002,
+                    "ask_id_str": "92002",
+                    "bid_id": 99999,
+                    "bid_id_str": "99999",
+                    "ask_client_id": sell_2_cloid_idx,
+                    "ask_client_id_str": sell_2_cloid_idx.to_string(),
+                    "bid_client_id": 1,
+                    "bid_client_id_str": "1",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 888_888,
+                    "is_maker_ask": false,
+                    "block_height": 100,
+                    "timestamp": now_ms,
+                    "taker_fee": 4900,
+                    "integrator_taker_fee": 2450,
+                    "integrator_taker_fee_collector_index": 723_813,
+                    "maker_fee": 0,
+                    "transaction_time": now_ms * 1000
+                },
+                {
+                    "trade_id": 990_002,
+                    "trade_id_str": "990002",
+                    "tx_hash": "0xabc2",
+                    "type": "trade",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "0.50",
+                    "usd_amount": "5.000000",
+                    "ask_id": 92002,
+                    "ask_id_str": "92002",
+                    "bid_id": 99998,
+                    "bid_id_str": "99998",
+                    "ask_client_id": sell_2_cloid_idx,
+                    "ask_client_id_str": sell_2_cloid_idx.to_string(),
+                    "bid_client_id": 2,
+                    "bid_client_id_str": "2",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 888_888,
+                    "is_maker_ask": true,
+                    "block_height": 101,
+                    "timestamp": now_ms + 10,
+                    "taker_fee": 5000,
+                    "maker_fee": -1200,
+                    "transaction_time": (now_ms + 10) * 1000
+                },
+                {
+                    "trade_id": 990_003,
+                    "trade_id_str": "990003",
+                    "tx_hash": "0xabc3",
+                    "type": "market-settlement",
+                    "market_id": 17_816,
+                    "market_kind": "bo",
+                    "size": "10.0000",
+                    "price": "1.00",
+                    "usd_amount": "0.000000",
+                    "ask_id": 0,
+                    "ask_id_str": "0",
+                    "bid_id": 0,
+                    "bid_id_str": "0",
+                    "ask_client_id": 0,
+                    "ask_client_id_str": "0",
+                    "bid_client_id": 0,
+                    "bid_client_id_str": "0",
+                    "ask_account_id": TEST_ACCOUNT_INDEX,
+                    "bid_account_id": 281_474_976_710_655_i64,
+                    "is_maker_ask": false,
+                    "block_height": 102,
+                    "timestamp": now_ms + 20,
+                    "transaction_time": (now_ms + 20) * 1000
+                }
+            ]
+        }
+    }));
+
+    let mut commissions = Vec::new();
+    while commissions.len() < 2 {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Filled(fill)) => commissions.push(fill.commission),
+            Some(OrderEventAny::Accepted(_)) => {}
+            other => panic!("unexpected event waiting for BO fills: {other:?}"),
+        }
+    }
 
     assert_eq!(
-        signed_transactions(&state).await.concat(),
-        [
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (17, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
-            (16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 2),
+        commissions,
+        vec![
+            Some(Money::from("0.03748500 USDC")),
+            Some(Money::from("-0.00600000 USDC")),
         ]
     );
-    let maker = if separate_maker_ws { 2 } else { 1 };
-    assert_eq!(*state.connection_count.lock().await, maker);
-    assert_eq!(
-        *state.tx_connections.lock().await,
-        [1, 1, maker, maker, maker, 1]
+
+    // 6. Push held YES position via account_all_positions bo_positions and verify reversing offset
+    let sell_1_cloid_idx = send_tx_info(&state.send_txs().await[1])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let mut sell_1_canceled =
+        http_order_fixture("92003", &sell_1_cloid_idx.to_string(), "canceled", "0.0000");
+    sell_1_canceled["market_index"] = json!(17_815);
+    sell_1_canceled["market_kind"] = json!("bo");
+    sell_1_canceled["is_ask"] = json!(true);
+    sell_1_canceled["price"] = json!("0.65");
+    sell_1_canceled["remaining_base_amount"] = json!("0.0000");
+    let mut sell_2_filled =
+        http_order_fixture("92002", &sell_2_cloid_idx.to_string(), "filled", "10.0000");
+    sell_2_filled["market_index"] = json!(17_816);
+    sell_2_filled["market_kind"] = json!("bo");
+    sell_2_filled["is_ask"] = json!(true);
+    sell_2_filled["price"] = json!("0.65");
+    sell_2_filled["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": {
+            "17815": [sell_1_canceled],
+            "17816": [sell_2_filled],
+        },
+    }));
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "100.0000",
+                "entry_quote": "65.000000",
+                "avg_entry_price": "0.65"
+            }
+        }
+    }));
+    push_usdc_balance(&state, &mut rx, "5.000000").await;
+
+    // With 100 YES held and 5 USDC free, reversing Sell 300 @ 0.65 (105 - 100 = 5) is admitted
+    let rev_ok = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id_1)
+        .client_order_id(ClientOrderId::from("BO-COL-REV-OK"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("300.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let rev_ok_id = rev_ok.client_order_id();
+    let rev_ok_init = rev_ok.init_event().clone();
+    cache_order(&cache, rev_ok);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id_1,
+            rev_ok_id,
+            rev_ok_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    loop {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Submitted(e)) if e.client_order_id == rev_ok_id => break,
+            Some(_) => {}
+            None => panic!("timed out waiting for rev_ok Submitted event"),
+        }
+    }
+
+    await_send_tx_count(&state, 4).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+    active_event["order_books"] = json!([first_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // Submit a batch of two 40 USDC buys on the same market (40 + 40 = 80 > 65):
+    // first order is signed and sent, second is denied pre-nonce
+    let order_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-BATCH-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("80.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-BATCH-2"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("80.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_1_id = order_1.client_order_id();
+    let order_2_id = order_2.client_order_id();
+    let order_inits = vec![order_1.init_event().clone(), order_2.init_event().clone()];
+
+    let order_list = OrderList::new(
+        OrderListId::from("OL-BO-COLLATERAL"),
+        bo_id,
+        strategy_id(),
+        vec![order_1_id, order_2_id],
+        UnixNanos::from_millis(now_ms as u64),
+    );
+
+    cache_order(&cache, order_1);
+    cache_order(&cache, order_2);
+
+    // Arm the mock server to reject the batch tx so we also prove rejection releases collateral
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "code": 21_704,
+        "message": "invalid order",
+    }));
+
+    client
+        .submit_order_list(SubmitOrderList::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            order_list,
+            order_inits,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    let mut saw_order_1_submitted = false;
+    let mut saw_order_1_rejected = false;
+    let mut saw_order_2_denied = false;
+    while !(saw_order_1_submitted && saw_order_1_rejected && saw_order_2_denied) {
+        match next_order_event(&mut rx, Duration::from_secs(2)).await {
+            Some(OrderEventAny::Submitted(e)) if e.client_order_id == order_1_id => {
+                saw_order_1_submitted = true;
+            }
+            Some(OrderEventAny::Rejected(e)) if e.client_order_id == order_1_id => {
+                saw_order_1_rejected = true;
+            }
+            Some(OrderEventAny::Denied(e)) if e.client_order_id == order_2_id => {
+                assert!(
+                    e.reason
+                        .as_str()
+                        .contains("insufficient Lighter USDC collateral"),
+                    "unexpected denial reason: {}",
+                    e.reason,
+                );
+                saw_order_2_denied = true;
+            }
+            other => panic!("unexpected event during batch collateral test: {other:?}"),
+        }
+    }
+
+    await_send_tx_count(&state, 1).await;
+
+    // Because order_1 was rejected and released, a fresh 60 USDC buy now fits inside 65 USDC
+    let order_3 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-POST-REJ-OK"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("120.0000"))
+        .price(Price::from("0.50"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let order_3_id = order_3.client_order_id();
+    let order_3_init = order_3.init_event().clone();
+    cache_order(&cache, order_3);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            order_3_id,
+            order_3_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&submitted, Some(OrderEventAny::Submitted(e)) if e.client_order_id == order_3_id),
+        "unexpected event waiting for order_3 Submitted: {submitted:?}",
+    );
+
+    await_send_tx_count(&state, 2).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_without_ws_terminal() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let start_ms = now_ms - 60_000;
+    let end_ms = now_ms + 900_000;
+
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut first_book = active_event["order_books"][0].clone();
+    first_book["market_id"] = json!(17_815);
+    first_book["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    first_book["status"] = json!("active");
+    first_book["is_frozen"] = json!(false);
+    first_book["start_timestamp"] = json!(start_ms);
+    first_book["end_timestamp"] = json!(end_ms);
+    first_book["min_base_amount"] = json!("5.0000");
+    first_book["min_quote_amount"] = json!("1.000000");
+    first_book["order_quote_limit"] = json!("1000.000000");
+    first_book["stats"]["market_id"] = json!(17_815);
+    first_book["stats"]["status"] = json!("active");
+    active_event["order_books"] = json!([first_book]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // 0. Unowned external resting Buy 100 @ 0.65 (uses all 65 USDC under External(93000))
+    let ext_voi = VenueOrderId::from("93000");
+    let mut ext_open = http_order_fixture("93000", "999999", "open", "0.0000");
+    ext_open["market_index"] = json!(17_815);
+    ext_open["market_kind"] = json!("bo");
+    ext_open["is_ask"] = json!(false);
+    ext_open["price"] = json!("0.65");
+    ext_open["initial_base_amount"] = json!("100.0000");
+    ext_open["remaining_base_amount"] = json!("100.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [ext_open.clone()] },
+    }));
+
+    let ext_report = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == ext_voi
+                    && report.order_status == OrderStatus::Accepted
+        )
+    })
+    .await;
+
+    assert!(
+        ext_report.is_some(),
+        "expected unowned external order report",
+    );
+
+    // Cancel external order via REST recovery only (no WS terminal frame)
+    let ext_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-EXT"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let ext_id = ext_order.client_order_id();
+    cache_order(&cache, ext_order);
+
+    let mut ext_canceled = ext_open;
+    ext_canceled["status"] = json!("canceled");
+    ext_canceled["remaining_base_amount"] = json!("0.0000");
+    *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[ext_canceled], None));
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 2,
+        "event_info": json!({"ae": ""}).to_string(),
+    }));
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            ext_id,
+            Some(ext_voi),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms - 5) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let ext_recovered = next_event_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == ext_voi
+                    && report.order_status == OrderStatus::Canceled
+        )
+    })
+    .await;
+
+    assert!(
+        ext_recovered.is_some(),
+        "expected REST-recovered Canceled report for external order",
+    );
+
+    // 1. Submit resting Buy 100 @ 0.65 (uses all 65 USDC; proves external reserve was released)
+    let buy_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_1_id = buy_1.client_order_id();
+    let buy_1_init = buy_1.init_event().clone();
+    cache_order(&cache, buy_1);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_1_id,
+            buy_1_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(_)),
+    ));
+    await_send_tx_count(&state, 2).await;
+    let buy_1_idx = send_tx_info(&state.send_txs().await[1])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let buy_1_voi = VenueOrderId::from("93001");
+    let mut buy_1_open = http_order_fixture("93001", &buy_1_idx.to_string(), "open", "0.0000");
+    buy_1_open["market_index"] = json!(17_815);
+    buy_1_open["market_kind"] = json!("bo");
+    buy_1_open["is_ask"] = json!(false);
+    buy_1_open["price"] = json!("0.65");
+    buy_1_open["initial_base_amount"] = json!("100.0000");
+    buy_1_open["remaining_base_amount"] = json!("100.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [buy_1_open.clone()] },
+    }));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(matches!(accepted, Some(OrderEventAny::Accepted(_))));
+
+    if let Some(accepted) = accepted {
+        cache.borrow_mut().update_order(&accepted).unwrap();
+    }
+
+    // 2. Cancel via REST recovery only (no WS terminal frame): arm REST inactive_orders with canceled row
+    let mut buy_1_canceled = buy_1_open;
+    buy_1_canceled["status"] = json!("canceled");
+    buy_1_canceled["remaining_base_amount"] = json!("0.0000");
+    *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[buy_1_canceled], None));
+    state.tx_responses.lock().await.push_back(json!({
+        "status": 2,
+        "event_info": json!({"ae": ""}).to_string(),
+    }));
+
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_1_id,
+            Some(buy_1_voi),
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 10) as u64),
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 3).await;
+
+    let recovered = next_event_matching(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == buy_1_voi
+                    && report.order_status == OrderStatus::Canceled
+        )
+    })
+    .await;
+
+    assert!(
+        recovered.is_some(),
+        "expected REST-recovered Canceled report",
+    );
+
+    // 3. Because REST cancel recovery released the 65 USDC reserve, a fresh 100 @ 0.65 buy is admitted
+    let buy_2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-CAN-2"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let buy_2_id = buy_2.client_order_id();
+    let buy_2_init = buy_2.init_event().clone();
+    cache_order(&cache, buy_2);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            buy_2_id,
+            buy_2_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
+        ))
+        .unwrap();
+    let submitted_2 = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&submitted_2, Some(OrderEventAny::Submitted(e)) if e.client_order_id == buy_2_id),
+        "expected follow-up buy to be admitted after REST cancel release, was {submitted_2:?}",
+    );
+    await_send_tx_count(&state, 4).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_non_binary_client_connects_when_positions_snapshot_has_null_bo_positions() {
+    let (addr, state) = start_server().await;
+    state
+        .auto_emit_account_subscribed_frames
+        .store(false, Ordering::Relaxed);
+
+    let config = build_config(addr);
+    assert!(config.binary_options.is_none());
+    let (mut client, _rx, _cache) = build_client_with(config);
+
+    let state_pusher = state.clone();
+    let pusher = tokio::spawn(async move {
+        await_subscribe_count(&state_pusher, 4).await;
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {},
+        }));
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_trades",
+            "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+            "trades": [],
+            "total_volume": "0",
+            "monthly_volume": "0",
+            "weekly_volume": "0",
+            "daily_volume": "0",
+        }));
+        let mut positions_snapshot = load_json("ws_account_all_positions_update.json");
+        positions_snapshot["type"] = json!("subscribed/account_all_positions");
+        positions_snapshot["channel"] =
+            json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+        positions_snapshot["bo_positions"] = json!(null);
+        state_pusher.push_frame(&positions_snapshot);
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/account_all_assets",
+            "channel": format!("account_all_assets:{TEST_ACCOUNT_INDEX}"),
+            "assets": {},
+            "timestamp": 1_700_000_000_000_u64,
+        }));
+        state_pusher.push_frame(&json!({
+            "type": "subscribed/user_stats",
+            "channel": format!("user_stats:{TEST_ACCOUNT_INDEX}"),
+            "stats": {
+                "account_trading_mode": 0,
+                "available_balance": "100.000000",
+                "buying_power": "100.000000",
+                "collateral": "100.000000",
+                "leverage": "0",
+                "margin_usage": "0",
+                "portfolio_value": "100.000000"
+            },
+            "timestamp": 1_700_000_000_000_u64,
+        }));
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), client.connect())
+        .await
+        .expect("non-binary execution client must not time out on null bo_positions")
+        .expect("connect must succeed");
+    pusher.await.unwrap();
+    client.disconnect().await.unwrap();
+}
+
+fn build_active_bo_event_pair(events_fixture: &Value, now_ms: i64) -> Value {
+    let mut active_event = events_fixture["events"][1].clone();
+    let mut book_a = active_event["order_books"][0].clone();
+    book_a["market_id"] = json!(17_815);
+    book_a["symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    book_a["status"] = json!("active");
+    book_a["is_frozen"] = json!(false);
+    book_a["start_timestamp"] = json!(now_ms - 60_000);
+    book_a["end_timestamp"] = json!(now_ms + 900_000);
+    book_a["min_base_amount"] = json!("5.0000");
+    book_a["min_quote_amount"] = json!("1.000000");
+    book_a["order_quote_limit"] = json!("1000.000000");
+    book_a["stats"]["market_id"] = json!(17_815);
+    book_a["stats"]["status"] = json!("active");
+
+    let mut book_b = book_a.clone();
+    book_b["market_id"] = json!(17_816);
+    book_b["symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+    book_b["stats"]["market_id"] = json!(17_816);
+
+    active_event["order_books"] = json!([book_a, book_b]);
+    active_event["metadata"]["DelayMsOptions"] = json!({"fast": 0, "news": 1500});
+    active_event["metadata"]["ActiveDelay"] = json!("fast");
+    active_event
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_positions_no_entry_reductions_reversals_and_explicit_zero() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut details = load_json("http_order_book_details.json");
+    let mut btc_perp = details["order_book_details"][0].clone();
+    btc_perp["symbol"] = json!("BTC");
+    btc_perp["market_id"] = json!(1);
+    details["order_book_details"]
+        .as_array_mut()
+        .unwrap()
+        .push(btc_perp);
+    *state.order_book_details_override.lock().await = Some(details);
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, _cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    let bo_a = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_b = InstrumentId::from("BTC-UPDOWN-15M-1797489900-17816-BO.LIGHTER");
+
+    // 1. Initial BO snapshot: NO entry at 0.35 on 1 USDC book -> Short YES at 0.65; plus second BO long YES.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": -1,
+                "size": "100.0000",
+                "entry_quote": "35.000000",
+                "avg_entry_price": "0.35"
+            },
+            "17816": {
+                "market_id": 17_816,
+                "sign": 1,
+                "size": "20.0000",
+                "entry_quote": "12.000000",
+                "avg_entry_price": "0.60"
+            }
+        },
+        "shares": [],
+    }));
+
+    let short_report = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_a
+        )
+    })
+    .await
+    .expect("expected Short NO->YES PositionStatusReport");
+
+    let ExecutionEvent::Report(ExecutionReport::Position(short_report)) = short_report else {
+        unreachable!();
+    };
+
+    assert_eq!(short_report.position_side, PositionSide::Short);
+    assert_eq!(short_report.quantity, Quantity::from("100.0000"));
+    assert_eq!(short_report.signed_decimal_qty, dec!(-100));
+    assert_eq!(short_report.avg_px_open, Some(dec!(0.65)));
+
+    // 2. Partial reduction on bo_a (omits bo_b -> bo_b must be retained).
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": -1,
+                "size": "40.0000",
+                "entry_quote": "14.000000",
+                "avg_entry_price": "0.35"
+            }
+        },
+        "shares": [],
+    }));
+
+    let reduced = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_a && report.quantity == Quantity::from("40.0000")
+        )
+    })
+    .await
+    .expect("expected reduced PositionStatusReport");
+
+    let ExecutionEvent::Report(ExecutionReport::Position(reduced)) = reduced else {
+        unreachable!();
+    };
+
+    assert_eq!(reduced.position_side, PositionSide::Short);
+    assert_eq!(reduced.avg_px_open, Some(dec!(0.65)));
+
+    // 3. Reversal on bo_a from Short to Long YES.
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "25.0000",
+                "entry_quote": "17.500000",
+                "avg_entry_price": "0.70"
+            }
+        },
+        "shares": [],
+    }));
+
+    let reversed = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_a && report.position_side == PositionSide::Long
+        )
+    })
+    .await
+    .expect("expected reversed Long PositionStatusReport");
+
+    let ExecutionEvent::Report(ExecutionReport::Position(reversed)) = reversed else {
+        unreachable!();
+    };
+
+    assert_eq!(reversed.quantity, Quantity::from("25.0000"));
+    assert_eq!(reversed.avg_px_open, Some(dec!(0.70)));
+
+    // 4. Explicit zero on bo_a emits Flat and clears entry_quote, while bo_b remains open.
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "0.0000",
+                "entry_quote": "0.000000",
+                "avg_entry_price": "0.00"
+            }
+        },
+        "shares": [],
+    }));
+
+    let closed = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_a && report.position_side == PositionSide::Flat
+        )
+    })
+    .await
+    .expect("expected Flat PositionStatusReport on explicit zero");
+
+    assert!(matches!(
+        closed,
+        ExecutionEvent::Report(ExecutionReport::Position(report)) if report.quantity.is_zero()
+    ));
+
+    let all_positions = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(10),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("complete BO snapshot should succeed");
+    assert_eq!(all_positions.len(), 1);
+    assert_eq!(all_positions[0].instrument_id, bo_b);
+    assert_eq!(all_positions[0].position_side, PositionSide::Long);
+    assert_eq!(all_positions[0].quantity, Quantity::from("20.0000"));
+    assert_eq!(all_positions[0].avg_px_open, Some(dec!(0.60)));
+
+    // 5. Explicit zero BO row in a reconnect snapshot emits Flat even when bo_a has no prior
+    // cached open row, while a zero BO row naming a mapped perpetual must never emit a perp Flat.
+    let btc_perp_id = InstrumentId::from("BTC-PERP.LIGHTER");
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "0.0000",
+                "entry_quote": "0.000000",
+                "avg_entry_price": "0.00"
+            },
+            "1": {
+                "market_id": 1,
+                "sign": 1,
+                "size": "0.0000",
+                "entry_quote": "0.000000",
+                "avg_entry_price": "0.00"
+            }
+        },
+        "shares": [],
+    }));
+
+    let snapshot_flat = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_a && report.position_side == PositionSide::Flat
+        )
+    })
+    .await
+    .expect("expected Flat PositionStatusReport on explicit zero in BO snapshot");
+
+    assert!(matches!(
+        snapshot_flat,
+        ExecutionEvent::Report(ExecutionReport::Position(report)) if report.quantity.is_zero()
+    ));
+
+    let stray_perp_flat = next_event_matching(&mut rx, Duration::from_millis(200), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == btc_perp_id
+        )
+    })
+    .await;
+
+    assert!(
+        stray_perp_flat.is_none(),
+        "zero BO row for a mapped perpetual must not emit a perpetual Flat: {stray_perp_flat:?}",
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_coverage() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, _cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    let perp_id = eth_perp_id();
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+
+    // 1. Default connect snapshot omitted bo_positions -> perp covered, BO NOT covered, unscoped incomplete.
+    let perp_reports = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(10),
+            Some(perp_id),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("perp coverage must be independent of missing bo_positions");
+    assert!(perp_reports.is_empty());
+
+    assert!(
+        client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(10),
+                Some(bo_id),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .is_err(),
+        "missing bo_positions must not establish flat binary option coverage",
     );
     assert!(
-        state
-            .subscription_connections
-            .lock()
+        client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(10),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ))
             .await
-            .iter()
-            .all(|id| *id == 1)
+            .is_err(),
+        "unscoped query on BO-enabled client requires BO snapshot coverage",
     );
+
+    // 2. Mixed snapshot with perp position + BO position + unknown BO market 99999.
+    let mut mixed_snapshot = load_json("ws_account_all_positions_update.json");
+    mixed_snapshot["type"] = json!("subscribed/account_all_positions");
+    mixed_snapshot["channel"] = json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+    mixed_snapshot["bo_positions"] = json!({
+        "17815": {
+            "market_id": 17_815,
+            "sign": -1,
+            "size": "10.0000",
+            "entry_quote": "3.500000",
+            "avg_entry_price": "0.35"
+        },
+        "99999": {
+            "market_id": 99_999,
+            "sign": 1,
+            "size": "5.0000",
+            "entry_quote": "2.500000",
+            "avg_entry_price": "0.50"
+        }
+    });
+    state.push_frame(&mixed_snapshot);
+
+    let _ = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_id
+        )
+    })
+    .await
+    .expect("expected BO position report from mixed snapshot");
+
+    // Perp and known BO market are individually covered; unscoped is incomplete due to unknown BO 99999.
+    let perp_scoped = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(11),
+            Some(perp_id),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("perp scoped query must succeed");
+    assert_eq!(perp_scoped.len(), 1);
+
+    let bo_scoped = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(11),
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("known BO market must be covered");
+    assert_eq!(bo_scoped.len(), 1);
+    assert_eq!(bo_scoped[0].avg_px_open, Some(dec!(0.65)));
+
+    assert!(
+        client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(11),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .is_err(),
+        "unknown BO market must keep unscoped BO coverage incomplete",
+    );
+
+    // 3. Malformed BO row invalidates BO coverage without affecting perp coverage or emitting a bogus flat.
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {"17815": {"market_id": 17_815, "sign": 0, "size": "1"}},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(bo_id), false).await;
+
+    assert!(
+        client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(12),
+                Some(perp_id),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .is_ok(),
+        "malformed BO row must not invalidate perp coverage",
+    );
+    assert!(
+        client
+            .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(12),
+                Some(bo_id),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .is_err(),
+        "malformed BO row must leave BO coverage incomplete",
+    );
+
+    // 3b. Retained BO row must not leak into mass status while BO coverage is uncovered.
+    let uncovered_mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("mass status returns incomplete report when BO is uncovered");
+    assert!(!uncovered_mass.reports_complete());
+    assert!(
+        !uncovered_mass.position_reports().contains_key(&bo_id),
+        "stale retained BO row must not be emitted as current exposure while uncovered",
+    );
+
+    // 4. Authoritative empty bo_positions: {} closes bo_id as flat and restores complete unscoped coverage.
+    let mut empty_bo_snapshot = load_json("ws_account_all_positions_update.json");
+    empty_bo_snapshot["type"] = json!("subscribed/account_all_positions");
+    empty_bo_snapshot["channel"] = json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
+    empty_bo_snapshot["bo_positions"] = json!({});
+    state.push_frame(&empty_bo_snapshot);
+
+    let flat_bo = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_id && report.position_side == PositionSide::Flat
+        )
+    })
+    .await;
+
+    assert!(
+        flat_bo.is_some(),
+        "empty BO snapshot must close held BO as Flat"
+    );
+
+    // 5. Explicit zero on a BO market with no prior cached position still emits Flat.
+    let bo_b = InstrumentId::from("BTC-UPDOWN-15M-1797489900-17816-BO.LIGHTER");
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17816": {
+                "market_id": 17_816,
+                "sign": 1,
+                "size": "0.0000",
+                "entry_quote": "0.000000",
+                "avg_entry_price": "0.00"
+            }
+        },
+        "shares": [],
+    }));
+
+    let explicit_zero_bo_b = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_b && report.position_side == PositionSide::Flat
+        )
+    })
+    .await;
+
+    assert!(
+        explicit_zero_bo_b.is_some(),
+        "explicit zero BO update without prior cached position must still emit Flat",
+    );
+
+    let unscoped = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(13),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("empty bo_positions snapshot restores complete mixed coverage");
+    assert_eq!(unscoped.len(), 1);
+    assert_eq!(unscoped[0].instrument_id, perp_id);
+
     client.disconnect().await.unwrap();
-    assert!(client.session_tasks_finished());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_flat_during_payout() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+
+    let mut published = drain_published_instruments(&mut data_rx);
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let bo_b = InstrumentId::from("BTC-UPDOWN-15M-1797489900-17816-BO.LIGHTER");
+    let bo_inst = published
+        .remove(&bo_id)
+        .expect("binary option instrument 17815 published");
+    let bo_b_inst = published
+        .remove(&bo_b)
+        .expect("binary option instrument 17816 published");
+    cache.borrow_mut().add_instrument(bo_inst.clone()).unwrap();
+    cache.borrow_mut().add_instrument(bo_b_inst).unwrap();
+
+    let opening_fill = OrderFilled::new(
+        trader_id(),
+        strategy_id(),
+        bo_id,
+        ClientOrderId::from("BO-OPEN-17815"),
+        VenueOrderId::from("91000"),
+        account_id(),
+        TradeId::new("910000"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("10.0000"),
+        Price::from("0.65"),
+        Currency::USDC(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        false,
+        Some(PositionId::new("BO-17815-POS")),
+        None,
+        None,
+    );
+
+    let open_bo_position = Position::new(&bo_inst, opening_fill);
+    cache
+        .borrow_mut()
+        .add_position(&open_bo_position, OmsType::Netting)
+        .unwrap();
+
+    // 1. Open BO position via snapshot.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "10.0000",
+                "entry_quote": "6.500000",
+                "avg_entry_price": "0.65"
+            }
+        },
+        "shares": [],
+    }));
+
+    let _ = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_id && report.position_side == PositionSide::Long
+        )
+    })
+    .await
+    .expect("expected open BO position");
+
+    assert!(client.provides_bulk_position_coverage(bo_id));
+
+    // 2. A market-settlement receipt arrives alongside a normal trade while the market is still active,
+    // proving the WS settlement receipt itself disables bulk position coverage before market stats change.
+    let mut regular_trade = trades_fixture["trades"][0].clone();
+    regular_trade["trade_id"] = json!(911_001);
+    regular_trade["trade_id_str"] = json!("911001");
+    regular_trade["market_id"] = json!(17_815);
+    regular_trade["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    regular_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    regular_trade["ask_account_id"] = json!(999_999);
+
+    let mut settlement_trade = trades_fixture["trades"][1].clone();
+    settlement_trade["trade_id"] = json!(911_002);
+    settlement_trade["trade_id_str"] = json!("911002");
+    settlement_trade["market_id"] = json!(17_815);
+    settlement_trade["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    settlement_trade["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": {
+            "17815": [regular_trade, settlement_trade]
+        }
+    }));
+
+    let fill_ev = next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Fill(report))
+                if report.trade_id == TradeId::new("911001")
+        )
+    })
+    .await;
+
+    assert!(
+        fill_ev.is_some(),
+        "regular trade must still emit FillReport"
+    );
+
     wait_until_async(
-        || async { *state.connection_count.lock().await == 0 },
+        || async { !client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    assert!(!client.provides_bulk_position_coverage(bo_id));
+
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms as u64,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17_815,
+                "mid_price": "0.65",
+                "best_ask_price": "0.66",
+                "best_bid_price": "0.64",
+                "last_trade_price": "0.65",
+                "daily_base_token_volume": 10.0,
+                "daily_quote_token_volume": 6.5,
+                "daily_price_low": 0.5,
+                "daily_price_high": 0.7,
+                "daily_price_change": 0.05,
+                "lifetime_quote_token_volume": 6.5,
+                "lifetime_base_token_volume": 10.0,
+                "open_interest": "10.0000",
+                "status": "in-settlement",
+                "outcome": 0
+            }
+        }
+    }));
+
+    // 3. Venue zeroes out bo_positions during payout (explicit zero + empty snapshot): must NOT emit Flat!
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "0.0000",
+                "entry_quote": "0.000000",
+                "avg_entry_price": "0.00"
+            }
+        },
+        "shares": [],
+    }));
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+
+    // Wait for cache to drop the open row after the snapshot, then assert zero premature flat or settlement fill was emitted.
+    wait_until_async(
+        || async {
+            client
+                .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .await
+                .is_ok_and(|reports| reports.is_empty())
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let mut stray_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        stray_events.push(ev);
+    }
+
+    assert!(
+        !stray_events.iter().any(|ev| matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == bo_id && report.position_side == PositionSide::Flat
+        )),
+        "must not emit premature Flat position report during payout: {stray_events:?}",
+    );
+    assert!(
+        !stray_events.iter().any(|ev| matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Fill(report))
+                if report.trade_id == TradeId::new("911002")
+        )),
+        "must not emit FillReport for market-settlement receipt: {stray_events:?}",
+    );
+
+    // Because bo_id is still open in cache and in payout after eviction from bo_positions, a
+    // scoped query on bo_id fails coverage so it cannot infer Flat, while an unscoped bulk query
+    // continues succeeding for perpetuals and other active BOs (ExecutionManager protects bo_id
+    // via provides_bulk_position_coverage == false).
+    assert!(!client.provides_bulk_position_coverage(bo_id));
+    let scoped_evicted_err = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 10) as u64),
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect_err("scoped query for evicted open cached payout BO must fail coverage");
+    assert!(
+        scoped_evicted_err
+            .to_string()
+            .contains("position snapshot does not cover the requested instrument scope"),
+    );
+
+    let unscoped_after_payout = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 11) as u64),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("unscoped bulk query must remain available for perpetuals and active BOs");
+    assert!(unscoped_after_payout.is_empty());
+
+    // 4. REST mass status on a fresh active BO market (17816) with a stale pre-settlement open
+    // position snapshot + REST regular fill + REST market-settlement receipt must record the
+    // receipt, drop the stale pre-settlement open position, omit the receipt from fill_reports,
+    // withhold pre-settlement fills on unbounded startup, and avoid synthetic Flat during payout.
+    assert!(client.provides_bulk_position_coverage(bo_b));
+
+    // Seed a tracked order on active market 17816 before settlement arrives so we can later verify
+    // that a partially-filled expired tracked BO order on a payout market does not leak OrderWithFills.
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+    let expired_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_b)
+        .client_order_id(ClientOrderId::from("BO-PAYOUT-BUNDLE-GUARD"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("15.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let expired_cloid = expired_order.client_order_id();
+    let expired_init = expired_order.init_event().clone();
+    cache_order(&cache, expired_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_b,
+            expired_cloid,
+            expired_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 15) as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == expired_cloid,
+    ));
+    await_send_tx_count(&state, 1).await;
+    let expired_tx_info = send_tx_info(&state.send_txs().await[0]);
+    let expired_idx = expired_tx_info["ClientOrderIndex"].as_i64().unwrap();
+    let expired_nonce = expired_tx_info["Nonce"].as_i64().unwrap();
+    let mut expired_open = http_order_fixture("91003", &expired_idx.to_string(), "open", "0.0000");
+    expired_open["nonce"] = json!(expired_nonce);
+    expired_open["market_index"] = json!(17_816);
+    expired_open["market_kind"] = json!("bo");
+    expired_open["is_ask"] = json!(false);
+    expired_open["price"] = json!("0.65");
+    expired_open["initial_base_amount"] = json!("15.0000");
+    expired_open["remaining_base_amount"] = json!("15.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17816": [expired_open] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(e))
+            if e.client_order_id == expired_cloid && e.venue_order_id == VenueOrderId::from("91003"),
+    ));
+
+    // Seed a stale pre-settlement open position snapshot for 17816 before the REST sweep discovers
+    // its settlement receipt.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17816": {
+                "market_id": 17_816,
+                "sign": 1,
+                "size": "10.0000",
+                "entry_quote": "6.500000",
+                "avg_entry_price": "0.65"
+            }
+        },
+        "shares": [],
+    }));
+    wait_until_async(
+        || async {
+            client
+                .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    Some(bo_b),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .await
+                .is_ok_and(|reports| reports.iter().any(|r| r.instrument_id == bo_b))
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let recent_ms = now_ms - 60_000;
+    let mut rest_regular_trade = trades_fixture["trades"][0].clone();
+    rest_regular_trade["trade_id"] = json!(911_003);
+    rest_regular_trade["trade_id_str"] = json!("911003");
+    rest_regular_trade["market_id"] = json!(17_816);
+    rest_regular_trade["market_symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+    rest_regular_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    rest_regular_trade["ask_account_id"] = json!(999_999);
+    rest_regular_trade["bid_id"] = json!(91_003);
+    rest_regular_trade["bid_id_str"] = json!("91003");
+    rest_regular_trade["timestamp"] = json!(recent_ms);
+    rest_regular_trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    let mut rest_settlement_trade = trades_fixture["trades"][1].clone();
+    rest_settlement_trade["trade_id"] = json!(911_004);
+    rest_settlement_trade["trade_id_str"] = json!("911004");
+    rest_settlement_trade["market_id"] = json!(17_816);
+    rest_settlement_trade["market_symbol"] = json!("BTC-UPDOWN-15M-1797489900");
+    rest_settlement_trade["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    rest_settlement_trade["timestamp"] = json!(recent_ms);
+    rest_settlement_trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    let mut rest_order = http_order_fixture("91005", "91005", "filled", "10.0000");
+    rest_order["market_index"] = json!(17_816);
+    rest_order["market_kind"] = json!("bo");
+    rest_order["is_ask"] = json!(false);
+    rest_order["price"] = json!("0.65");
+    rest_order["initial_base_amount"] = json!("10.0000");
+    rest_order["remaining_base_amount"] = json!("0.0000");
+    rest_order["timestamp"] = json!(recent_ms);
+    rest_order["created_at"] = json!(recent_ms);
+    rest_order["updated_at"] = json!(recent_ms);
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [rest_regular_trade, rest_settlement_trade],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[rest_order], None));
+
+    let mass_bounded = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("expected bounded mass status");
+    assert!(!client.provides_bulk_position_coverage(bo_b));
+    let bounded_fill_ids: Vec<TradeId> = mass_bounded
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|f| f.trade_id)
+        .collect();
+    assert!(!bounded_fill_ids.contains(&TradeId::new("911003")));
+    assert!(!bounded_fill_ids.contains(&TradeId::new("911004")));
+    assert!(
+        mass_bounded.position_reports().get(&bo_b).is_none(),
+        "stale pre-settlement open position must be invalidated once settlement receipt is recorded",
+    );
+
+    // Also verify a partially-filled expired tracked BO order on payout market 17816 with
+    // bound venue_order_id and fill_ts > order.updated_at does NOT emit an OrderWithFills bundle
+    // on either bounded or unbounded startup.
+    let mut bundle_order = http_order_fixture(
+        "91003",
+        &expired_idx.to_string(),
+        "canceled-expired",
+        "10.0000",
+    );
+    bundle_order["nonce"] = json!(expired_nonce);
+    bundle_order["market_index"] = json!(17_816);
+    bundle_order["market_kind"] = json!("bo");
+    bundle_order["is_ask"] = json!(false);
+    bundle_order["price"] = json!("0.65");
+    bundle_order["initial_base_amount"] = json!("15.0000");
+    bundle_order["remaining_base_amount"] = json!("0.0000");
+    bundle_order["timestamp"] = json!(recent_ms - 5_000);
+    bundle_order["created_at"] = json!(recent_ms - 5_000);
+    bundle_order["updated_at"] = json!(recent_ms - 5_000);
+    let mut unfilled_order = bundle_order.clone();
+    unfilled_order["order_index"] = json!(91_006);
+    unfilled_order["order_id"] = json!("91006");
+    unfilled_order["client_order_index"] = json!(91_006);
+    unfilled_order["client_order_id"] = json!("91006");
+    unfilled_order["filled_base_amount"] = json!("0.0000");
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[bundle_order, unfilled_order], None));
+
+    // Drain queued events, then verify bounded startup does NOT leak an OrderWithFills bundle.
+    while rx.try_recv().is_ok() {}
+    let mass_bounded_bundle = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("expected bounded mass status with expired tracked BO order");
+    let bounded_order_ids: Vec<_> = mass_bounded_bundle
+        .order_reports()
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(
+        bounded_order_ids,
+        [VenueOrderId::from("91006")],
+        "bounded startup must withhold only the payout order with fills",
+    );
+    let mut bounded_leaked_bundles = Vec::new();
+
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ) {
+            bounded_leaked_bundles.push(ev);
+        }
+    }
+
+    assert!(
+        bounded_leaked_bundles.is_empty(),
+        "bounded startup must not publish OrderWithFills for payout BO market: {bounded_leaked_bundles:?}",
+    );
+
+    // Unbounded startup mass status must NOT let the stale snapshot exempt 17816 from fill
+    // withholding and must NOT publish an OrderWithFills bundle for payout market 17816.
+    let mass_unbounded = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("expected unbounded mass status");
+    let unbounded_fill_ids: Vec<TradeId> = mass_unbounded
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|f| f.trade_id)
+        .collect();
+    assert!(!unbounded_fill_ids.contains(&TradeId::new("911003")));
+    assert!(!unbounded_fill_ids.contains(&TradeId::new("911004")));
+    assert!(mass_unbounded.position_reports().get(&bo_b).is_none());
+
+    let mut leaked_bundles = Vec::new();
+
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ) {
+            leaked_bundles.push(ev);
+        }
+    }
+
+    assert!(
+        leaked_bundles.is_empty(),
+        "unbounded startup must not publish OrderWithFills for withheld payout BO market: {leaked_bundles:?}",
+    );
+
+    // Dropping a stale pre-settlement position row must invalidate coverage for that market so a
+    // periodic position check cannot mistake the empty result for a flat position.
+    let post_receipt_err = client
+        .generate_position_status_reports(&GeneratePositionStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 30) as u64),
+            Some(bo_b),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect_err("dropped pre-settlement position row must leave scoped coverage incomplete");
+    assert!(
+        post_receipt_err
+            .to_string()
+            .contains("position snapshot does not cover the requested instrument scope"),
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::venue_position_bounded(Some(60), true, OrderSide::Buy)]
+#[case::venue_position_unbounded(None, true, OrderSide::Buy)]
+#[case::reduced_bounded(Some(60), false, OrderSide::Sell)]
+#[case::reduced_unbounded(None, false, OrderSide::Sell)]
+#[case::increased_bounded(Some(60), false, OrderSide::Buy)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_startup_reports_position_history_during_payout(
+    #[case] lookback_mins: Option<u64>,
+    #[case] at_venue: bool,
+    #[case] fill_side: OrderSide,
+) {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, _rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let instrument = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+
+    let opening_fill = OrderFilled::new(
+        trader_id(),
+        strategy_id(),
+        bo_id,
+        ClientOrderId::from("BO-OPEN-17815"),
+        VenueOrderId::from("91000"),
+        account_id(),
+        TradeId::new("910000"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("10.0000"),
+        Price::from("0.65"),
+        Currency::USDC(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        UnixNanos::from_millis((now_ms - 120_000) as u64),
+        false,
+        Some(PositionId::new("BO-17815-POS")),
+        None,
+        None,
+    );
+
+    let position = Position::new(&instrument, opening_fill);
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        cache
+            .register_external_order_claims(strategy_id(), &[bo_id])
+            .unwrap();
+    }
+
+    let bo_positions = if at_venue {
+        json!({
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "10.0000",
+                "entry_quote": "6.500000",
+                "avg_entry_price": "0.65"
+            }
+        })
+    } else {
+        json!({})
+    };
+
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": bo_positions,
+        "shares": [],
+    }));
+    wait_until_async(
+        || async { client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms as u64,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17_815,
+                "mid_price": "0.65",
+                "best_ask_price": "0.66",
+                "best_bid_price": "0.64",
+                "last_trade_price": "0.65",
+                "daily_base_token_volume": 10.0,
+                "daily_quote_token_volume": 6.5,
+                "daily_price_low": 0.5,
+                "daily_price_high": 0.7,
+                "daily_price_change": 0.05,
+                "lifetime_quote_token_volume": 6.5,
+                "lifetime_base_token_volume": 10.0,
+                "open_interest": "10.0000",
+                "status": "waiting-for-settlement",
+                "outcome": 0
+            }
+        }
+    }));
+    wait_until_async(
+        || async { !client.provides_bulk_position_coverage(bo_id) },
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let recent_ms = now_ms - 60_000;
+    let mut trade = trades_fixture["trades"][0].clone();
+    trade["trade_id"] = json!(911_003);
+    trade["trade_id_str"] = json!("911003");
+    trade["market_id"] = json!(17_815);
+    trade["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+
+    let (own_side, other_side) = match fill_side {
+        OrderSide::Buy => ("bid", "ask"),
+        OrderSide::Sell => ("ask", "bid"),
+    };
+
+    trade[format!("{own_side}_account_id")] = json!(TEST_ACCOUNT_INDEX as i64);
+    trade[format!("{other_side}_account_id")] = json!(999_999);
+    trade[format!("{own_side}_id")] = json!(91_003);
+    trade[format!("{own_side}_id_str")] = json!("91003");
+    trade["size"] = json!("10.0000");
+    trade["price"] = json!("0.65");
+    trade["timestamp"] = json!(recent_ms);
+    trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    let mut order = http_order_fixture("91003", "91003", "filled", "10.0000");
+    order["market_index"] = json!(17_815);
+    order["market_kind"] = json!("bo");
+    order["is_ask"] = json!(fill_side == OrderSide::Sell);
+    order["side"] = json!(if fill_side == OrderSide::Sell {
+        "sell"
+    } else {
+        "buy"
+    });
+    order["price"] = json!("0.65");
+    order["initial_base_amount"] = json!("10.0000");
+    order["remaining_base_amount"] = json!("0.0000");
+    order["timestamp"] = json!(recent_ms);
+    order["created_at"] = json!(recent_ms);
+    order["updated_at"] = json!(recent_ms);
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": null,
+        "trades": [trade],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[order], None));
+
+    let mass_status = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .expect("mass status should succeed");
+
+    let order_ids: Vec<_> = mass_status.order_reports().keys().copied().collect();
+    let trade_ids: Vec<_> = mass_status
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|fill| fill.trade_id)
+        .collect();
+    let positions: Vec<_> = mass_status
+        .position_reports()
+        .values()
+        .flatten()
+        .map(|report| (report.instrument_id, report.position_side, report.quantity))
+        .collect();
+    let expected_order_ids = at_venue.then(|| VenueOrderId::from("91003"));
+    let expected_trade_ids = at_venue.then(|| TradeId::new("911003"));
+    let expected_positions =
+        at_venue.then(|| (bo_id, PositionSide::Long, Quantity::from("10.0000")));
+    assert_eq!(order_ids, expected_order_ids.as_slice());
+    assert_eq!(trade_ids, expected_trade_ids.as_slice());
+    assert_eq!(positions, expected_positions.as_slice());
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_execution_and_position()
+ {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event.clone()],
+        }));
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // Establish initial empty bo_positions snapshot.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(bo_id), true).await;
+
+    // Submit a resting Sell 10 @ 0.65 (opening NO at 0.35 -> 3.50 USDC reserve).
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-RECONN-FILL-1"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid = order.client_order_id();
+    let order_init = order.init_event().clone();
+    cache_order(&cache, order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid,
+            order_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected Submitted");
+    assert!(matches!(&submitted, OrderEventAny::Submitted(e) if e.client_order_id == cloid));
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    await_send_tx_count(&state, 1).await;
+    let tx_info = send_tx_info(&state.send_txs().await[0]);
+    let cloid_idx = tx_info["ClientOrderIndex"].as_i64().unwrap();
+    let voi_str = "88001";
+
+    // Confirm acceptance on WS before disconnect.
+    let mut open_order = http_order_fixture(voi_str, &cloid_idx.to_string(), "open", "0.0000");
+    open_order["market_index"] = json!(17_815);
+    open_order["market_kind"] = json!("bo");
+    open_order["is_ask"] = json!(true);
+    open_order["price"] = json!("0.65");
+    open_order["initial_base_amount"] = json!("10.0000");
+    open_order["remaining_base_amount"] = json!("10.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [open_order.clone()] },
+    }));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected Accepted");
+    assert!(matches!(&accepted, OrderEventAny::Accepted(e) if e.client_order_id == cloid));
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    // Prepare overlapping REST + WS fill (trade_id 912001) and filled order while reconnecting.
+    let mut filled_order = open_order;
+    filled_order["status"] = json!("filled");
+    filled_order["filled_base_amount"] = json!("10.0000");
+    filled_order["remaining_base_amount"] = json!("0.0000");
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[filled_order], None));
+
+    let mut bo_trade = trades_fixture["trades"][0].clone();
+    bo_trade["trade_id"] = json!(912_001);
+    bo_trade["trade_id_str"] = json!("912001");
+    bo_trade["market_id"] = json!(17_815);
+    bo_trade["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    bo_trade["market_kind"] = json!("bo");
+    bo_trade["size"] = json!("10.0000");
+    bo_trade["price"] = json!("0.65");
+    bo_trade["ask_id"] = json!(88_001);
+    bo_trade["ask_id_str"] = json!(voi_str);
+    bo_trade["ask_client_id"] = json!(cloid_idx);
+    bo_trade["ask_client_id_str"] = json!(cloid_idx.to_string());
+    bo_trade["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    bo_trade["bid_account_id"] = json!(999_999);
+    bo_trade["is_maker_ask"] = json!(true);
+    bo_trade["maker_position_size_before"] = json!("0.0000");
+    bo_trade["timestamp"] = json!(now_ms + 50);
+    bo_trade["transaction_time"] = json!((now_ms + 50) * 1_000);
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [bo_trade.clone()],
+    }));
+
+    // Force reconnect.
+    let subs_before = state.subscribes().await.len();
+    state.force_close_sockets();
+    await_subscribe_count(&state, subs_before + 5).await;
+
+    // After reconnect, WS delivers the same trade AND the updated NO position (0.35 -> Short YES 0.65).
+    state.push_frame(&json!({
+        "type": "update/account_all_trades",
+        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
+        "trades": { "17815": [bo_trade] }
+    }));
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": -1,
+                "size": "10.0000",
+                "entry_quote": "3.500000",
+                "avg_entry_price": "0.35"
+            }
+        },
+        "shares": [],
+    }));
+
+    let filled = next_event_matching(&mut rx, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                if fill.client_order_id == cloid && fill.trade_id == TradeId::new("912001")
+        )
+    })
+    .await
+    .expect("expected single live OrderFilled after reconnect");
+
+    let ExecutionEvent::Order(filled_event) = filled else {
+        unreachable!();
+    };
+
+    cache.borrow_mut().update_order(&filled_event).unwrap();
+
+    let pos_cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::from_millis((now_ms + 100) as u64),
+        Some(bo_id),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    wait_until_async(
+        || async {
+            client
+                .generate_position_status_reports(&pos_cmd)
+                .await
+                .is_ok_and(|reports| reports.iter().any(|r| r.instrument_id == bo_id))
+        },
         Duration::from_secs(3),
     )
     .await;
-}
 
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_without_maker_key_main_key_signs_maker_transactions() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client(addr);
-    client.connect().await.expect("connect");
-    assert_eq!(
-        *state.next_nonce_queries.lock().await,
-        [TEST_API_KEY_INDEX, TEST_API_KEY_INDEX]
+    // Overlapping REST fill query must deduplicate trade 912001 (0 additional fills).
+    let rest_fills = generate_fill_reports(
+        &client,
+        GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 100) as u64),
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rest_fills.is_empty(),
+        "overlapping REST fill must be deduplicated after WS delivery, was {rest_fills:?}",
     );
 
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
-    await_send_tx_count(&state, 1).await;
-
-    let (canceled, venue_order_id) =
-        cache_working_quote(&cache, "O-CANCELED", eth_perp_id(), "281476929510111");
-    client
-        .cancel_order(cancel_command_for(&canceled, venue_order_id, None))
-        .unwrap();
-    await_send_tx_count(&state, 2).await;
-
-    assert_eq!(
-        signed_transactions(&state).await.concat(),
-        [
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-            (15, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::missing_slot(json!([]), "missing the configured account and slot")]
-#[case::registered(json!(null), "")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_connect_verifies_maker_ecdsa_key(#[case] keys: Value, #[case] error: &str) {
-    let (addr, state) = start_maker_server().await;
-    let vector: Value = serde_json::from_str(crate::signing::fixtures::ECDSA_ORACLE_JSON).unwrap();
-    let registered = json!([{
-        "account_index": TEST_ACCOUNT_INDEX,
-        "api_key_index": MAKER_API_KEY_INDEX,
-        "key_type": 1,
-        "public_key": vector["address"],
-    }]);
-    let keys = if keys.is_null() { registered } else { keys };
-    *state.api_keys.lock().await = serde_json::from_value(keys).unwrap();
-
-    let mut config = build_maker_config(addr);
-    config.maker_private_key = Some(crate::signing::fixtures::SYNTHETIC_ECDSA_SECRET.into());
-    let (mut client, _rx, _cache) = build_client_with(config);
-
-    let result = client.connect().await;
-
-    assert_eq!(
-        *state.api_key_queries.lock().await,
-        [std::collections::HashMap::from([
-            ("account_index".to_owned(), TEST_ACCOUNT_INDEX.to_string()),
-            ("api_key_index".to_owned(), MAKER_API_KEY_INDEX.to_string()),
-        ])]
-    );
-
-    if error.is_empty() {
-        result.unwrap();
-        client.disconnect().await.unwrap();
-    } else {
-        let message = format!("{:#}", result.unwrap_err());
-        assert!(
-            message.contains("failed to verify the Lighter maker API key"),
-            "{message}"
-        );
-        assert!(message.contains(error), "{message}");
-        assert!(state.next_nonce_queries.lock().await.is_empty());
-        assert_eq!(*state.connection_count.lock().await, 0);
-    }
-}
-
-#[rstest]
-#[case::maker_key(true)]
-#[case::main_key_only(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_order_list_needing_both_keys_is_denied(#[case] maker_key: bool) {
-    let (addr, state) = start_maker_server().await;
-    let config = if maker_key {
-        build_maker_config(addr)
-    } else {
-        build_config(addr)
-    };
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    let rest = make_limit_order(
-        "O-REST",
-        OrderSide::Sell,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    let orders = [quote, rest];
-    for order in &orders {
-        cache_order(&cache, order.clone());
-    }
-
-    client
-        .submit_order_list(submit_order_list_command(&orders, "OL-BOTH-KEYS"))
-        .unwrap();
-
-    if maker_key {
-        for order in &orders {
-            assert!(matches!(
-                next_order_event(&mut rx, Duration::from_secs(2)).await,
-                Some(OrderEventAny::Denied(event))
-                    if event.client_order_id == order.client_order_id()
-                        && event.reason.starts_with("VALIDATION_FAILED:")
-                        && event.reason.contains("must not mix post-only orders"),
-            ));
-        }
-        assert!(state.send_txs().await.is_empty());
-    } else {
-        // Without a maker key one key signs the whole list, as before
-        await_send_tx_count(&state, 1).await;
-        assert_eq!(
-            signed_transactions(&state).await,
-            [vec![
-                (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-                (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 1),
-            ]]
-        );
-    }
-    client.disconnect().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_maker_socket_cancels_but_never_quotes_across_main_outage() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        separate_maker_ws: true,
-        ..build_maker_config(addr)
-    });
-    client.connect().await.unwrap();
-    let old_epoch = client.ws_client.connection_epoch();
-    let admitted = client.ws_client.account_session(old_epoch);
-    let (old, venue) = cache_working_quote(&cache, "O-CANCEL", eth_perp_id(), "281476929510111");
-    let (modified, other) =
-        cache_working_quote(&cache, "O-MODIFY", eth_perp_id(), "281476929510112");
-    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, held.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&held), "P-MAIN", 1))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    let gate = state.upgrade_gate.lock().await;
-    state.close_after_next_frame.store(true, Ordering::Release);
-    client
-        .schedule_cancel(Some(client.clock.get_time_ms() + 600_000))
+    // Position report reflects the exact Short YES 10 @ 0.65 (NO entry 0.35, entry_quote 3.50).
+    let positions = client
+        .generate_position_status_reports(&pos_cmd)
         .await
         .unwrap();
-    wait_until_async(
-        || async { !client.ws_client.is_active() },
-        Duration::from_secs(5),
-    )
-    .await;
-    assert!(client.maker_socket().unwrap().is_active());
-    client
-        .cancel_order(cancel_command_for(&old, venue, Some("P-MAIN")))
-        .unwrap();
-    await_send_tx_count(&state, 2).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[1]),
-        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
-    );
-    assert!(
-        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == held.client_order_id())
-    );
-    let quote = make_quote("O-BLACKOUT", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
-    assert!(
-        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::Denied(e)) if e.client_order_id == quote.client_order_id())
-    );
-    client
-        .modify_order(modify_command(modified.client_order_id(), other, "2310.00"))
-        .unwrap();
-    assert!(
-        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,Some(OrderEventAny::ModifyDenied(e)) if e.client_order_id == modified.client_order_id())
-    );
-    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
-    state
-        .auto_emit_account_subscribed_frames
-        .store(false, Ordering::Release);
-    drop(gate);
-    wait_until_async(
-        || async {
-            let epoch = client.ws_client.connection_epoch();
-            epoch > old_epoch
-                && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-    let context = || client.order_dispatch_context(client.credential.as_ref().unwrap(), true);
-    assert!(context().is_err());
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].position_side, PositionSide::Short);
+    assert_eq!(positions[0].quantity, Quantity::from("10.0000"));
+    assert_eq!(positions[0].avg_px_open, Some(dec!(0.65)));
 
-    for name in [
-        "account_all_orders",
-        "account_all_trades",
-        "account_all_positions",
-        "account_all_assets",
-        "user_stats",
-    ] {
-        state.push_frame(
-            &account_subscribed_frame(&format!("{name}:{TEST_ACCOUNT_INDEX}")).unwrap(),
-        );
-    }
-    wait_until_async(
-        || async { client.dispatch.account_streams_ready.all_ready() },
-        Duration::from_secs(5),
-    )
-    .await;
-    let now = client.clock.get_time_ns();
-    let position = PositionStatusReport::new(
-        account_id(),
-        eth_perp_id(),
-        PositionSide::Long,
-        Quantity::from("0.0020"),
-        now,
-        now,
-        None,
-        None,
-        Some(Decimal::from(2352)),
-    );
-    client
-        .dispatch
-        .replace_position_snapshot(&[position], &[], &[], None);
-    assert!(matches!(context(), Err(e) if e.to_string().contains("position reconciliation")));
-    client
-        .dispatch
-        .replace_position_snapshot(&[], &[], &[0], None);
-    assert!(context().is_err());
-    client
-        .dispatch
-        .replace_position_snapshot(&[], &[], &[], None);
-    context().unwrap();
-
-    // A queued command from the original generation is stale even now.
-    let maker = client.maker_socket().unwrap();
-    let result = maker
-        .send_tx_on_connection(
-            LighterTxType::CreateOrder as u8,
-            serde_json::value::to_raw_value(&json!({})).unwrap(),
-            None,
-            maker.connection_epoch(),
-            Some(admitted),
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(crate::websocket::LighterWsError::Transport(
-            SendError::ConnectionChanged
-        ))
-    ));
-    assert_eq!(*state.tx_connections.lock().await, [1, 2]);
     client.disconnect().await.unwrap();
 }
 
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_separate_socket_reconnect_refreshes_only_its_key(
-    #[values(false, true)] maker_lost: bool,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        separate_maker_ws: true,
-        ..build_maker_config(addr)
-    });
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_and_closures() {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+
+    state.events_responses.lock().await.push_back(json!({
+        "code": 200,
+        "next_cursor": 0,
+        "events": [active_event],
+    }));
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
     client.connect().await.unwrap();
-    let maker = client.maker_key.as_ref().unwrap();
-    let main_epoch = client.ws_client.connection_epoch();
-    let maker_epoch = client.maker_socket().unwrap().connection_epoch();
-    let queries = state.next_nonce_queries.lock().await.len();
-    let lost = if maker_lost {
-        make_quote("O-LOST", eth_perp_id(), OrderSide::Buy, "2350.00")
-    } else {
-        make_take("O-LOST")
-    };
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    cache_order(&cache, lost.clone());
-    client.submit_order(submit_command(&lost)).unwrap();
-    await_send_tx_count(&state, 1).await;
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
 
-    let (changed, previous, ready, key) = if maker_lost {
-        (
-            client.maker_socket().unwrap(),
-            maker_epoch,
-            &maker.nonce_ready_connection_epoch,
-            MAKER_API_KEY_INDEX,
-        )
-    } else {
-        (
-            &client.ws_client,
-            main_epoch,
-            &client.nonce_ready_connection_epoch,
-            TEST_API_KEY_INDEX,
-        )
-    };
-    wait_until_async(
-        || async {
-            let epoch = changed.connection_epoch();
-            epoch > previous && ready.load(Ordering::Acquire) == epoch
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-    assert_eq!(state.next_nonce_queries.lock().await[queries..], [key]);
-    if maker_lost {
-        assert_eq!(client.ws_client.connection_epoch(), main_epoch);
-    } else {
-        assert_eq!(
-            client.maker_socket().unwrap().connection_epoch(),
-            maker_epoch
-        );
-    }
-    assert_eq!(state.send_txs().await.len(), 1);
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(inst).unwrap();
 
-    if !maker_lost {
-        // A fresh nonce is insufficient while the missing IOC can still change inventory.
-        wait_until_async(
-            || async { client.dispatch.account_streams_ready.all_ready() },
-            Duration::from_secs(5),
-        )
-        .await;
-        let blocked = make_quote("O-RECOVERING", eth_perp_id(), OrderSide::Buy, "2350.00");
-        cache_order(&cache, blocked.clone());
-        client.submit_order(submit_command(&blocked)).unwrap();
-        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(
-            matches!(&submitted, OrderEventAny::Submitted(e) if e.client_order_id == lost.client_order_id())
-        );
-        cache.borrow_mut().update_order(&submitted).unwrap();
-        assert!(
-            matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
-            Some(OrderEventAny::Denied(e)) if e.client_order_id == blocked.client_order_id())
-        );
-        apply_next_ioc_create(&state, 1, "281476929518888").await;
-
-        for _ in 0..2 {
-            let event = next_order_event(&mut rx, Duration::from_secs(2))
-                .await
-                .unwrap();
-            cache.borrow_mut().update_order(&event).unwrap();
-        }
-        assert!(
-            cache
-                .borrow()
-                .order(&lost.client_order_id())
-                .unwrap()
-                .is_closed()
-        );
-    }
-
-    let quote = make_quote("O-NEXT-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    let take = make_take("O-NEXT-TAKE");
-    for (sent, order) in [quote, take].iter().enumerate() {
-        cache_order(&cache, order.clone());
-        client.submit_order(submit_command(order)).unwrap();
-        await_send_tx_count(&state, sent + 2).await;
-    }
-    assert_eq!(
-        signed_transactions(&state).await.concat()[1..],
-        [
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-        ]
-    );
-    assert_eq!(
-        *state.tx_connections.lock().await,
-        if maker_lost { [2, 3, 1] } else { [1, 2, 3] }
-    );
-    client.disconnect().await.unwrap();
-    assert!(client.session_tasks_finished());
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_reconnect_reuses_each_key_nonce_lost_on_closed_connection() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let first_epoch = client.ws_client.connection_epoch();
-
-    // Neither create is answered before the connection closes
-    let lost_quote = make_quote("O-LOST-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    cache_order(&cache, lost_quote.clone());
-    client.submit_order(submit_command(&lost_quote)).unwrap();
-    await_send_tx_count(&state, 1).await;
-
-    let lost_take = make_take("O-LOST-TAKE");
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    cache_order(&cache, lost_take.clone());
-    client.submit_order(submit_command(&lost_take)).unwrap();
-    await_send_tx_count(&state, 2).await;
-
-    let maker = client.maker_key.clone().unwrap();
-    wait_until_async(
-        || {
-            let client = &client;
-            let maker = &maker;
-            async move {
-                let epoch = client.ws_client.connection_epoch();
-                epoch > first_epoch
-                    && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-            }
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-    assert_eq!(
-        state.next_nonce_queries.lock().await[3..]
-            .iter()
-            .copied()
-            .collect::<AHashSet<_>>(),
-        AHashSet::from_iter([TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX])
-    );
-
-    // Transactions written to the closed connection hold no nonce on either key
-    let next_quote = make_quote("O-NEXT-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, next_quote.clone());
-    client.submit_order(submit_command(&next_quote)).unwrap();
-    await_send_tx_count(&state, 3).await;
-
-    let next_take = make_take("O-NEXT-TAKE");
-    cache_order(&cache, next_take.clone());
-    client.submit_order(submit_command(&next_take)).unwrap();
-    await_send_tx_count(&state, 4).await;
-
-    assert_eq!(
-        signed_transactions(&state).await.concat(),
-        [
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-        ]
-    );
-
-    for order in [&lost_quote, &lost_take, &next_quote, &next_take] {
-        assert!(
-            next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-                event,
-                ExecutionEvent::Order(OrderEventAny::Submitted(submitted))
-                    if submitted.client_order_id == order.client_order_id()
-            ))
-            .await
-            .is_some()
-        );
-    }
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_maker_key_nonce_recovery_does_not_block_main_key(
-    #[values(false, true)] separate_maker_ws: bool,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        separate_maker_ws,
-        ..build_maker_config(addr)
-    });
-    client.connect().await.expect("connect");
-    let epoch = client.ws_client.connection_epoch();
-    let queries = state.next_nonce_queries.lock().await.len();
-
-    *state.next_nonce_held_key.lock().await = Some(MAKER_API_KEY_INDEX);
-    *state.next_send_tx_ack.lock().await =
-        Some(json!({"type":"jsonapi/sendtx","code":21104,"message":"invalid nonce"}));
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == quote.client_order_id(),
-    ));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Rejected(event)) if event.client_order_id == quote.client_order_id(),
-    ));
-
-    // The rejection resyncs only the key that signed it
-    wait_until_async(
-        || async { state.next_nonce_queries.lock().await.len() > queries },
-        Duration::from_secs(5),
-    )
-    .await;
-    assert_eq!(
-        state.next_nonce_queries.lock().await[queries..],
-        [MAKER_API_KEY_INDEX]
-    );
-    let maker = client.maker_key.clone().unwrap();
-    assert_eq!(
-        maker.nonce_ready_connection_epoch.load(Ordering::Acquire),
-        NONCE_CONNECTION_EPOCH_UNAVAILABLE
-    );
-    assert_eq!(
-        client.nonce_ready_connection_epoch.load(Ordering::Acquire),
-        epoch
-    );
-
-    // The main key keeps signing while the maker key recovers
-    let take = make_take("O-TAKE");
-    cache_order(&cache, take.clone());
-    client.submit_order(submit_command(&take)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == take.client_order_id(),
-    ));
-    await_send_tx_count(&state, 2).await;
-
-    let refused = make_quote("O-QUOTE-REFUSED", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, refused.clone());
-    client.submit_order(submit_command(&refused)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Denied(event))
-            if event.client_order_id == refused.client_order_id()
-                && event.reason.contains("nonce refresh is pending"),
-    ));
-
-    *state.next_nonce_held_key.lock().await = None;
-    state.next_nonce_release.notify_waiters();
-    wait_until_async(
-        || async { maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let next = make_quote("O-QUOTE-NEXT", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, next.clone());
-    client.submit_order(submit_command(&next)).unwrap();
-    await_send_tx_count(&state, 3).await;
-
-    assert_eq!(
-        signed_transactions(&state).await.concat(),
-        [
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_maker_key_gate_blocks_only_its_own_signing() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let maker = client.maker_key.clone().unwrap();
-
-    for (maker_blocked, sent) in [(true, 1), (false, 2)] {
-        let gate = if maker_blocked {
-            Arc::clone(&maker.nonce_submission_gate)
-        } else {
-            Arc::clone(&client.nonce_submission_gate)
-        };
-        let _refresh = gate.write().await;
-
-        let suffix = if maker_blocked { "MAKER" } else { "MAIN" };
-        let quote = make_quote(
-            &format!("O-QUOTE-{suffix}"),
-            eth_perp_id(),
-            OrderSide::Buy,
-            "2350.00",
-        );
-        let take = make_take(&format!("O-TAKE-{suffix}"));
-        for order in [&quote, &take] {
-            cache_order(&cache, order.clone());
-            client.submit_order(submit_command(order)).unwrap();
-        }
-
-        let (allowed, refused) = if maker_blocked {
-            (&take, &quote)
-        } else {
-            (&quote, &take)
-        };
-        let mut events = Vec::new();
-        for _ in 0..2 {
-            events.push(
-                next_order_event(&mut rx, Duration::from_secs(2))
-                    .await
-                    .unwrap(),
-            );
-        }
-        assert!(events.iter().any(|event| matches!(
-            event,
-            OrderEventAny::Submitted(e) if e.client_order_id == allowed.client_order_id()
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            OrderEventAny::Denied(e)
-                if e.client_order_id == refused.client_order_id()
-                    && e.reason.contains("nonce refresh is in progress")
-        )));
-        await_send_tx_count(&state, sent).await;
-    }
-
-    assert_eq!(
-        signed_transactions(&state).await.concat(),
-        [
-            (14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_sends_cancels_then_creates_of_several_markets_as_one_request(
-    #[values(false, true)] separate_maker_ws: bool,
-) {
-    let (addr, state) = start_maker_server().await;
-    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
-    let mut config = build_maker_config(addr);
-    config.separate_maker_ws = separate_maker_ws;
-    config.tx_activity = Some(activity.clone());
-    config.sendtx_quota_per_min = Some(10);
-    config.cancel_quota_per_min = Some(10);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-    let _ = activity.take();
-
-    let (old_eth, old_eth_venue) =
-        cache_working_quote(&cache, "O-OLD-ETH", eth_perp_id(), "281476929510201");
-    let (old_btc, old_btc_venue) = cache_working_quote(&cache, "O-OLD-BTC", btc, "281476929510202");
-    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
-    cache_order(&cache, new_eth.clone());
-    cache_order(&cache, new_btc.clone());
-
+    // 1. Submit & confirm resting Buy 100 @ 0.65 (uses full 65 USDC).
+    let order_1 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_1 = order_1.client_order_id();
+    let init_1 = order_1.init_event().clone();
+    cache_order(&cache, order_1);
     client
-        .submit_order_list(pack_list_command(
-            &[new_eth.clone(), new_btc.clone()],
-            "P-1",
-            2,
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_1,
+            init_1,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
         ))
         .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old_eth, old_eth_venue, Some("P-1")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_some());
-    assert!(state.send_txs().await.is_empty());
-
-    client
-        .cancel_order(cancel_command_for(&old_btc, old_btc_venue, Some("P-1")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().complete, 1);
-    await_send_tx_count(&state, 1).await;
-
-    assert_eq!(
-        *state.tx_connections.lock().await,
-        [if separate_maker_ws { 2 } else { 1 }]
-    );
-    let frames = state.send_txs().await;
-    assert_eq!(
-        frame_transactions(&frames[0]),
-        [
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 3),
-        ]
-    );
-    let infos = batch_tx_infos(&frames[0]);
-    assert_eq!(
-        infos
-            .iter()
-            .map(|info| info["MarketIndex"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            TEST_MARKET_INDEX,
-            BTC_MARKET_INDEX,
-            TEST_MARKET_INDEX,
-            BTC_MARKET_INDEX
-        ]
-    );
-    assert_eq!(infos[0]["Index"], 281_476_929_510_201_i64);
-    assert_eq!(infos[1]["Index"], 281_476_929_510_202_i64);
-
-    for order in [&new_eth, &new_btc] {
-        assert!(matches!(
-            next_order_event(&mut rx, Duration::from_secs(2)).await,
-            Some(OrderEventAny::Submitted(event)) if event.client_order_id == order.client_order_id(),
-        ));
-    }
-
-    client.disconnect().await.unwrap();
-    let counts = activity.take();
-    assert_eq!(
-        (counts.ordinary, counts.cancels, counts.transactions),
-        (1, 0, 4)
-    );
-}
-
-#[rstest]
-#[case::over_one_batch(14, 2, true, "exceeds 15 transactions")]
-#[case::taker_order(1, 0, false, "orders must be post-only")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_invalid_pack_denies_its_list(
-    #[case] count: usize,
-    #[case] cancels: usize,
-    #[case] post_only: bool,
-    #[case] reason: &str,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let orders: Vec<_> = (0..count)
-        .map(|index| {
-            let id = format!("O-PACK-{index}");
-            if post_only {
-                make_quote(&id, eth_perp_id(), OrderSide::Buy, "2300.00")
-            } else {
-                make_take(&id)
-            }
-        })
-        .collect();
-
-    for order in &orders {
-        cache_order(&cache, order.clone());
-    }
-
-    client
-        .submit_order_list(pack_list_command(&orders, "P-INVALID", cancels))
-        .unwrap();
-
-    for order in &orders {
-        assert!(matches!(
-            next_order_event(&mut rx, Duration::from_secs(2)).await,
-            Some(OrderEventAny::Denied(event))
-                if event.client_order_id == order.client_order_id()
-                    && event.reason.starts_with("VALIDATION_FAILED:")
-                    && event.reason.contains(reason),
-        ));
-    }
-    assert!(client.packs.held.lock().is_none());
-    assert!(state.send_txs().await.is_empty());
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_cancel_before_its_list_goes_alone_and_list_is_not_held() {
-    let (addr, state) = start_maker_server().await;
-    let mut config = build_maker_config(addr);
-    config.sendtx_quota_per_min = Some(1);
-    config.cancel_quota_per_min = Some(1);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-    let send_bucket =
-        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
-            .expect("free send request");
-
-    // A list denied or delayed by the RiskEngine has not reached the client: its cancel goes
-    // alone at once, as a plain cancel in the cancel bucket, with the send bucket full
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510301");
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-LATE")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    await_send_tx_count(&state, 1).await;
-    assert_eq!(send_tx_type(&state.send_txs().await[0]), 15);
-    assert!(
-        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, true).is_none()
-    );
-    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
-    drop(send_bucket);
-
-    // When the list arrives after its cancels went, it is sent at once
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-LATE", 1))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    await_send_tx_count(&state, 2).await;
-
-    assert_eq!(
-        signed_transactions(&state).await,
-        [
-            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
-        ]
-    );
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == new.client_order_id(),
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == cloid_1,
     ));
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_other_command_releases_held_pack() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510401");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-SHORT", 2))
+    await_send_tx_count(&state, 1).await;
+    let cloid_1_idx = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
         .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_some());
+    let voi_1 = VenueOrderId::from("95001");
 
-    // A query sends no transaction and leaves the pack held
+    let mut open_1 = http_order_fixture("95001", &cloid_1_idx.to_string(), "open", "0.0000");
+    open_1["market_index"] = json!(17_815);
+    open_1["market_kind"] = json!("bo");
+    open_1["is_ask"] = json!(false);
+    open_1["price"] = json!("0.65");
+    open_1["initial_base_amount"] = json!("100.0000");
+    open_1["remaining_base_amount"] = json!("100.0000");
+    open_1["order_version"] = json!(1);
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [open_1.clone()] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(e)) if e.client_order_id == cloid_1,
+    ));
+
+    // 2. Missed WS amendment: query_order recovers amended terms 50 @ 0.50 (25 USDC -> frees 40 USDC).
+    let mut amended_1 = open_1.clone();
+    amended_1["price"] = json!("0.50");
+    amended_1["initial_base_amount"] = json!("50.0000");
+    amended_1["remaining_base_amount"] = json!("50.0000");
+    amended_1["order_version"] = json!(2);
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [amended_1],
+    }));
+
     client
         .query_order(QueryOrder::new(
             trader_id(),
             Some(client_id()),
             strategy_id(),
-            eth_perp_id(),
-            old.client_order_id(),
-            Some(old_venue),
+            bo_id,
+            cloid_1,
+            Some(voi_1),
             UUID4::new(),
-            UnixNanos::default(),
+            UnixNanos::from_millis((now_ms + 10) as u64),
             None,
             None,
         ))
         .unwrap();
-    assert!(client.packs.held.lock().is_some());
 
-    let take = make_take("O-TAKE");
-    cache_order(&cache, take.clone());
-    client.submit_order(submit_command(&take)).unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().command, 1);
-    await_send_tx_count(&state, 2).await;
-
-    let mut signed = signed_transactions(&state).await;
-    signed.sort();
-    assert_eq!(
-        signed,
-        [
-            vec![(14, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)],
-            vec![
-                (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-                (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-            ],
-        ]
-    );
-
-    // The pack and the order are sent by separate tasks, in either order
-    let mut unsubmitted = AHashSet::from_iter([new.client_order_id(), take.client_order_id()]);
-    while !unsubmitted.is_empty() {
-        let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Submitted(_)))
-        })
-        .await;
-        let Some(ExecutionEvent::Order(OrderEventAny::Submitted(submitted))) = event else {
-            panic!("missing OrderSubmitted for {unsubmitted:?}");
-        };
-        unsubmitted.remove(&submitted.client_order_id);
-    }
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_short_of_declared_cancels_is_released_by_its_deadline() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510501");
-    let (late, late_venue) =
-        cache_working_quote(&cache, "O-LATE", eth_perp_id(), "281476929510502");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-SHORT", 2))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
-        .unwrap();
-
-    await_send_tx_count(&state, 1).await;
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().deadline, 1);
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-        ]]
-    );
-
-    // A cancel of the released pack goes alone
-    client
-        .cancel_order(cancel_command_for(&late, late_venue, Some("P-SHORT")))
-        .unwrap();
-    await_send_tx_count(&state, 2).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[1]),
-        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_without_send_capacity_denies_creates_and_still_cancels() {
-    let (addr, state) = start_maker_server().await;
-    let mut config = build_maker_config(addr);
-    config.sendtx_quota_per_min = Some(1);
-    config.cancel_quota_per_min = Some(1);
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-    let _send_bucket =
-        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
-            .expect("free send request");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510601");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-FULL", 1))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-FULL")))
-        .unwrap();
-
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Denied(event))
-            if event.client_order_id == new.client_order_id()
-                && event.reason.contains("LIGHTER_TX_CAPACITY"),
-    ));
-    await_send_tx_count(&state, 1).await;
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_held_pack_is_denied_when_session_stops() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929510701");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-STOP", 2))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    let cancel = cancel_command_for(&old, old_venue, Some("P-STOP"));
-    let command_id = cancel.command_id;
-    client.cancel_order(cancel).unwrap();
-
-    client.stop().unwrap();
-
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::CancelDenied(event))
-            if event.client_order_id == old.client_order_id()
-                && event.causation_id == Some(command_id)
-                && event.reason.contains("session stopped"),
-    ));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Denied(event))
-            if event.client_order_id == new.client_order_id()
-                && event.reason.contains("session stopped"),
-    ));
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().stopped, 1);
-    assert!(state.send_txs().await.is_empty());
-    client.disconnect().await.unwrap();
-}
-
-fn pack_lists_command(
-    orders: &[OrderAny],
-    pack: &str,
-    list: usize,
-    lists: usize,
-    cancels: usize,
-) -> SubmitOrderList {
-    let mut command = submit_order_list_command(orders, &format!("OL-{pack}-{list}"));
-    command.params = Some(
-        serde_json::from_value(json!({
-            "lighter_pack": pack,
-            "lighter_pack_lists": lists,
-            "lighter_pack_cancels": cancels,
-        }))
-        .unwrap(),
-    );
-    command
-}
-
-/// Waits for one event per order matching `event_for`, in any order.
-async fn await_order_events<F>(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    orders: &[&OrderAny],
-    mut event_for: F,
-) where
-    F: FnMut(&OrderEventAny) -> Option<ClientOrderId>,
-{
-    let mut waiting: AHashSet<_> = orders.iter().map(|order| order.client_order_id()).collect();
-    while !waiting.is_empty() {
-        let event = next_event_matching(
-            rx,
-            Duration::from_secs(2),
-            |event| matches!(event, ExecutionEvent::Order(order) if event_for(order).is_some()),
+    let queried = next_event_matching(&mut rx, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.venue_order_id == voi_1 && report.quantity == Quantity::from("50.0000")
         )
-        .await;
-        let Some(ExecutionEvent::Order(order)) = event else {
-            panic!("missing events for {waiting:?}");
-        };
-        let id = event_for(&order).unwrap();
-        assert!(waiting.remove(&id), "unexpected event for {id}");
-    }
-}
-
-// One list per instrument keeps the RiskEngine's cumulative list check exact; the lists of one
-// pack still travel as one request, cancels first
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_of_several_lists_sends_cancels_then_creates_as_one_request() {
-    let (addr, state) = start_maker_server().await;
-    let activity = Arc::new(crate::common::rate_limit::LighterTxActivity::default());
-    let mut config = build_maker_config(addr);
-    config.tx_activity = Some(activity.clone());
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-    let _ = activity.take();
-
-    let (old_eth, old_eth_venue) =
-        cache_working_quote(&cache, "O-OLD-ETH", eth_perp_id(), "281476929511601");
-    let (old_btc, old_btc_venue) = cache_working_quote(&cache, "O-OLD-BTC", btc, "281476929511602");
-    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let new_btc_bid = make_quote("O-NEW-BTC-BID", btc, OrderSide::Buy, "90010.0");
-    let new_btc_ask = make_quote("O-NEW-BTC-ASK", btc, OrderSide::Sell, "90090.0");
-    for order in [&new_eth, &new_btc_bid, &new_btc_ask] {
-        cache_order(&cache, order.clone());
-    }
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new_eth),
-            "P-1",
-            1,
-            2,
-            2,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .submit_order_list(pack_lists_command(
-            &[new_btc_bid.clone(), new_btc_ask.clone()],
-            "P-1",
-            2,
-            2,
-            2,
-        ))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old_eth, old_eth_venue, Some("P-1")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_some());
-    assert!(state.send_txs().await.is_empty());
-
-    client
-        .cancel_order(cancel_command_for(&old_btc, old_btc_venue, Some("P-1")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(
-        client.packs.releases.counts(),
-        PackReleaseCounts {
-            complete: 1,
-            ..Default::default()
-        }
-    );
-    await_send_tx_count(&state, 1).await;
-
-    let frames = state.send_txs().await;
-    assert_eq!(
-        frame_transactions(&frames[0]),
-        [
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 3),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 4),
-        ]
-    );
-    assert_eq!(
-        batch_tx_infos(&frames[0])
-            .iter()
-            .map(|info| info["MarketIndex"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            TEST_MARKET_INDEX,
-            BTC_MARKET_INDEX,
-            TEST_MARKET_INDEX,
-            BTC_MARKET_INDEX,
-            BTC_MARKET_INDEX,
-        ]
-    );
-
-    // Every order gets its own events, as in a single list
-    await_order_events(
-        &mut rx,
-        &[&new_eth, &new_btc_bid, &new_btc_ask],
-        |event| match event {
-            OrderEventAny::Submitted(submitted) => Some(submitted.client_order_id),
-            _ => None,
-        },
-    )
-    .await;
-    client.disconnect().await.unwrap();
-    let counts = activity.take();
-    assert_eq!(
-        (counts.ordinary, counts.cancels, counts.transactions),
-        (1, 0, 5)
-    );
-}
-
-// A list the RiskEngine denied never arrives: the rest of its pack waits at most the deadline,
-// and a list that arrives after its pack went out is sent alone
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_missing_a_list_goes_out_at_its_deadline_and_a_late_list_alone() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511611");
-    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
-    cache_order(&cache, new_eth.clone());
-    cache_order(&cache, new_btc.clone());
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new_eth),
-            "P-SHORT",
-            1,
-            2,
-            1,
-        ))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-SHORT")))
-        .unwrap();
-
-    await_send_tx_count(&state, 1).await;
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(
-        client.packs.releases.counts(),
-        PackReleaseCounts {
-            deadline: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-        ]]
-    );
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new_btc),
-            "P-SHORT",
-            2,
-            2,
-            1,
-        ))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    await_send_tx_count(&state, 2).await;
-    let late = state.send_txs().await[1].clone();
-    assert_eq!(
-        frame_transactions(&late),
-        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)]
-    );
-    assert_eq!(first_tx_info(&late)["MarketIndex"], BTC_MARKET_INDEX);
-    assert_eq!(client.packs.releases.counts().deadline, 1);
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_list_of_another_pack_releases_the_held_pack_first() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let first = make_quote("O-A-1", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let other = make_quote("O-B-1", eth_perp_id(), OrderSide::Buy, "2302.00");
-    let late = make_quote("O-A-2", eth_perp_id(), OrderSide::Buy, "2303.00");
-    for order in [&first, &other, &late] {
-        cache_order(&cache, order.clone());
-    }
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&first),
-            "P-A",
-            1,
-            2,
-            0,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&other),
-            "P-B",
-            1,
-            1,
-            0,
-        ))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(
-        client.packs.releases.counts(),
-        PackReleaseCounts {
-            command: 1,
-            ..Default::default()
-        }
-    );
-    await_send_tx_count(&state, 2).await;
-
-    // P-A's second list arrives after P-A went out: it goes alone
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&late),
-            "P-A",
-            2,
-            2,
-            0,
-        ))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    await_send_tx_count(&state, 3).await;
-
-    let mut signed = signed_transactions(&state).await;
-    signed.sort();
-    assert_eq!(
-        signed,
-        [
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
-        ]
-    );
-    assert_eq!(client.packs.releases.counts().command, 1);
-    client.disconnect().await.unwrap();
-}
-
-// A list of the pack that the adapter denies still arrived: it is denied alone, and the pack
-// goes out once its other lists and cancels are in, without waiting for the deadline
-#[rstest]
-#[case::over_one_batch(5, 2, 1, true, false, "exceeds 15 transactions")]
-#[case::different_list_count(1, 3, 1, true, false, "declares 3 lists and 1 cancels")]
-#[case::different_cancel_count(1, 2, 2, true, false, "declares 2 lists and 2 cancels")]
-#[case::not_post_only(1, 2, 1, false, false, "orders must be post-only")]
-#[case::extra_list(1, 2, 1, true, true, "already has its 2 declared lists")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_list_that_cannot_join_is_denied_alone_and_counts_as_arrived(
-    #[case] joiner_orders: usize,
-    #[case] joiner_lists: usize,
-    #[case] joiner_cancels: usize,
-    #[case] joiner_post_only: bool,
-    #[case] second_list_first: bool,
-    #[case] reason: &str,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511621");
-    let first = post_only_quotes("O-FIRST", 10);
-    let second = make_quote("O-SECOND", eth_perp_id(), OrderSide::Sell, "2400.00");
-    let joiner = if joiner_post_only {
-        post_only_quotes("O-JOINER", joiner_orders)
-    } else {
-        vec![make_take("O-JOINER-TAKE")]
-    };
-
-    for order in first.iter().chain(&joiner).chain([&second]) {
-        cache_order(&cache, order.clone());
-    }
-
-    client
-        .submit_order_list(pack_lists_command(&first, "P-J", 1, 2, 1))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    if second_list_first {
-        client
-            .submit_order_list(pack_lists_command(
-                std::slice::from_ref(&second),
-                "P-J",
-                2,
-                2,
-                1,
-            ))
-            .unwrap();
-    }
-
-    client
-        .submit_order_list(pack_lists_command(
-            &joiner,
-            "P-J",
-            3,
-            joiner_lists,
-            joiner_cancels,
-        ))
-        .unwrap();
-    await_order_events(
-        &mut rx,
-        &joiner.iter().collect::<Vec<_>>(),
-        |event| match event {
-            OrderEventAny::Denied(denied)
-                if denied.reason.starts_with("VALIDATION_FAILED:")
-                    && denied.reason.contains(reason) =>
-            {
-                Some(denied.client_order_id)
-            }
-            _ => None,
-        },
-    )
-    .await;
-
-    // The pack's other lists are unaffected, and it has all its lists
-    {
-        let held = client.packs.held.lock();
-        let pack = held.as_ref().expect("the pack still waits for its cancel");
-        assert_eq!(pack.lists_received, 2);
-        assert_eq!(pack.creates.len(), 10 + usize::from(second_list_first));
-    }
-
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-J")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(
-        client.packs.releases.counts(),
-        PackReleaseCounts {
-            complete: 1,
-            ..Default::default()
-        }
-    );
-    assert!(client.packs.released.lock().is_empty());
-    await_send_tx_count(&state, 1).await;
-
-    let sent = frame_transactions(&state.send_txs().await[0]);
-    assert_eq!(sent.len(), 11 + usize::from(second_list_first));
-    assert_eq!(sent[0], (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE));
-    assert!(sent[1..].iter().all(|(kind, _, _)| *kind == 14));
-    client.disconnect().await.unwrap();
-}
-
-// A list the adapter denies once its pack went out at the deadline is one of the lists still to
-// come; one whose orders the adapter all denies still arrives, so the pack does not wait for it
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_list_with_every_order_denied_counts_as_arrived() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511641");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    // No instrument in the cache: the adapter denies the order before signing
-    let unknown = make_quote(
-        "O-UNKNOWN",
-        InstrumentId::from("SOL-PERP.LIGHTER"),
-        OrderSide::Buy,
-        "150.00",
-    );
-    cache_order(&cache, new.clone());
-    cache_order(&cache, unknown.clone());
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new),
-            "P-E",
-            1,
-            2,
-            1,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&unknown),
-            "P-E",
-            2,
-            2,
-            1,
-        ))
-        .unwrap();
-    await_order_events(&mut rx, &[&unknown], |event| match event {
-        OrderEventAny::Denied(denied) => Some(denied.client_order_id),
-        _ => None,
     })
     .await;
-    assert_eq!(
-        client
-            .packs
-            .held
-            .lock()
-            .as_ref()
-            .expect("the pack waits for its cancel")
-            .lists_received,
-        2
-    );
 
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-E")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().complete, 1);
-    await_send_tx_count(&state, 1).await;
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-        ]]
-    );
-    client.disconnect().await.unwrap();
-}
-
-// The strategy's stop path: an account-wide cancellation withdrew the pack, so a list of it that
-// arrives later is denied like the lists held, never sent after the cancellation
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_account_cancel_denies_a_withdrawn_packs_late_list() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-
-    let held = make_quote("O-HELD", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let late = make_quote("O-LATE", btc, OrderSide::Buy, "90010.0");
-    cache_order(&cache, held.clone());
-    cache_order(&cache, late.clone());
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&held),
-            "P-W",
-            1,
-            2,
-            0,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client.cancel_all_orders_account().await.unwrap();
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&late),
-            "P-W",
-            2,
-            2,
-            0,
-        ))
-        .unwrap();
-
-    await_order_events(&mut rx, &[&held, &late], |event| match event {
-        OrderEventAny::Denied(denied)
-            if denied
-                .reason
-                .contains("Lighter account-wide cancellation withdrew the pack") =>
-        {
-            Some(denied.client_order_id)
-        }
-        _ => None,
-    })
-    .await;
-    assert!(client.packs.held.lock().is_none());
-    assert!(client.packs.released.lock().is_empty());
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)]]
-    );
-    client.disconnect().await.unwrap();
-}
-
-// Within its declared cancels a pack fits one batch; a further cancel does not join while lists
-// are missing: it releases the pack and goes alone
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_cancel_beyond_the_declared_cancels_releases_the_pack_and_goes_alone() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (declared, declared_venue) =
-        cache_working_quote(&cache, "O-DECLARED", eth_perp_id(), "281476929511651");
-    let (extra, extra_venue) =
-        cache_working_quote(&cache, "O-EXTRA", eth_perp_id(), "281476929511652");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new),
-            "P-X",
-            1,
-            2,
-            1,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&declared, declared_venue, Some("P-X")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_some());
-
-    client
-        .cancel_order(cancel_command_for(&extra, extra_venue, Some("P-X")))
-        .unwrap();
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(
-        client.packs.releases.counts(),
-        PackReleaseCounts {
-            command: 1,
-            ..Default::default()
-        }
-    );
-    await_send_tx_count(&state, 2).await;
-
-    // The pack and the lone cancel are sent by separate tasks, in either order
-    let frames = state.send_txs().await;
-    let mut sent: Vec<_> = frames
-        .iter()
-        .map(|frame| {
-            let kinds: Vec<_> = frame_transactions(frame)
-                .into_iter()
-                .map(|(kind, key, _)| (kind, key))
-                .collect();
-            (kinds, first_tx_info(frame)["Index"].as_i64().unwrap())
-        })
-        .collect();
-    sent.sort();
-    assert_eq!(
-        sent,
-        [
-            (vec![(15, MAKER_API_KEY_INDEX)], 281_476_929_511_652),
-            (
-                vec![(15, MAKER_API_KEY_INDEX), (14, MAKER_API_KEY_INDEX)],
-                281_476_929_511_651
-            ),
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-// A tagged cancel that arrives before any of its pack's lists goes alone, and so does each of
-// the lists after it
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_cancel_before_any_of_its_lists_goes_alone_and_so_do_the_lists() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511661");
-    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
-    cache_order(&cache, new_eth.clone());
-    cache_order(&cache, new_btc.clone());
-
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-C")))
-        .unwrap();
-    await_send_tx_count(&state, 1).await;
-
-    for (index, order) in [&new_eth, &new_btc].into_iter().enumerate() {
-        client
-            .submit_order_list(pack_lists_command(
-                std::slice::from_ref(order),
-                "P-C",
-                index + 1,
-                2,
-                1,
-            ))
-            .unwrap();
-        assert!(client.packs.held.lock().is_none());
-        await_send_tx_count(&state, index + 2).await;
-    }
-
-    assert_eq!(
-        signed_transactions(&state).await,
-        [
-            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1)],
-            vec![(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2)],
-        ]
-    );
-    assert_eq!(client.packs.releases.counts(), PackReleaseCounts::default());
-    assert!(client.packs.released.lock().is_empty());
-    client.disconnect().await.unwrap();
-}
-
-#[derive(Clone, Copy, Debug)]
-enum PackDenial {
-    SessionStop,
-    NonceWindow,
-    AccountCancel,
-}
-
-#[rstest]
-#[case::session_stop(PackDenial::SessionStop, "session stopped")]
-#[case::nonce_window(PackDenial::NonceWindow, "LIGHTER_NONCE_WINDOW")]
-#[case::account_cancel(PackDenial::AccountCancel, "account-wide cancellation")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_denials_reach_the_orders_of_every_list(
-    #[case] denial: PackDenial,
-    #[case] reason: &str,
-) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let btc = register_btc_perp(&client, &cache);
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511631");
-    if matches!(denial, PackDenial::NonceWindow) {
-        fill_maker_nonce_window(&client, &state, &cache).await;
-    }
-
-    let new_eth = make_quote("O-NEW-ETH", eth_perp_id(), OrderSide::Buy, "2301.00");
-    let new_btc = make_quote("O-NEW-BTC", btc, OrderSide::Buy, "90010.0");
-    cache_order(&cache, new_eth.clone());
-    cache_order(&cache, new_btc.clone());
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new_eth),
-            "P-D",
-            1,
-            2,
-            1,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .submit_order_list(pack_lists_command(
-            std::slice::from_ref(&new_btc),
-            "P-D",
-            2,
-            2,
-            1,
-        ))
-        .unwrap();
-
-    match denial {
-        PackDenial::SessionStop => client.stop().unwrap(),
-        // The pack completes; its cancel waits for the window and its creates cannot
-        PackDenial::NonceWindow => client
-            .cancel_order(cancel_command_for(&old, old_venue, Some("P-D")))
-            .unwrap(),
-        PackDenial::AccountCancel => {
-            client.cancel_all_orders_account().await.unwrap();
-        }
-    }
-
-    await_order_events(&mut rx, &[&new_eth, &new_btc], |event| match event {
-        OrderEventAny::Denied(denied) if denied.reason.contains(reason) => {
-            Some(denied.client_order_id)
-        }
-        _ => None,
-    })
-    .await;
-    assert!(client.packs.held.lock().is_none());
-    let creates = signed_transactions(&state)
-        .await
-        .concat()
-        .into_iter()
-        .filter(|(kind, key, _)| *kind == 14 && *key == MAKER_API_KEY_INDEX)
-        .count();
-    // Only the window's sixteen earlier quotes were sent
-    assert_eq!(
-        creates,
-        if matches!(denial, PackDenial::NonceWindow) {
-            16
-        } else {
-            0
-        }
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::untagged(json!({}), None)]
-#[case::list(json!({"lighter_pack": "P", "lighter_pack_cancels": 3}), Some(("P", 3)))]
-#[case::no_cancels(json!({"lighter_pack": "P"}), Some(("P", 0)))]
-fn test_list_pack_tag_reads_params(#[case] params: Value, #[case] expected: Option<(&str, usize)>) {
-    let params: Params = serde_json::from_value(params).unwrap();
-    assert_eq!(
-        list_pack_tag(Some(&params)).unwrap(),
-        expected.map(|(id, cancels)| PackTag {
-            id: id.to_string(),
-            cancels,
-            lists: 1,
-        })
-    );
-}
-
-#[rstest]
-#[case::one(json!({"lighter_pack": "P", "lighter_pack_lists": 1}), 1)]
-#[case::several(json!({"lighter_pack": "P", "lighter_pack_lists": 3, "lighter_pack_cancels": 2}), 3)]
-#[case::fills_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 14, "lighter_pack_cancels": 1}), 14)]
-fn test_list_pack_tag_reads_list_count(#[case] params: Value, #[case] lists: usize) {
-    let params: Params = serde_json::from_value(params).unwrap();
-    assert_eq!(list_pack_tag(Some(&params)).unwrap().unwrap().lists, lists);
-}
-
-#[rstest]
-#[case::empty_id(json!({"lighter_pack": ""}))]
-#[case::numeric_id(json!({"lighter_pack": 7}))]
-#[case::negative_count(json!({"lighter_pack": "P", "lighter_pack_cancels": -1}))]
-#[case::count_without_id(json!({"lighter_pack_cancels": 1}))]
-#[case::zero_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 0}))]
-#[case::fractional_lists(json!({"lighter_pack": "P", "lighter_pack_lists": 1.5}))]
-#[case::lists_without_id(json!({"lighter_pack_lists": 2}))]
-#[case::lists_beyond_one_batch(json!({"lighter_pack": "P", "lighter_pack_lists": 15, "lighter_pack_cancels": 1}))]
-#[case::lists_without_room(json!({"lighter_pack": "P", "lighter_pack_lists": 2, "lighter_pack_cancels": 15}))]
-fn test_list_pack_tag_rejects_malformed_params(#[case] params: Value) {
-    let params: Params = serde_json::from_value(params).unwrap();
-    assert!(list_pack_tag(Some(&params)).is_err());
-}
-
-#[rstest]
-#[case::same_key(
-    Some(NonceResync::Key(6)),
-    Some(NonceResync::Key(6)),
-    Some(NonceResync::Key(6))
-)]
-#[case::one_side(None, Some(NonceResync::Key(5)), Some(NonceResync::Key(5)))]
-#[case::two_keys(
-    Some(NonceResync::Key(5)),
-    Some(NonceResync::Key(6)),
-    Some(NonceResync::Unattributed)
-)]
-#[case::none(None, None, None)]
-fn test_nonce_resync_merges_keys(
-    #[case] left: Option<NonceResync>,
-    #[case] right: Option<NonceResync>,
-    #[case] expected: Option<NonceResync>,
-) {
-    assert_eq!(NonceResync::merge(left, right), expected);
-}
-
-/// The venue's acknowledgement of a recorded `sendTxBatch` frame.
-fn batch_ack(state: &TestServerState, frame: &Value) -> Value {
-    let chain_id = state.chain_id.load(Ordering::Relaxed);
-    let types: Vec<u8> = serde_json::from_str(frame["data"]["tx_types"].as_str().unwrap()).unwrap();
-    let hashes: Vec<_> = types
-        .into_iter()
-        .zip(batch_tx_infos(frame))
-        .map(|(kind, info)| order_tx_hash(kind, &info, chain_id))
-        .collect();
-    json!({
-        "type": "jsonapi/sendtxbatch",
-        "id": frame["data"]["id"],
-        "code": 200,
-        "tx_hash": hashes,
-    })
-}
-
-async fn await_keys_ready(client: &LighterExecutionClient, after_epoch: u64) -> u64 {
-    let maker = client.maker_key.clone().unwrap();
-    wait_until_async(
-        || {
-            let maker = &maker;
-            async move {
-                let epoch = client.ws_client.connection_epoch();
-                epoch > after_epoch
-                    && client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-            }
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-    client.ws_client.connection_epoch()
-}
-
-fn post_only_quotes(prefix: &str, count: usize) -> Vec<OrderAny> {
-    (0..count)
-        .map(|index| {
-            make_quote(
-                &format!("{prefix}-{index}"),
-                eth_perp_id(),
-                OrderSide::Buy,
-                "2300.00",
-            )
-        })
-        .collect()
-}
-
-// Each API key counts its own nonces. A create applied at one key's nonce N says nothing about an
-// unanswered create at the other key's nonce N, in either direction.
-#[rstest]
-#[case::lost_main_take(false)]
-#[case::lost_maker_quote(true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_unanswered_create_ignores_the_other_keys_create_at_the_same_nonce(
-    #[case] lost_on_maker: bool,
-) {
-    // Both keys read the same venue nonce, so their numbers coincide
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let first_epoch = client.ws_client.connection_epoch();
-    let (lost_key, applied_key) = if lost_on_maker {
-        (MAKER_API_KEY_INDEX, TEST_API_KEY_INDEX)
-    } else {
-        (TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX)
-    };
-
-    // The venue resets the connection before answering the create, and never finds it
-    state.tx_responses.lock().await.extend(std::iter::repeat_n(
-        json!({"code":21500,"message":"transaction not found"}),
-        ACKED_ORDER_PROBE_ATTEMPTS,
-    ));
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    let lost = if lost_on_maker {
-        make_quote("O-LOST-QUOTE", eth_perp_id(), OrderSide::Buy, "2300.00")
-    } else {
-        make_take("O-LOST-TAKE")
-    };
-    let lost_id = lost.client_order_id();
-    cache_order(&cache, lost.clone());
-    client.submit_order(submit_command(&lost)).unwrap();
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(event)) if event.client_order_id == lost_id,
-    ));
-    await_tx_calls(&state, ACKED_ORDER_PROBE_ATTEMPTS).await;
-    await_keys_ready(&client, first_epoch).await;
-
-    let lost_info = send_tx_info(&state.send_txs().await[0]);
-    let lost_index = lost_info["ClientOrderIndex"].as_i64().unwrap();
-    assert_eq!(lost_info["ApiKeyIndex"], lost_key);
-    assert_eq!(lost_info["Nonce"], TEST_NEXT_NONCE);
-
-    // The other key applies a resting order at the same nonce number
-    let applied = if lost_on_maker {
-        make_limit_order(
-            "O-APPLIED-REST",
-            OrderSide::Sell,
-            Quantity::from("0.0050"),
-            Price::from("2400.00"),
-            TimeInForce::Gtc,
-            false,
-            false,
-        )
-    } else {
-        make_quote("O-APPLIED-QUOTE", eth_perp_id(), OrderSide::Buy, "2361.31")
-    };
-    let applied_id = applied.client_order_id();
-    cache_order(&cache, applied.clone());
-    client.submit_order(submit_command(&applied)).unwrap();
-    await_send_tx_count(&state, 2).await;
-    let applied_info = send_tx_info(&state.send_txs().await[1]);
-    assert_eq!(applied_info["ApiKeyIndex"], applied_key);
-    assert_eq!(applied_info["Nonce"], TEST_NEXT_NONCE);
-    let applied_index = applied_info["ClientOrderIndex"].as_i64().unwrap();
-    state.push_frame(&json!({
-        "type": "update/account_all_orders",
-        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {"0": [account_all_orders_open_entry(
-            applied_index,
-            "281476929510901",
-            &applied_index.to_string(),
-            TEST_NEXT_NONCE,
-        )]},
-    }));
     assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
-                if accepted.client_order_id == applied_id
-        ))
-        .await
-        .is_some()
+        queried.is_some(),
+        "expected query_order report with amended terms"
     );
 
-    // The settlement check runs every second; nothing proves the lost create was not applied
-    let rejected = next_event_matching(
-        &mut rx,
-        Duration::from_secs(3),
-        |event| matches!(event, ExecutionEvent::Order(order) if order.client_order_id() == lost_id),
-    )
-    .await;
-    assert!(rejected.is_none(), "was {rejected:?}");
-    assert!(
-        client
-            .dispatch
-            .create_submission_is_pending(&lost_id, lost_index, TEST_NEXT_NONCE)
-    );
-    client.disconnect().await.unwrap();
-}
-
-// A second full pack inside one acknowledgement round trip: the window is flow control
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_second_pack_in_one_round_trip_denies_creates_and_waits_cancels() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let queries = state.next_nonce_queries.lock().await.len();
-
-    let (old_a, old_a_venue) =
-        cache_working_quote(&cache, "O-OLD-A", eth_perp_id(), "281476929511001");
-    let (old_b, old_b_venue) =
-        cache_working_quote(&cache, "O-OLD-B", eth_perp_id(), "281476929511002");
-
-    // The first pack of 15 is not answered yet
-    let first = post_only_quotes("O-FIRST", 15);
-    for order in &first {
-        cache_order(&cache, order.clone());
-    }
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    // 40 USDC headroom now allows Buy 60 @ 0.60 (36 USDC; total 61 <= 65).
+    let order_2 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-2"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("60.0000"))
+        .price(Price::from("0.60"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_2 = order_2.client_order_id();
+    let init_2 = order_2.init_event().clone();
+    cache_order(&cache, order_2);
     client
-        .submit_order_list(pack_list_command(&first, "P-FIRST", 0))
-        .unwrap();
-    await_send_tx_count(&state, 1).await;
-
-    // The second pack finds one free nonce, which its first cancel takes
-    let second = post_only_quotes("O-SECOND", 13);
-    for order in &second {
-        cache_order(&cache, order.clone());
-    }
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client
-        .submit_order_list(pack_list_command(&second, "P-SECOND", 2))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old_a, old_a_venue, Some("P-SECOND")))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old_b, old_b_venue, Some("P-SECOND")))
-        .unwrap();
-
-    // Its creates are denied at once, never sent later at an old price
-    let mut denied = AHashSet::new();
-    while denied.len() < second.len() {
-        let event = next_event_matching(&mut rx, Duration::from_secs(2), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::Denied(_)))
-        })
-        .await;
-        let Some(ExecutionEvent::Order(OrderEventAny::Denied(event))) = event else {
-            panic!("missing OrderDenied, have {denied:?}");
-        };
-        assert!(
-            event.reason.contains("LIGHTER_NONCE_WINDOW"),
-            "{}",
-            event.reason
-        );
-        denied.insert(event.client_order_id);
-    }
-    assert_eq!(
-        denied,
-        second
-            .iter()
-            .map(OrderAny::client_order_id)
-            .collect::<AHashSet<_>>()
-    );
-
-    await_send_tx_count(&state, 2).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[1]),
-        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 15)]
-    );
-
-    // The second cancel waits for an acknowledgement, without a venue resync
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(state.send_txs().await.len(), 2);
-    let cancel_frame = state.send_txs().await[1].clone();
-    state.push_frame(&batch_ack(&state, &cancel_frame));
-    await_send_tx_count(&state, 3).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[2]),
-        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
-    );
-    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
-
-    let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
-        matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
-    })
-    .await;
-    assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
-    client.disconnect().await.unwrap();
-}
-
-/// Fills the maker key's nonce window with sixteen unanswered transactions: a list of fifteen
-/// quotes, then one quote.
-async fn fill_maker_nonce_window(
-    client: &LighterExecutionClient,
-    state: &TestServerState,
-    cache: &Rc<RefCell<Cache>>,
-) {
-    let sent = state.send_txs().await.len();
-    let quotes = post_only_quotes("O-INFLIGHT", 15);
-    for order in &quotes {
-        cache_order(cache, order.clone());
-    }
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client
-        .submit_order_list(submit_order_list_command(&quotes, "OL-INFLIGHT"))
-        .unwrap();
-    await_send_tx_count(state, sent + 1).await;
-    let last = make_quote("O-INFLIGHT-LAST", eth_perp_id(), OrderSide::Buy, "2300.00");
-    cache_order(cache, last.clone());
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client.submit_order(submit_command(&last)).unwrap();
-    await_send_tx_count(state, sent + 2).await;
-}
-
-/// The first transaction of a `sendTx` or `sendTxBatch` frame.
-fn first_tx_info(frame: &Value) -> Value {
-    if frame["type"] == "jsonapi/sendtxbatch" {
-        batch_tx_infos(frame).swap_remove(0)
-    } else {
-        send_tx_info(frame)
-    }
-}
-
-async fn await_nonce_window_denial(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    order: &OrderAny,
-) {
-    assert!(
-        next_event_matching(rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::Denied(denied))
-                if denied.client_order_id == order.client_order_id()
-                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
-        ))
-        .await
-        .is_some(),
-        "missing LIGHTER_NONCE_WINDOW denial for {}",
-        order.client_order_id(),
-    );
-}
-
-#[rstest]
-#[case::acknowledged(true, false)]
-#[case::session_stopped(false, false)]
-#[case::acknowledged_with_cancel_bucket(true, true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_lone_cancel_waits_for_a_full_nonce_window(
-    #[case] acknowledged: bool,
-    #[case] cancel_bucket: bool,
-) {
-    let (addr, state) = start_maker_server().await;
-    let mut config = build_maker_config(addr);
-    if cancel_bucket {
-        config.sendtx_quota_per_min = Some(60);
-        config.cancel_quota_per_min = Some(60);
-    }
-    let (mut client, mut rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-    assert_eq!(client.tx_rate_limiter.separate_cancels(), cancel_bucket);
-    let queries = state.next_nonce_queries.lock().await.len();
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511101");
-
-    // Sixteen maker transactions await acknowledgement
-    fill_maker_nonce_window(&client, &state, &cache).await;
-
-    let cancel = cancel_command_for(&old, old_venue, None);
-    let command_id = cancel.command_id;
-    client.cancel_order(cancel).unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(state.send_txs().await.len(), 2);
-
-    if acknowledged {
-        let inflight = state.send_txs().await[0].clone();
-        state.push_frame(&batch_ack(&state, &inflight));
-        await_send_tx_count(&state, 3).await;
-        assert_eq!(
-            frame_transactions(&state.send_txs().await[2]),
-            [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
-        );
-        let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
-            matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
-        })
-        .await;
-        assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
-        assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
-        client.disconnect().await.unwrap();
-    } else {
-        // Work still waiting when the session stops is denied, not dropped
-        client.stop().unwrap();
-        assert!(
-            next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-                event,
-                ExecutionEvent::Order(OrderEventAny::CancelDenied(denied))
-                    if denied.client_order_id == old.client_order_id()
-                        && denied.causation_id == Some(command_id)
-                        && denied.reason.contains("session stopped")
-            ))
-            .await
-            .is_some()
-        );
-        assert_eq!(state.send_txs().await.len(), 2);
-        client.disconnect().await.unwrap();
-    }
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_order_on_a_full_nonce_window_is_denied_at_once() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let queries = state.next_nonce_queries.lock().await.len();
-
-    // Sixteen main-key transactions await acknowledgement
-    let rests: Vec<_> = (0..15)
-        .map(|index| {
-            make_limit_order(
-                &format!("O-REST-{index}"),
-                OrderSide::Sell,
-                Quantity::from("0.0050"),
-                Price::from("2400.00"),
-                TimeInForce::Gtc,
-                false,
-                false,
-            )
-        })
-        .collect();
-
-    for order in &rests {
-        cache_order(&cache, order.clone());
-    }
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client
-        .submit_order_list(submit_order_list_command(&rests, "OL-RESTS"))
-        .unwrap();
-    await_send_tx_count(&state, 1).await;
-    let take = make_take("O-TAKE");
-    cache_order(&cache, take.clone());
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client.submit_order(submit_command(&take)).unwrap();
-    await_send_tx_count(&state, 2).await;
-
-    let late = make_take("O-TAKE-LATE");
-    cache_order(&cache, late.clone());
-    client.submit_order(submit_command(&late)).unwrap();
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::Denied(denied))
-                if denied.client_order_id == late.client_order_id()
-                    && denied.reason.as_str() == "LIGHTER_NONCE_WINDOW"
-        ))
-        .await
-        .is_some()
-    );
-
-    // The maker key is not blocked, and no venue resync ran
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
-    await_send_tx_count(&state, 3).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[2]),
-        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
-    );
-    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
-    client.disconnect().await.unwrap();
-}
-
-async fn await_waiting_cancels(client: &LighterExecutionClient, count: usize) {
-    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
-    wait_until_async(
-        || {
-            let nonce_manager = Arc::clone(&nonce_manager);
-            async move {
-                nonce_manager.waiting_cancel_count(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX)
-                    == count
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-}
-
-// Replacing quote A: while A's cancel waits for the window, no later create of its key takes a
-// freed slot before it, so a new quote never rests beside A
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_waiting_cancel_takes_freed_slots_before_later_creates() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let nonce_manager = Arc::clone(&client.dispatch.nonce_manager);
-    let (quote_a, quote_a_venue) =
-        cache_working_quote(&cache, "O-QUOTE-A", eth_perp_id(), "281476929511301");
-    fill_maker_nonce_window(&client, &state, &cache).await;
-
-    // An earlier cancel of the key waits first; holding its turn here keeps the freed window
-    // observable before A's cancel runs
-    let earlier = nonce_manager.queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX);
-
-    // Pack P2 replaces quote A: its cancel waits and its create is denied
-    let quote_b = make_quote("O-QUOTE-B", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, quote_b.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_b), "P-2", 1))
-        .unwrap();
-    client
-        .cancel_order(cancel_command_for(&quote_a, quote_a_venue, Some("P-2")))
-        .unwrap();
-    await_nonce_window_denial(&mut rx, &quote_b).await;
-    await_waiting_cancels(&client, 2).await;
-
-    // An acknowledgement frees the window. Pack P3 has no cancel, quote A being pending cancel;
-    // its create is denied while cancels wait, and so is a single quote
-    nonce_manager
-        .ack_success(
-            TEST_ACCOUNT_INDEX as i64,
-            MAKER_API_KEY_INDEX,
-            MAKER_NEXT_NONCE + 14,
-        )
-        .unwrap();
-    let quote_c = make_quote("O-QUOTE-C", eth_perp_id(), OrderSide::Buy, "2302.00");
-    let quote_d = make_quote("O-QUOTE-D", eth_perp_id(), OrderSide::Buy, "2303.00");
-    cache_order(&cache, quote_c.clone());
-    cache_order(&cache, quote_d.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&quote_c), "P-3", 0))
-        .unwrap();
-    await_nonce_window_denial(&mut rx, &quote_c).await;
-    client.submit_order(submit_command(&quote_d)).unwrap();
-    await_nonce_window_denial(&mut rx, &quote_d).await;
-    assert_eq!(state.send_txs().await.len(), 2);
-
-    // A's cancel takes the first freed nonce, and the next quote follows it
-    drop(earlier);
-    await_send_tx_count(&state, 3).await;
-    let cancel_frame = state.send_txs().await[2].clone();
-    assert_eq!(
-        frame_transactions(&cancel_frame),
-        [(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)]
-    );
-    assert_eq!(
-        first_tx_info(&cancel_frame)["Index"],
-        281_476_929_511_301_i64
-    );
-    await_waiting_cancels(&client, 0).await;
-
-    let quote_e = make_quote("O-QUOTE-E", eth_perp_id(), OrderSide::Buy, "2304.00");
-    cache_order(&cache, quote_e.clone());
-    client.submit_order(submit_command(&quote_e)).unwrap();
-    await_send_tx_count(&state, 4).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[3]),
-        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_waiting_cancels_go_out_in_arrival_order() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let targets: Vec<_> = (0..3)
-        .map(|index| {
-            cache_working_quote(
-                &cache,
-                &format!("O-OLD-{index}"),
-                eth_perp_id(),
-                &format!("28147692951140{index}"),
-            )
-        })
-        .collect();
-    fill_maker_nonce_window(&client, &state, &cache).await;
-
-    for (index, (order, venue_order_id)) in targets.iter().enumerate() {
-        client
-            .cancel_order(cancel_command_for(order, *venue_order_id, None))
-            .unwrap();
-        await_waiting_cancels(&client, index + 1).await;
-    }
-    assert_eq!(state.send_txs().await.len(), 2);
-
-    let inflight = state.send_txs().await[0].clone();
-    state.push_frame(&batch_ack(&state, &inflight));
-    await_send_tx_count(&state, 5).await;
-
-    let sent: Vec<_> = state.send_txs().await[2..]
-        .iter()
-        .map(|frame| {
-            (
-                frame_transactions(frame),
-                first_tx_info(frame)["Index"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        sent,
-        [
-            (
-                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 16)],
-                281_476_929_511_400
-            ),
-            (
-                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 17)],
-                281_476_929_511_401
-            ),
-            (
-                vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 18)],
-                281_476_929_511_402
-            ),
-        ]
-    );
-    await_waiting_cancels(&client, 0).await;
-
-    let cancel_denied = next_event_matching(&mut rx, Duration::from_millis(300), |event| {
-        matches!(event, ExecutionEvent::Order(OrderEventAny::CancelDenied(_)))
-    })
-    .await;
-    assert!(cancel_denied.is_none(), "was {cancel_denied:?}");
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_account_cancel_waits_for_a_full_nonce_window_without_a_send_request() {
-    let (addr, state) = start_maker_server().await;
-    let mut config = build_maker_config(addr);
-    config.sendtx_quota_per_min = Some(3);
-    config.cancel_quota_per_min = Some(3);
-    let (mut client, _rx, cache) = build_client_with(config);
-    client.connect().await.expect("connect");
-
-    // Sixteen main-key transactions await acknowledgement, in two of the three send requests
-    let rests: Vec<_> = (0..15)
-        .map(|index| {
-            make_limit_order(
-                &format!("O-REST-{index}"),
-                OrderSide::Sell,
-                Quantity::from("0.0050"),
-                Price::from("2400.00"),
-                TimeInForce::Gtc,
-                false,
-                false,
-            )
-        })
-        .collect();
-
-    for order in &rests {
-        cache_order(&cache, order.clone());
-    }
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client
-        .submit_order_list(submit_order_list_command(&rests, "OL-RESTS"))
-        .unwrap();
-    await_send_tx_count(&state, 1).await;
-    let rest = make_limit_order(
-        "O-REST-LAST",
-        OrderSide::Sell,
-        Quantity::from("0.0050"),
-        Price::from("2400.00"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(&cache, rest.clone());
-    *state.next_send_tx_ack.lock().await = Some(Value::Null);
-    client.submit_order(submit_command(&rest)).unwrap();
-    await_send_tx_count(&state, 2).await;
-
-    {
-        let cancel_all = client.cancel_all_orders_account();
-        tokio::pin!(cancel_all);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut cancel_all)
-                .await
-                .is_err()
-        );
-        assert_eq!(state.send_txs().await.len(), 2);
-
-        // It waits without holding the last send request
-        let free = crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false)
-            .expect("the waiting cancel-all holds no send request");
-        drop(free);
-
-        let inflight = state.send_txs().await[0].clone();
-        state.push_frame(&batch_ack(&state, &inflight));
-        cancel_all.await.unwrap();
-    }
-
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[2]),
-        [(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE + 16)]
-    );
-    assert!(
-        crate::common::rate_limit::try_reserve_tx_quota(&client.tx_rate_limiter, false).is_none()
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::full_window(true)]
-#[case::cancel_waiting(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_modify_without_a_nonce_slot_is_denied_at_once(#[case] full_window: bool) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let (quote, venue_order_id) =
-        cache_working_quote(&cache, "O-QUOTE", eth_perp_id(), "281476929511501");
-    let _waiting = if full_window {
-        fill_maker_nonce_window(&client, &state, &cache).await;
-        None
-    } else {
-        Some(
-            client
-                .dispatch
-                .nonce_manager
-                .queue_cancel(TEST_ACCOUNT_INDEX as i64, MAKER_API_KEY_INDEX),
-        )
-    };
-    let sent = state.send_txs().await.len();
-
-    let command_id = UUID4::new();
-    client
-        .modify_order(ModifyOrder::new(
+        .submit_order(SubmitOrder::new(
             trader_id(),
             Some(client_id()),
             strategy_id(),
-            eth_perp_id(),
-            quote.client_order_id(),
-            Some(venue_order_id),
-            Some(quote.quantity()),
-            Some(Price::from("2299.00")),
-            None,
-            command_id,
-            UnixNanos::default(),
+            bo_id,
+            cloid_2,
+            init_2,
             None,
             None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
         ))
         .unwrap();
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))
-                if denied.client_order_id == quote.client_order_id()
-                    && denied.reason.contains("LIGHTER_NONCE_WINDOW")
-        ))
-        .await
-        .is_some()
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(state.send_txs().await.len(), sent);
-    client.disconnect().await.unwrap();
-}
-
-// The strategy's stop path: no quote of a held pack lands after an account-wide cancellation
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_account_cancel_withdraws_a_held_packs_creates() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511201");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-STOP", 2))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-STOP")))
-        .unwrap();
-
-    client.cancel_all_orders_account().await.unwrap();
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::Denied(denied))
-                if denied.client_order_id == new.client_order_id()
-                    && denied.reason.contains("account-wide cancellation")
-        ))
-        .await
-        .is_some()
-    );
-    assert!(client.packs.held.lock().is_none());
-    assert_eq!(client.packs.releases.counts().account_cancel, 1);
-
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == cloid_2,
+    ));
     await_send_tx_count(&state, 2).await;
-    let mut signed = signed_transactions(&state).await;
-    signed.sort();
-    assert_eq!(
-        signed,
-        [
-            vec![(15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)],
-            vec![(16, TEST_API_KEY_INDEX, TEST_NEXT_NONCE)],
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_rejected_pack_reports_each_order(#[values(false, true)] separate_maker_ws: bool) {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        separate_maker_ws,
-        ..build_maker_config(addr)
-    });
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511301");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    *state.next_send_tx_ack.lock().await =
-        Some(json!({"code": 21120, "message": "invalid signature"}));
-    client
-        .submit_order_list(pack_list_command(
-            std::slice::from_ref(&new),
-            "P-REJECTED",
-            1,
-        ))
+    let cloid_2_idx = send_tx_info(&state.send_txs().await[1])["ClientOrderIndex"]
+        .as_i64()
         .unwrap();
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-REJECTED")))
-        .unwrap();
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::Rejected(rejected))
-                if rejected.client_order_id == new.client_order_id()
-        ))
-        .await
-        .is_some()
-    );
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::CancelRejected(rejected))
-                if rejected.client_order_id == old.client_order_id()
-        ))
-        .await
-        .is_some()
-    );
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-        ]]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pack_held_across_a_reconnect_goes_out_on_the_new_connection() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let first_epoch = client.ws_client.connection_epoch();
-
-    let (old_a, old_a_venue) =
-        cache_working_quote(&cache, "O-OLD-A", eth_perp_id(), "281476929511401");
-    let (old_b, old_b_venue) =
-        cache_working_quote(&cache, "O-OLD-B", eth_perp_id(), "281476929511402");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(
-            std::slice::from_ref(&new),
-            "P-RECONNECT",
-            2,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old_a, old_a_venue, Some("P-RECONNECT")))
-        .unwrap();
-
-    // Arming scheduled cancellation is no immediate cancel-all: the pack stays held while the
-    // venue closes the connection after that frame
-    state.close_after_next_frame.store(true, Ordering::Release);
-    let deadline = client.clock.get_time_ms() + 10 * 60 * 1_000;
-    client.schedule_cancel(Some(deadline)).await.unwrap();
-    assert!(client.packs.held.lock().is_some());
-    await_keys_ready(&client, first_epoch).await;
-
-    client
-        .cancel_order(cancel_command_for(&old_b, old_b_venue, Some("P-RECONNECT")))
-        .unwrap();
-    await_send_tx_count(&state, 2).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[1]),
-        [
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 2),
-        ]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_reconnect_retries_a_failed_maker_key_refresh() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let first_epoch = client.ws_client.connection_epoch();
-    let queries = state.next_nonce_queries.lock().await.len();
-
-    state
-        .next_nonce_failures
-        .lock()
-        .await
-        .insert(MAKER_API_KEY_INDEX, 1);
-    state.close_after_next_frame.store(true, Ordering::Release);
-    let take = make_take("O-TAKE");
-    cache_order(&cache, take.clone());
-    client.submit_order(submit_command(&take)).unwrap();
-    await_send_tx_count(&state, 1).await;
-
-    // The maker key recovers through its own retry, a second later
-    let epoch = await_keys_ready(&client, first_epoch).await;
-    let mut reads = state.next_nonce_queries.lock().await[queries..].to_vec();
-    reads.sort_unstable();
-    assert_eq!(
-        reads,
-        [TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX, MAKER_API_KEY_INDEX],
-        "one main read, and a failed maker read with its retry",
-    );
-    assert_eq!(
-        client.nonce_ready_connection_epoch.load(Ordering::Acquire),
-        epoch
-    );
-
-    let quote = make_quote("O-QUOTE", eth_perp_id(), OrderSide::Buy, "2350.00");
-    cache_order(&cache, quote.clone());
-    client.submit_order(submit_command(&quote)).unwrap();
-    await_send_tx_count(&state, 2).await;
-    assert_eq!(
-        frame_transactions(&state.send_txs().await[1]),
-        [(14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE)]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_unattributed_invalid_nonce_resyncs_both_keys() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, _cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-    let queries = state.next_nonce_queries.lock().await.len();
-
-    state.push_frame(&json!({"type":"error","code":21104,"message":"invalid nonce"}));
-    wait_until_async(
-        || async { state.next_nonce_queries.lock().await.len() >= queries + 2 },
-        Duration::from_secs(5),
-    )
-    .await;
-    assert_eq!(
-        state.next_nonce_queries.lock().await[queries..]
-            .iter()
-            .copied()
-            .collect::<AHashSet<_>>(),
-        AHashSet::from_iter([TEST_API_KEY_INDEX, MAKER_API_KEY_INDEX])
-    );
-    let epoch = client.ws_client.connection_epoch();
-    let maker = client.maker_key.clone().unwrap();
-    wait_until_async(
-        || {
-            let client = &client;
-            let maker = &maker;
-            async move {
-                client.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-                    && maker.nonce_ready_connection_epoch.load(Ordering::Acquire) == epoch
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-    client.disconnect().await.unwrap();
-}
-
-// A same-key order after a released pack takes its own nonce; the two requests may leave in
-// either order, since the order signs in its handler and the pack in its task
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_same_key_order_after_a_released_pack_takes_its_own_nonce() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, _rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511501");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(std::slice::from_ref(&new), "P-ORDER", 2))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-ORDER")))
-        .unwrap();
-
-    let next = make_quote("O-NEXT", eth_perp_id(), OrderSide::Buy, "2302.00");
-    cache_order(&cache, next.clone());
-    client.submit_order(submit_command(&next)).unwrap();
-    await_send_tx_count(&state, 2).await;
-
-    let signed = signed_transactions(&state).await;
-    let pack = signed
-        .iter()
-        .find(|transactions| transactions.len() == 2)
-        .expect("the pack is one request");
-    assert_eq!(
-        pack.iter()
-            .map(|(kind, key, _)| (*kind, *key))
-            .collect::<Vec<_>>(),
-        [(15, MAKER_API_KEY_INDEX), (14, MAKER_API_KEY_INDEX)]
-    );
-    assert_eq!(pack[1].2, pack[0].2 + 1);
-    let mut nonces: Vec<_> = signed.concat().iter().map(|(_, _, nonce)| *nonce).collect();
-    nonces.sort_unstable();
-    assert_eq!(
-        nonces,
-        [MAKER_NEXT_NONCE, MAKER_NEXT_NONCE + 1, MAKER_NEXT_NONCE + 2]
-    );
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_duplicate_cancel_in_a_pack_is_denied() {
-    let (addr, state) = start_maker_server().await;
-    let (mut client, mut rx, cache) = build_client_with(build_maker_config(addr));
-    client.connect().await.expect("connect");
-
-    let (old, old_venue) = cache_working_quote(&cache, "O-OLD", eth_perp_id(), "281476929511601");
-    let new = make_quote("O-NEW", eth_perp_id(), OrderSide::Buy, "2301.00");
-    cache_order(&cache, new.clone());
-    client
-        .submit_order_list(pack_list_command(
-            std::slice::from_ref(&new),
-            "P-DUPLICATE",
-            2,
-        ))
-        .unwrap();
-    disarm_pack_deadline(&client);
-    client
-        .cancel_order(cancel_command_for(&old, old_venue, Some("P-DUPLICATE")))
-        .unwrap();
-    let duplicate = cancel_command_for(&old, old_venue, Some("P-DUPLICATE"));
-    let duplicate_id = duplicate.command_id;
-    client.cancel_order(duplicate).unwrap();
-
-    assert!(
-        next_event_matching(&mut rx, Duration::from_secs(2), |event| matches!(
-            event,
-            ExecutionEvent::Order(OrderEventAny::CancelDenied(denied))
-                if denied.causation_id == Some(duplicate_id)
-                    && denied.reason.contains("Duplicate cancel target in pack")
-        ))
-        .await
-        .is_some()
-    );
-    await_send_tx_count(&state, 1).await;
-    assert_eq!(
-        signed_transactions(&state).await,
-        [vec![
-            (15, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE),
-            (14, MAKER_API_KEY_INDEX, MAKER_NEXT_NONCE + 1),
-        ]]
-    );
-    client.disconnect().await.unwrap();
-}
-
-fn account_order_frame(entry: &Value) -> Value {
-    json!({
+    let voi_2 = VenueOrderId::from("95002");
+    let mut open_2 = http_order_fixture("95002", &cloid_2_idx.to_string(), "open", "0.0000");
+    open_2["market_index"] = json!(17_815);
+    open_2["market_kind"] = json!("bo");
+    open_2["is_ask"] = json!(false);
+    open_2["price"] = json!("0.60");
+    open_2["initial_base_amount"] = json!("60.0000");
+    open_2["remaining_base_amount"] = json!("60.0000");
+    open_2["order_version"] = json!(1);
+    state.push_frame(&json!({
         "type": "update/account_all_orders",
         "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
-        "orders": {"0": [entry]},
-    })
-}
-
-fn canceled_entry(open: &Value) -> Value {
-    let mut entry = open.clone();
-    entry["status"] = json!("canceled");
-    entry["remaining_base_amount"] = json!("0.0000");
-    entry["updated_at"] = json!(open["updated_at"].as_i64().unwrap() + 20);
-    entry
-}
-
-fn account_fill_frame(open: &Value, trade_id: i64, size: &str) -> Value {
-    json!({
-        "type": "update/account_all_trades",
-        "channel": format!("account_all_trades:{TEST_ACCOUNT_INDEX}"),
-        "trades": {"0": [{
-            "trade_id": trade_id,
-            "trade_id_str": trade_id.to_string(),
-            "tx_hash": "000000128b1ee814",
-            "type": "trade",
-            "market_id": 0,
-            "size": size,
-            "price": "2361.31",
-            "usd_amount": "11.806550",
-            "ask_id": 562_947_905_631_053_i64,
-            "bid_id": open["order_id"].as_str().unwrap().parse::<i64>().unwrap(),
-            "ask_client_id": 0,
-            "bid_client_id": open["client_order_index"],
-            "ask_account_id": 91_249,
-            "bid_account_id": TEST_ACCOUNT_INDEX as i64,
-            "is_maker_ask": false,
-            "block_height": 227_535_535,
-            "timestamp": 1_777_941_384_181_i64,
-            "taker_fee": 196,
-            "maker_fee": 28,
-            "transaction_time": 1_777_941_384_181_586_i64,
-        }]},
-    })
-}
-
-async fn submit_and_open(
-    client: &LighterExecutionClient,
-    cache: &Rc<RefCell<Cache>>,
-    state: &TestServerState,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    name: &str,
-    order_id: &str,
-) -> Value {
-    let order = make_limit_order(
-        name,
-        OrderSide::Buy,
-        Quantity::from("0.0050"),
-        Price::from("2361.31"),
-        TimeInForce::Gtc,
-        false,
-        false,
-    );
-    cache_order(cache, order.clone());
-    let sent = state.send_txs().await.len();
-    client.submit_order(submit_command(&order)).unwrap();
-    await_send_tx_count(state, sent + 1).await;
-    let info = send_tx_info(&state.send_txs().await[sent]);
-    let index = info["ClientOrderIndex"].as_i64().unwrap();
+        "orders": { "17815": [open_2] },
+    }));
     assert!(matches!(
-        next_order_event(rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Submitted(_)),
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(e))
+            if e.client_order_id == cloid_2 && e.venue_order_id == voi_2,
     ));
-    account_all_orders_open_entry(
-        index,
-        order_id,
-        &index.to_string(),
-        info["Nonce"].as_i64().unwrap(),
-    )
-}
 
-async fn next_account_event(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    timeout: Duration,
-) -> Option<ExecutionEvent> {
-    next_event_matching(rx, timeout, |event| {
+    // 3. Missed WS closure on order_1: generate_order_status_reports recovers canceled order_1, freeing 25 USDC.
+    let mut canceled_1 = open_1;
+    canceled_1["status"] = json!("canceled");
+    canceled_1["remaining_base_amount"] = json!("0.0000");
+    canceled_1["order_version"] = json!(3);
+    *state.active_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "orders": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[canceled_1], None));
+
+    let reports = generate_order_status_reports(
+        &client,
+        &GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 30) as u64),
+            false,
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.venue_order_id == voi_1 && r.order_status == OrderStatus::Canceled),
+    );
+
+    // With order_1's 25 USDC released (only order_2's 36 USDC remains), Buy 40 @ 0.60 (24 USDC; total 60 <= 65) succeeds.
+    let order_3 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-3"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("40.0000"))
+        .price(Price::from("0.60"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_3 = order_3.client_order_id();
+    let init_3 = order_3.init_event().clone();
+    cache_order(&cache, order_3);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_3,
+            init_3,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 40) as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == cloid_3,
+    ));
+    await_send_tx_count(&state, 3).await;
+
+    // 4. Missed WS closure on order_2: single-order generate_order_status_report recovers canceled
+    // order_2, freeing 36 USDC so a 40 USDC order_4 (24 + 40 = 64 <= 65) succeeds.
+    let mut canceled_2 =
+        http_order_fixture("95002", &cloid_2_idx.to_string(), "canceled", "0.0000");
+    canceled_2["market_index"] = json!(17_815);
+    canceled_2["market_kind"] = json!("bo");
+    canceled_2["is_ask"] = json!(false);
+    canceled_2["price"] = json!("0.60");
+    canceled_2["initial_base_amount"] = json!("60.0000");
+    canceled_2["remaining_base_amount"] = json!("0.0000");
+    canceled_2["order_version"] = json!(2);
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[canceled_2], None));
+
+    let single_report = client
+        .generate_order_status_report(&GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 45) as u64),
+            Some(bo_id),
+            Some(cloid_2),
+            Some(voi_2),
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+        .expect("expected single OrderStatusReport for canceled order_2");
+    assert_eq!(single_report.order_status, OrderStatus::Canceled);
+
+    let order_4 = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-4"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.40"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_4 = order_4.client_order_id();
+    let init_4 = order_4.init_event().clone();
+    cache_order(&cache, order_4);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_4,
+            init_4,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 50) as u64),
+            None,
+        ))
+        .unwrap();
+    let order_4_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&order_4_ev, Some(OrderEventAny::Submitted(e)) if e.client_order_id == cloid_4),
+        "expected order_4 Submitted after single-order REST collateral release, was {order_4_ev:?}",
+    );
+    await_send_tx_count(&state, 4).await;
+
+    // 5. Historical inactive REST row reusing order_3's client_order_index on the same market must
+    // NOT release unbound local order_3's reserve or mark its local key terminal; a subsequent
+    // bulk active-order sweep still matches unbound local order_3 without double-counting.
+    let cloid_3_idx = send_tx_info(&state.send_txs().await[2])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    let mut old_inactive_3 =
+        http_order_fixture("888888", &cloid_3_idx.to_string(), "canceled", "0.0000");
+    old_inactive_3["market_index"] = json!(17_815);
+    old_inactive_3["market_kind"] = json!("bo");
+    old_inactive_3["is_ask"] = json!(false);
+    old_inactive_3["price"] = json!("0.60");
+    old_inactive_3["initial_base_amount"] = json!("40.0000");
+    old_inactive_3["remaining_base_amount"] = json!("0.0000");
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[old_inactive_3], None));
+    let _ = generate_order_status_reports(
+        &client,
+        &GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 53) as u64),
+            false,
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // A targeted single-order REST query supplying unbound cloid_3 alongside the old terminal
+    // venue_order_id (888888) with the same client_order_index must also leave order_3 reserved.
+    let _ = client
+        .generate_order_status_report(&GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 53) as u64),
+            Some(bo_id),
+            Some(cloid_3),
+            Some(VenueOrderId::from("888888")),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Verify order_3 (24 USDC) + order_4 (40 USDC) = 64 USDC are still reserved (a 2 USDC buy is denied: 66 > 65).
+    let order_guard = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-INACTIVE-GUARD"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("20.0000"))
+        .price(Price::from("0.10"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_guard = order_guard.client_order_id();
+    let init_guard = order_guard.init_event().clone();
+    cache_order(&cache, order_guard);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_guard,
+            init_guard,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 54) as u64),
+            None,
+        ))
+        .unwrap();
+    let guard_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&guard_ev, Some(OrderEventAny::Denied(e)) if e.client_order_id == cloid_guard),
+        "historical inactive row with reused client_order_index must not release unbound order_3: {guard_ev:?}",
+    );
+
+    let mut active_3 = http_order_fixture("95003", &cloid_3_idx.to_string(), "open", "0.0000");
+    active_3["market_index"] = json!(17_815);
+    active_3["market_kind"] = json!("bo");
+    active_3["is_ask"] = json!(false);
+    active_3["price"] = json!("0.60");
+    active_3["initial_base_amount"] = json!("40.0000");
+    active_3["remaining_base_amount"] = json!("40.0000");
+    active_3["order_version"] = json!(1);
+    *state.active_orders_response.lock().await =
+        Some(json!({ "code": 200, "orders": [active_3.clone()] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[], None));
+
+    let _ = generate_order_status_reports(
+        &client,
+        &GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 55) as u64),
+            true,
+            Some(bo_id),
+            None,
+            None,
+            None,
+            None,
+        ),
+        true,
+    )
+    .await
+    .unwrap();
+    // order_3 (24 USDC) + order_4 (40 USDC) = 64 USDC (no duplicate External reserve for order_3),
+    // so querying external order 95999 (1 USDC -> total 65) + clear_external_orders leaves 1 USDC free
+    // for a 1 USDC order_5 (would be denied if order_3 double-reserved or if 95999 leaked as Local).
+    let mut external_order = http_order_fixture("95999", "777777", "open", "0.0000");
+    external_order["market_index"] = json!(17_815);
+    external_order["market_kind"] = json!("bo");
+    external_order["is_ask"] = json!(false);
+    external_order["price"] = json!("0.10");
+    external_order["initial_base_amount"] = json!("10.0000");
+    external_order["remaining_base_amount"] = json!("10.0000");
+    *state.active_orders_response.lock().await =
+        Some(json!({ "code": 200, "orders": [external_order.clone()] }));
+    let _ = client
+        .generate_order_status_report(&GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 60) as u64),
+            Some(bo_id),
+            None,
+            Some(VenueOrderId::from("95999")),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // While external 95999 (1 USDC) is held (total 65), a 1 USDC buy is denied (66 > 65).
+    let order_5_denied = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-5-DENY"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.10"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_5_deny = order_5_denied.client_order_id();
+    let init_5_deny = order_5_denied.init_event().clone();
+    cache_order(&cache, order_5_denied);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_5_deny,
+            init_5_deny,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 62) as u64),
+            None,
+        ))
+        .unwrap();
+    let deny_5_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&deny_5_ev, Some(OrderEventAny::Denied(e)) if e.client_order_id == cloid_5_deny),
+        "expected external 95999 reserve to block 1 USDC order, was {deny_5_ev:?}",
+    );
+
+    // Canceling external order 95999 via WS drops its 1 USDC reserve and admits a 1 USDC buy
+    // (64 + 1 = 65 <= 65, proving unbound order_3 did not double-reserve).
+    let mut external_canceled = external_order;
+    external_canceled["status"] = json!("canceled");
+    external_canceled["remaining_base_amount"] = json!("0.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [external_canceled] }
+    }));
+    next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
         matches!(
-            event,
-            ExecutionEvent::Order(_)
-                | ExecutionEvent::Report(ExecutionReport::Fill(_) | ExecutionReport::Order(_))
+            ev,
+            ExecutionEvent::Report(ExecutionReport::Order(r))
+                if r.venue_order_id == VenueOrderId::from("95999")
+                    && r.order_status == OrderStatus::Canceled
         )
     })
     .await
+    .expect("expected canceled OrderStatusReport for external 95999");
+
+    // Flush a follow-up WS balance frame so sync_binary_option_order_collateral finishes
+    // releasing external order 95999 before submitting the 1 USDC buy
+    push_usdc_balance(&state, &mut rx, "65.000000").await;
+
+    let order_5_ok = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-REST-COLL-5-OK"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("10.0000"))
+        .price(Price::from("0.10"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let cloid_5_ok = order_5_ok.client_order_id();
+    let init_5_ok = order_5_ok.init_event().clone();
+    cache_order(&cache, order_5_ok);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            cloid_5_ok,
+            init_5_ok,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 65) as u64),
+            None,
+        ))
+        .unwrap();
+    let ok_5_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&ok_5_ev, Some(OrderEventAny::Submitted(e)) if e.client_order_id == cloid_5_ok),
+        "expected 1 USDC order admitted after clear_external_orders, was {ok_5_ev:?}",
+    );
+    await_send_tx_count(&state, 5).await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_preserves_delayed_taker()
+ {
+    let (addr, state) = start_server().await;
+    let events_fixture = load_json("http_binary_option_events.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+    let mut active_event = build_active_bo_event_pair(&events_fixture, now_ms);
+    active_event["metadata"]["ActiveDelay"] = json!("news");
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event.clone()],
+        }));
+        queue.push_back(json!({
+            "code": 200,
+            "next_cursor": 0,
+            "events": [active_event],
+        }));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.inactive_orders_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "orders": [],
+    }));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
+    client.connect().await.unwrap();
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+
+    let bo_id = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let inst = drain_published_instruments(&mut data_rx)
+        .remove(&bo_id)
+        .expect("binary option instrument published");
+    cache.borrow_mut().add_instrument(inst).unwrap();
+
+    // 1. Submit & confirm resting PostOnly Buy 100 @ 0.60 (60 USDC reserve).
+    let resting = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-PRUNE-REST-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.60"))
+        .post_only(true)
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let resting_id = resting.client_order_id();
+    let resting_init = resting.init_event().clone();
+    cache_order(&cache, resting);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            resting_id,
+            resting_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis(now_ms as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == resting_id,
+    ));
+    await_send_tx_count(&state, 1).await;
+    let resting_idx = send_tx_info(&state.send_txs().await[0])["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+
+    let mut open_resting = http_order_fixture("96001", &resting_idx.to_string(), "open", "0.0000");
+    open_resting["market_index"] = json!(17_815);
+    open_resting["market_kind"] = json!("bo");
+    open_resting["is_ask"] = json!(false);
+    open_resting["price"] = json!("0.60");
+    open_resting["initial_base_amount"] = json!("100.0000");
+    open_resting["remaining_base_amount"] = json!("100.0000");
+    state.push_frame(&json!({
+        "type": "update/account_all_orders",
+        "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+        "orders": { "17815": [open_resting] },
+    }));
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Accepted(e)) if e.client_order_id == resting_id,
+    ));
+
+    // 2. Submit delayed IOC taker Buy 50 @ 0.60 (30 USDC reserve; total 90 <= 100).
+    // Advance mock nextNonce past both submissions so reconnect nonce refresh succeeds cleanly.
+    state
+        .next_nonce
+        .store(TEST_NEXT_NONCE + 2, Ordering::Release);
+    let taker = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-PRUNE-TAKER-1"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("50.0000"))
+        .price(Price::from("0.60"))
+        .time_in_force(TimeInForce::Ioc)
+        .build();
+    let taker_id = taker.client_order_id();
+    let taker_init = taker.init_event().clone();
+    cache_order(&cache, taker);
+
+    *state.next_send_tx_ack.lock().await = Some(json!({
+        "type": "jsonapi/sendtx",
+        "code": 200,
+        "predicted_execution_time_ms": now_ms + 30_000,
+    }));
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            taker_id,
+            taker_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 5) as u64),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next_order_event(&mut rx, Duration::from_secs(2)).await,
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == taker_id,
+    ));
+    await_send_tx_count(&state, 2).await;
+
+    // Push a follow-up WS balance frame so the delayed taker ACK is processed before disconnect
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+
+    // 3. Reconnect: subscribed/account_all_orders is empty (resting order 96001 expired while disconnected).
+    let subs_before = state.subscribes().await.len();
+    state.force_close_sockets();
+    await_subscribe_count(&state, subs_before * 2).await;
+
+    // Wait for the reconnect's initial empty user_stats/account_all_assets snapshot to land
+    // before pushing the restored 100 USDC balance so it cannot overwrite the test balance.
+    next_event_matching(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(ev, ExecutionEvent::Account(_))
+    })
+    .await
+    .expect("expected reconnect initial AccountState");
+
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+
+    // 4a. Buy 100 @ 0.75 (75 USDC) must be DENIED (30 USDC delayed taker reserve + 75 = 105 > 100).
+    let denied_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-PRUNE-DENY-75"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.75"))
+        .post_only(true)
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let denied_id = denied_order.client_order_id();
+    let denied_init = denied_order.init_event().clone();
+    cache_order(&cache, denied_order);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    let denied_ev = loop {
+        client
+            .submit_order(SubmitOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                bo_id,
+                denied_id,
+                denied_init.clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from_millis((now_ms + 50) as u64),
+                None,
+            ))
+            .unwrap();
+        let ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+        match &ev {
+            Some(OrderEventAny::Denied(e))
+                if e.client_order_id == denied_id
+                    && e.reason.as_str().contains("nonce refresh")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            _ => break ev,
+        }
+    };
+
+    assert!(
+        matches!(&denied_ev, Some(OrderEventAny::Denied(e)) if e.client_order_id == denied_id
+            && e.reason.as_str().contains("insufficient Lighter USDC collateral")),
+        "delayed taker reserve (30 USDC) must block 75 USDC order, was {denied_ev:?}",
+    );
+
+    // 4b. Buy 100 @ 0.70 (70 USDC) must be ADMITTED (30 USDC delayed taker + 70 = 100 <= 100;
+    // proves the expired 60 USDC resting reserve WAS pruned by subscribed/account_all_orders).
+    let admitted_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(bo_id)
+        .client_order_id(ClientOrderId::from("BO-PRUNE-ADMIT-70"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100.0000"))
+        .price(Price::from("0.70"))
+        .post_only(true)
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let admitted_id = admitted_order.client_order_id();
+    let admitted_init = admitted_order.init_event().clone();
+    cache_order(&cache, admitted_order);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            bo_id,
+            admitted_id,
+            admitted_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 60) as u64),
+            None,
+        ))
+        .unwrap();
+    let admitted_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&admitted_ev, Some(OrderEventAny::Submitted(e)) if e.client_order_id == admitted_id),
+        "pruned expired resting reserve must admit 70 USDC order, was {admitted_ev:?}",
+    );
+    await_send_tx_count(&state, 3).await;
+
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_first_account_copy_of_an_update_wins(#[values(false, true)] copy_ahead: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_binary_option_unbounded_startup_active_flat_and_late_discovery_withheld() {
     let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
+    let events_fixture = load_json("http_binary_option_events.json");
+    let trades_fixture = load_json("http_binary_option_trades.json");
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    // Active BO market 17815 discovered during connect; settled BO market 4332 only appears later
+    // during mass status trade pagination (simulating page-6+ late discovery not yet in node cache).
+    let mut active_event = events_fixture["events"][1].clone();
+    active_event["end_at"] = json!(now_ms + 3_600_000);
+    active_event["order_books"][0]["status"] = json!("active");
+    active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 3_600_000);
+
+    let mut late_active_event = events_fixture["events"][0].clone();
+    late_active_event["end_at"] = json!(now_ms + 3_600_000);
+    late_active_event["order_books"][0]["status"] = json!("active");
+    late_active_event["order_books"][0]["end_timestamp"] = json!(now_ms + 3_600_000);
+    late_active_event["order_books"][1]["status"] = json!("active");
+    late_active_event["order_books"][1]["end_timestamp"] = json!(now_ms + 3_600_000);
+
+    {
+        let mut queue = state.events_responses.lock().await;
+        // 1. Bootstrap discovery (active=true)
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [active_event]}));
+        // 2. Late recovery during mass status for market 4332
+        queue.push_back(json!({"code": 200, "next_cursor": 0, "events": [late_active_event]}));
+    }
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [],
+    }));
+    *state.active_orders_response.lock().await = Some(json!({ "code": 200, "orders": [] }));
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[], None));
+
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx, mut data_rx, cache) = build_client_with_data_rx(config);
     client.connect().await.unwrap();
-    await_connection_count(&state, 2).await;
-    await_subscribe_count(&state, 8).await;
-    assert_eq!(state.channels_of(1).await.len(), 6);
-    assert_eq!(
-        state.channels_of(2).await,
-        ["account_all_orders", "account_all_trades"]
-    );
-    let (fast, slow) = if copy_ahead { (2, 1) } else { (1, 2) };
+    let mut published = drain_published_instruments(&mut data_rx);
 
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-COPY-1",
-        "281476929510601",
-    )
-    .await;
-    let canceled = canceled_entry(&open);
-    state.push_frame_to(fast, &account_order_frame(&open));
+    let active_bo = InstrumentId::from("ETH-UPDOWN-15M-1797489900-17815-BO.LIGHTER");
+    let late_bo = InstrumentId::from("EXAMPLE-B-4332-BO.LIGHTER");
+    let active_bo_inst = published
+        .remove(&active_bo)
+        .expect("active BO instrument published");
+    assert!(!published.contains_key(&late_bo));
+    cache.borrow_mut().add_instrument(active_bo_inst).unwrap();
+
+    // Push authoritative empty bo_positions snapshot so active_bo is authoritatively Flat.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(active_bo), true).await;
+
+    // Retained history has ONLY a closing sell for active_bo (opening buy omitted), plus a fill
+    // on late-discovered BO 4332 whose definition is not yet in core.cache().
+    let recent_ms = now_ms - 60_000;
+    let mut closing_sell = trades_fixture["trades"][0].clone();
+    closing_sell["trade_id"] = json!(920_001);
+    closing_sell["trade_id_str"] = json!("920001");
+    closing_sell["market_id"] = json!(17_815);
+    closing_sell["market_symbol"] = json!("ETH-UPDOWN-15M-1797489900");
+    closing_sell["market_kind"] = json!("bo");
+    closing_sell["size"] = json!("10.0000");
+    closing_sell["price"] = json!("0.65");
+    closing_sell["ask_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    closing_sell["bid_account_id"] = json!(999_999);
+    closing_sell["ask_id"] = json!(92_001);
+    closing_sell["ask_id_str"] = json!("92001");
+    closing_sell["timestamp"] = json!(recent_ms);
+    closing_sell["transaction_time"] = json!((recent_ms) * 1_000);
+
+    let mut late_trade = trades_fixture["trades"][0].clone();
+    late_trade["trade_id"] = json!(920_002);
+    late_trade["trade_id_str"] = json!("920002");
+    late_trade["market_id"] = json!(4332);
+    late_trade["market_symbol"] = json!("EXAMPLE-B");
+    late_trade["market_kind"] = json!("bo");
+    late_trade["size"] = json!("5.000");
+    late_trade["price"] = json!("0.425");
+    late_trade["bid_account_id"] = json!(TEST_ACCOUNT_INDEX as i64);
+    late_trade["ask_account_id"] = json!(999_999);
+    late_trade["bid_id"] = json!(92_002);
+    late_trade["bid_id_str"] = json!("92002");
+    late_trade["timestamp"] = json!(recent_ms);
+    late_trade["transaction_time"] = json!((recent_ms) * 1_000);
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [closing_sell.clone(), late_trade],
+    }));
+
+    // 1. Unbounded startup carries an explicit Flat for active_bo (preventing closing_sell from
+    // reopening a phantom short), while withholding late-discovered 4332 and marking incomplete.
+    let mass_with_late = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("expected unbounded mass status");
+
+    assert!(!mass_with_late.reports_complete());
+    assert!(drain_published_instruments(&mut data_rx).contains_key(&late_bo));
+
+    let fill_instruments: AHashSet<InstrumentId> = mass_with_late
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|f| f.instrument_id)
+        .collect();
+    assert_eq!(fill_instruments, AHashSet::from([active_bo]));
+
+    let position_reports = mass_with_late.position_reports();
+    let active_pos = position_reports
+        .get(&active_bo)
+        .expect("unbounded startup must include explicit Flat for covered active BO");
+    assert_eq!(active_pos.len(), 1);
+    assert_eq!(active_pos[0].position_side, PositionSide::Flat);
+    assert!(active_pos[0].quantity.is_zero());
+    assert!(position_reports.get(&late_bo).is_none());
+
+    // 2. When BO snapshot coverage is invalidated (uncovered), unbounded startup withholds
+    // active_bo's unmatched closing sell and marks incomplete so fresh cache stays safe.
+    state.push_frame(&json!({
+        "type": "update/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {"17815": {"market_id": 17_815, "sign": 0, "size": "1"}},
+        "shares": [],
+    }));
+    await_bo_position_coverage(&client, Some(active_bo), false).await;
+
+    *state.trades_response.lock().await = Some(json!({
+        "code": 200,
+        "next_cursor": "",
+        "trades": [closing_sell],
+    }));
+
+    let mass_uncovered = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("expected unbounded mass status with uncovered BO");
+    assert!(!mass_uncovered.reports_complete());
+    assert!(mass_uncovered.fill_reports().is_empty());
+    assert!(mass_uncovered.position_reports().get(&active_bo).is_none());
+
+    // Bounded startup on an uncovered active BO must also keep partially-filled expired tracked
+    // orders inside mass_status rather than publishing OrderWithFills directly.
+    push_usdc_balance(&state, &mut rx, "100.000000").await;
+    let uncovered_order_obj = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(active_bo)
+        .client_order_id(ClientOrderId::from("BO-UNCOVERED-BUNDLE-GUARD"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("15.0000"))
+        .price(Price::from("0.65"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let uncovered_cloid = uncovered_order_obj.client_order_id();
+    let uncovered_init = uncovered_order_obj.init_event().clone();
+    cache_order(&cache, uncovered_order_obj);
+    client
+        .submit_order(SubmitOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            active_bo,
+            uncovered_cloid,
+            uncovered_init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from_millis((now_ms + 5) as u64),
+            None,
+        ))
+        .unwrap();
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
+        Some(OrderEventAny::Submitted(e)) if e.client_order_id == uncovered_cloid,
     ));
-    state.push_frame_to(fast, &account_order_frame(&canceled));
+    await_send_tx_count(&state, 1).await;
+    let uncovered_tx_info = send_tx_info(&state.send_txs().await[0]);
+    let uncovered_idx = uncovered_tx_info["ClientOrderIndex"].as_i64().unwrap();
+    let uncovered_nonce = uncovered_tx_info["Nonce"].as_i64().unwrap();
+    let mut open_uncovered =
+        http_order_fixture("92001", &uncovered_idx.to_string(), "open", "0.0000");
+    open_uncovered["nonce"] = json!(uncovered_nonce);
+    open_uncovered["market_index"] = json!(17_815);
+    open_uncovered["market_kind"] = json!("bo");
+    open_uncovered["is_ask"] = json!(true);
+    open_uncovered["side"] = json!("sell");
+    open_uncovered["price"] = json!("0.65");
+    open_uncovered["initial_base_amount"] = json!("15.0000");
+    open_uncovered["remaining_base_amount"] = json!("15.0000");
+    state.push_frame(&json!({
+        "channel": format!("account_all_orders:{}", TEST_ACCOUNT_INDEX),
+        "type": "update/account_all_orders",
+        "orders": { "17815": [open_uncovered] },
+    }));
     assert!(matches!(
         next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Canceled(_)),
+        Some(OrderEventAny::Accepted(e))
+            if e.client_order_id == uncovered_cloid && e.venue_order_id == VenueOrderId::from("92001"),
     ));
-    // The other connection is still telling that the order is open
-    state.push_frame_to(slow, &account_order_frame(&open));
-    state.push_frame_to(slow, &account_order_frame(&canceled));
+    let mut uncovered_order = http_order_fixture(
+        "92001",
+        &uncovered_idx.to_string(),
+        "canceled-expired",
+        "10.0000",
+    );
+    uncovered_order["nonce"] = json!(uncovered_nonce);
+    uncovered_order["market_index"] = json!(17_815);
+    uncovered_order["market_kind"] = json!("bo");
+    uncovered_order["is_ask"] = json!(true);
+    uncovered_order["side"] = json!("sell");
+    uncovered_order["price"] = json!("0.65");
+    uncovered_order["initial_base_amount"] = json!("15.0000");
+    uncovered_order["remaining_base_amount"] = json!("0.0000");
+    uncovered_order["timestamp"] = json!(recent_ms - 5_000);
+    uncovered_order["created_at"] = json!(recent_ms - 5_000);
+    uncovered_order["updated_at"] = json!(recent_ms - 5_000);
+    *state.inactive_orders_response.lock().await =
+        Some(http_orders_payload(&[uncovered_order], None));
+
+    while rx.try_recv().is_ok() {}
+
+    let mass_uncovered_bounded = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .expect("expected bounded mass status with uncovered active BO");
+    assert!(!mass_uncovered_bounded.reports_complete());
+    let uncovered_orders = mass_uncovered_bounded.order_reports();
+    let uncovered_report = uncovered_orders.get(&VenueOrderId::from("92001")).expect(
+        "uncovered active BO order must remain in mass_status instead of emitting OrderWithFills",
+    );
+    assert_eq!(uncovered_report.client_order_id, Some(uncovered_cloid));
+
+    let mut leaked_uncovered_bundles = Vec::new();
+
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ) {
+            leaked_uncovered_bundles.push(ev);
+        }
+    }
+
     assert!(
-        next_account_event(&mut rx, Duration::from_millis(500))
-            .await
-            .is_none()
+        leaked_uncovered_bundles.is_empty(),
+        "bounded startup must not publish OrderWithFills for uncovered active BO: {leaked_uncovered_bundles:?}",
     );
+    *state.inactive_orders_response.lock().await = Some(http_orders_payload(&[], None));
 
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-COPY-2",
-        "281476929510602",
-    )
-    .await;
-    state.push_frame_to(slow, &account_order_frame(&open));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-    let fill = account_fill_frame(&open, 19_209_006_951, "0.0020");
-    state.push_frame_to(fast, &fill);
-    assert!(
-        matches!(next_order_event(&mut rx, Duration::from_secs(2)).await,
-            Some(OrderEventAny::Filled(e)) if e.last_qty == Quantity::from("0.0020"))
-    );
-    state.push_frame_to(slow, &fill);
-    state.push_frame_to(fast, &account_order_frame(&open));
-    assert!(
-        next_account_event(&mut rx, Duration::from_millis(500))
-            .await
-            .is_none()
-    );
-
-    // Transactions never use the second connection
-    assert_eq!(*state.tx_connections.lock().await, [1, 1]);
-    client.disconnect().await.unwrap();
-    assert!(client.session_tasks_finished());
-    await_connection_count(&state, 0).await;
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_connection_candidates_leave_one_transaction_socket() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        ws_connection_candidates: NonZeroUsize::new(3).unwrap(),
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
-    client.connect().await.unwrap();
-
-    // Three were opened for the main socket and one for the connection that only listens
-    await_connection_count(&state, 2).await;
-    await_subscribe_count(&state, 8).await;
-    assert_eq!(state.connection_sequence.load(Ordering::Relaxed), 4);
-
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-CANDIDATE-1",
-        "281476929510601",
-    )
-    .await;
-    let main = state.tx_connections.lock().await[0];
-    assert_eq!(state.channels_of(main).await.len(), 6);
-    state.push_frame_to(main, &account_order_frame(&open));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-
-    client.disconnect().await.unwrap();
-    await_connection_count(&state, 0).await;
-}
-
-fn account_position_frame(size: &str, transaction_time: i64) -> Value {
-    let mut frame = load_json("ws_account_all_positions_transaction_time.json");
-    frame["channel"] = json!(format!("account_all_positions:{TEST_ACCOUNT_INDEX}"));
-    frame["positions"]["0"]["position"] = json!(size);
-    frame["transaction_time"] = json!(transaction_time);
-    frame
-}
-
-/// When the trade of `account_fill_frame` was executed, in microseconds.
-const FILLED: i64 = 1_777_941_384_181_586;
-
-/// A client with a second account connection, and an order of its own that rests.
-async fn connect_twice_and_rest(
-    name: &str,
-    order_id: &str,
-) -> (
-    LighterExecutionClient,
-    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    Arc<TestServerState>,
-    Value,
-) {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
-    client.connect().await.unwrap();
-    await_subscribe_count(&state, 8).await;
-    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 9));
-    let open = submit_and_open(&client, &cache, &state, &mut rx, name, order_id).await;
-    state.push_frame_to(1, &account_order_frame(&open));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-    await_position_coverage(&client, true).await;
-    (client, rx, state, open)
-}
-
-async fn await_position_coverage(client: &LighterExecutionClient, expected: bool) {
+    // 3. If active_bo has a cached open position snapshot and transitions to Settled via
+    // market_stats BEFORE any account settlement receipt arrives, unbounded startup must
+    // invalidate the stale open position and withhold its fills.
+    state.push_frame(&json!({
+        "type": "subscribed/account_all_positions",
+        "channel": format!("account_all_positions:{TEST_ACCOUNT_INDEX}"),
+        "positions": {},
+        "bo_positions": {
+            "17815": {
+                "market_id": 17_815,
+                "sign": 1,
+                "size": "10.0000",
+                "entry_quote": "6.500000",
+                "avg_entry_price": "0.65"
+            }
+        },
+        "shares": [],
+    }));
     wait_until_async(
         || async {
-            let (_, skipped) = client.dispatch.snapshot_positions_with_coverage();
-            skipped.expect("a position snapshot").is_empty() == expected
+            client
+                .generate_position_status_reports(&GeneratePositionStatusReports::new(
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    Some(active_bo),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .await
+                .is_ok_and(|reports| reports.iter().any(|r| r.instrument_id == active_bo))
         },
         Duration::from_secs(2),
     )
     .await;
-}
 
-async fn assert_filled(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
-    assert!(matches!(
-        next_order_event(rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Filled(_)),
-    ));
-}
+    state.push_frame(&json!({
+        "type": "update/bo_market_stats",
+        "channel": "bo_market_stats:all",
+        "timestamp": now_ms as u64,
+        "bo_market_stats": {
+            "17815": {
+                "symbol": "ETH-UPDOWN-15M-1797489900",
+                "market_id": 17_815,
+                "mid_price": "1.00",
+                "best_ask_price": "1.00",
+                "best_bid_price": "1.00",
+                "last_trade_price": "0.65",
+                "daily_base_token_volume": 10.0,
+                "daily_quote_token_volume": 6.5,
+                "daily_price_low": 0.5,
+                "daily_price_high": 1.0,
+                "daily_price_change": 0.35,
+                "lifetime_quote_token_volume": 6.5,
+                "lifetime_base_token_volume": 10.0,
+                "open_interest": "0.0000",
+                "status": "settled",
+                "outcome": 2
+            }
+        }
+    }));
+    wait_until_async(
+        || async { !client.provides_bulk_position_coverage(active_bo) },
+        Duration::from_secs(2),
+    )
+    .await;
 
-/// Long enough for every frame pushed before to have been read.
-async fn assert_nothing_new(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    let mass_settled_no_receipt = client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .expect("expected unbounded mass status after Settled market_stats");
     assert!(
-        next_account_event(rx, Duration::from_millis(300))
-            .await
+        mass_settled_no_receipt
+            .position_reports()
+            .get(&active_bo)
             .is_none()
     );
-}
+    assert!(mass_settled_no_receipt.fill_reports().is_empty());
 
-/// Until its position includes a fill, a market has no position to compare the fills with. The
-/// main connection telling the fill as well does not change that, nor does a late repeat.
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_positions_wait_for_a_fill_of_the_second_account_connection() {
-    let (mut client, mut rx, state, open) =
-        connect_twice_and_rest("O-COPY-POSITION", "281476929510604").await;
-    let fill = account_fill_frame(&open, 19_209_006_952, "0.0020");
-    state.push_frame_to(2, &fill);
-    assert_filled(&mut rx).await;
-    await_position_coverage(&client, false).await;
-    state.push_frame_to(1, &fill);
-    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
-    assert_nothing_new(&mut rx).await;
-    await_position_coverage(&client, false).await;
-    let bulk = GeneratePositionStatusReports::new(
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(
-        client
-            .generate_position_status_reports(&bulk)
-            .await
-            .is_err()
-    );
-
-    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
-    await_position_coverage(&client, true).await;
-    state.push_frame_to(2, &fill);
-    assert_nothing_new(&mut rx).await;
-    await_position_coverage(&client, true).await;
-
-    // An older position that comes late replaces the newer one, and lacks the fill again
-    state.push_frame_to(1, &account_position_frame("1.0000", FILLED - 1));
-    await_position_coverage(&client, false).await;
-    state.push_frame_to(1, &account_position_frame("1.0020", FILLED + 1));
-    await_position_coverage(&client, true).await;
     client.disconnect().await.unwrap();
 }
 
-/// A block's time is that of its start. The venue's own example executes a trade 32 ms later, so
-/// a position from within those 32 ms must not pass for one that includes the trade.
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_positions_wait_out_a_fill_without_an_execution_time() {
-    let (mut client, mut rx, state, open) =
-        connect_twice_and_rest("O-COPY-UNTIMED", "281476929510606").await;
-    let mut fill = account_fill_frame(&open, 19_209_006_954, "0.0020");
-    let block_start = FILLED - 32_065;
-    fill["trades"]["0"][0]["timestamp"] = json!(block_start / 1_000);
-    fill["trades"]["0"][0]["transaction_time"] = json!(0);
-    state.push_frame_to(2, &fill);
-    assert_filled(&mut rx).await;
-    let told = jiff::Timestamp::now().as_microsecond();
-
-    for time in [block_start + 2_000, FILLED] {
-        state.push_frame_to(1, &account_position_frame("1.0000", time));
-    }
-    assert_nothing_new(&mut rx).await;
-    await_position_coverage(&client, false).await;
-    state.push_frame_to(1, &account_position_frame("1.0020", told + 1_000));
-    await_position_coverage(&client, true).await;
-    client.disconnect().await.unwrap();
-}
-
-/// A copy with times the dispatch refuses fills nothing and holds up no position.
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_refused_fill_does_not_hold_up_the_positions() {
-    let (mut client, mut rx, state, open) =
-        connect_twice_and_rest("O-COPY-REFUSED", "281476929510607").await;
-    let fill = account_fill_frame(&open, 19_209_006_955, "0.0020");
-    let mut refused = fill.clone();
-    refused["trades"]["0"][0]["transaction_time"] = json!(i64::MAX);
-    state.push_frame_to(2, &refused);
-    assert_nothing_new(&mut rx).await;
-    await_position_coverage(&client, true).await;
-    state.push_frame_to(1, &fill);
-    assert_filled(&mut rx).await;
-    await_position_coverage(&client, false).await;
-    state.push_frame_to(1, &account_position_frame("1.0020", FILLED));
-    await_position_coverage(&client, true).await;
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[case::second_connection_first(2, 1)]
-#[case::main_connection_first(1, 2)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_fill_that_fails_on_one_account_connection_is_taken_from_the_other(
-    #[case] fails: usize,
-    #[case] works: usize,
+fn build_client_with_rest_quota(
+    addr: SocketAddr,
+    refill: Duration,
+) -> (
+    LighterExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
 ) {
-    let (mut client, mut rx, state, open) =
-        connect_twice_and_rest("O-COPY-FAILS", "281476929510605").await;
-    let fill = account_fill_frame(&open, 19_209_006_953, "0.0020");
-    let mut malformed = fill.clone();
-    malformed["trades"]["0"][0]["timestamp"] = json!(-1);
-    state.push_frame_to(fails, &malformed);
-    assert_nothing_new(&mut rx).await;
-    state.push_frame_to(works, &fill);
-    assert_filled(&mut rx).await;
-    state.push_frame_to(fails, &fill);
-    assert_nothing_new(&mut rx).await;
-    client.disconnect().await.unwrap();
-}
+    let (mut client, rx, cache) = build_client(addr);
 
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_losing_the_second_account_connection_leaves_the_main_one_alone() {
-    let (addr, state) = start_server().await;
-    let (mut client, mut rx, cache) = build_client_with(LighterExecutionClientConfig {
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
-    client.connect().await.unwrap();
-    await_connection_count(&state, 2).await;
-    await_subscribe_count(&state, 8).await;
-    let epoch = client.ws_client.connection_epoch();
-    let queries = state.next_nonce_queries.lock().await.len();
-    let open = submit_and_open(
-        &client,
-        &cache,
-        &state,
-        &mut rx,
-        "O-COPY-LOST",
-        "281476929510603",
+    // Cover setup in the burst so throttling starts at the cancel probe
+    let quota = Quota::with_period(refill)
+        .unwrap()
+        .allow_burst(NonZeroU32::new(10).unwrap());
+    let raw = LighterRawHttpClient::new_with_quotas(
+        client.config.environment,
+        Some(client.config.http_url()),
+        client.config.http_timeout_secs,
+        None,
+        quota,
+        Some(Arc::clone(&client.tx_rate_limiter)),
     )
-    .await;
-
-    let gate = state.upgrade_gate.lock().await;
-    state.close_after_next_frame.store(true, Ordering::Release);
-    let copy = client.account_copy.clone().unwrap();
-    let token =
-        crate::signing::auth_token::build_auth_token_for(client.credential.as_ref().unwrap())
-            .unwrap();
-    copy.subscribe_account(
-        LighterWsChannel::AccountAllTrades(TEST_ACCOUNT_INDEX as i64),
-        token,
-    )
-    .await
     .unwrap();
-    wait_until_async(|| async { !copy.is_active() }, Duration::from_secs(5)).await;
-    state.push_frame_to(1, &account_order_frame(&open));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(2)).await,
-        Some(OrderEventAny::Accepted(_)),
-    ));
-    assert!(client.dispatch.account_streams_ready.all_ready());
-    // A rotation of the main connection's token does not wait for it
-    let subscribed = state.channels_of(1).await.len();
-    client.auth_refresh_notify.notify_one();
-    wait_until_async(
-        || async { state.channels_of(1).await.len() == subscribed + 6 },
-        Duration::from_secs(5),
-    )
-    .await;
-    drop(gate);
-
-    // It comes back by itself, with both channels and a fresh token, and is listened to again
-    wait_until_async(
-        || async {
-            let channels = state.channels_of(3).await;
-            channels.contains(&"account_all_orders".to_string())
-                && channels.contains(&"account_all_trades".to_string())
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-    state.push_frame_to(3, &account_order_frame(&canceled_entry(&open)));
-    assert!(matches!(
-        next_order_event(&mut rx, Duration::from_secs(5)).await,
-        Some(OrderEventAny::Canceled(_)),
-    ));
-    assert_eq!(client.ws_client.connection_epoch(), epoch);
-    assert_eq!(state.next_nonce_queries.lock().await.len(), queries);
-    client.disconnect().await.unwrap();
-    assert!(client.session_tasks_finished());
+    client.http_client =
+        LighterHttpClient::from_raw_with_registry(raw, Arc::clone(&client.registry));
+    (client, rx, cache)
 }
 
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_each_account_connection_rotates_its_own_auth_token() {
-    let (addr, state) = start_server().await;
-    let (mut client, _rx, _cache) = build_client_with(LighterExecutionClientConfig {
-        redundant_account_ws: true,
-        ..build_config(addr)
-    });
-    client.connect().await.unwrap();
-    await_subscribe_count(&state, 8).await;
-    client.auth_refresh_notify.notify_one();
-    await_subscribe_count(&state, 14).await;
-    assert_eq!(state.channels_of(1).await.len(), 12);
-    client.account_copy_refresh_notify.notify_one();
-    await_subscribe_count(&state, 16).await;
-    assert_eq!(state.channels_of(1).await.len(), 12);
-    assert_eq!(
-        state.channels_of(2).await,
-        [
-            "account_all_orders",
-            "account_all_trades",
-            "account_all_orders",
-            "account_all_trades"
-        ]
-    );
-    client.disconnect().await.unwrap();
+async fn take_acknowledged_order_probe(
+    client: &LighterExecutionClient,
+    state: &TestServerState,
+    sent: usize,
+) -> (PendingSendTx, AckedOrderProbeContext) {
+    // The mock withholds the wire ack so the test can drive the probe directly
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(frame) = state.send_txs.lock().await.get(sent - 1).cloned() {
+                break frame;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mock venue received sendTx");
+
+    let info = send_tx_info(&frame);
+    let hash = order_tx_hash(send_tx_type(&frame), &info, LIGHTER_TESTNET_CHAIN_ID);
+    let credential = client.credential.clone().unwrap();
+    let pending = handle_send_tx_ack_for_connection(
+        &client.dispatch,
+        Some(credential.account_index()),
+        client.ws_client.connection_epoch(),
+        200,
+        Some(&hash),
+    )
+    .expect("mock sendTx reached the venue");
+
+    let context = AckedOrderProbeContext {
+        http_client: client.http_client.clone(),
+        registry: Arc::clone(&client.registry),
+        credential,
+        dispatch: client.dispatch.clone(),
+        account_id: client.core.account_id,
+        clock: client.clock,
+        emitter: client.emitter.clone(),
+        connection_epoch: client.ws_client.connection_epoch_atomic(),
+        cancellation_token: client.cancellation_token.clone(),
+        pending_tasks: client.pending_tasks.spawner().unwrap(),
+    };
+
+    (pending, context)
 }

@@ -527,6 +527,22 @@ impl ExecutionClient for LiveExecutionClient {
             .await
     }
 
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "report generation uses a shared client handle during lifecycle-controlled calls"
+    )]
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client
+            .borrow()
+            .generate_startup_mass_status(lookback_mins, instrument_ids)
+            .await
+    }
+
     fn register_external_order(
         &self,
         client_order_id: ClientOrderId,
@@ -601,6 +617,18 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    impl LiveExecutionClient {
+        pub(crate) async fn wait_for_report_task_completion(&self) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !self.report_task.borrow().as_ref().unwrap().is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[derive(Clone, Default)]
     struct ReportExecutionClient {
@@ -1399,13 +1427,7 @@ mod tests {
             started = started => { started.unwrap(); },
         }
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let rejected = client
             .collect_report(ExecutionReportTask::new(async { Ok(61) }, Ok))
@@ -1444,13 +1466,7 @@ mod tests {
         }
         drop(collection);
         gate.release();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.report_task.borrow().as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        client.wait_for_report_task_completion().await;
 
         let mut reservation = Box::pin(client.reserve_report_task());
         std::future::poll_fn(|context| {

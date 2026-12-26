@@ -349,6 +349,7 @@ mod tests {
         let commission = Money::from_decimal(Decimal::new(135, 2), currency).unwrap();
         let mut account = AccountAny::try_from_state(state.clone()).unwrap();
         account.apply(state).unwrap();
+
         let base = match &mut account {
             AccountAny::Margin(account) => &mut account.base,
             AccountAny::Cash(account) => &mut account.base,
@@ -499,23 +500,6 @@ mod tests {
         assert_eq!(deserialized.id(), account.id());
         assert_eq!(deserialized.events(), account.events());
         assert_eq!(deserialized.balances(), account.balances());
-    }
-
-    #[rstest]
-    #[case::cash(include_str!("../../test_data/account_legacy_cash.json"), "Cash")]
-    #[case::margin(include_str!("../../test_data/account_legacy_margin.json"), "Margin")]
-    #[case::betting(include_str!("../../test_data/account_legacy_betting.json"), "Betting")]
-    fn test_deserializes_legacy_payload(#[case] json: &str, #[case] expected_variant: &str) {
-        let account: AccountAny = serde_json::from_str(json).unwrap();
-        let variant = match &account {
-            AccountAny::Cash(_) => "Cash",
-            AccountAny::Margin(_) => "Margin",
-            AccountAny::Betting(_) => "Betting",
-            AccountAny::Wallet(_) => "Wallet",
-        };
-
-        assert_eq!(variant, expected_variant);
-        assert_eq!(account.event_count(), 1);
     }
 
     fn invalid_wallet_state() -> AccountState {

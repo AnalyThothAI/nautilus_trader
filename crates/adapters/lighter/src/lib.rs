@@ -80,9 +80,7 @@ pub mod signing;
 pub mod websocket;
 
 pub(crate) mod book;
+pub(crate) mod collateral;
 
 #[cfg(feature = "python")]
 pub mod python;
-
-#[cfg(test)]
-mod tests;

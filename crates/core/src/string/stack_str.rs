@@ -108,6 +108,7 @@ impl StackStr {
     /// - `s` is empty or contains only whitespace.
     /// - `s` contains non-ASCII characters or interior NUL bytes.
     /// - `s` exceeds 36 characters.
+    #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "length is guarded by STACKSTR_CAPACITY check above (max 36, fits u8)"
@@ -182,6 +183,11 @@ impl StackStr {
     /// For untrusted input from C code, use [`from_c_ptr_checked`](Self::from_c_ptr_checked)
     /// to avoid panics crossing FFI boundaries.
     ///
+    /// # Panics
+    ///
+    /// Panics if the C string contains invalid UTF-8 or violates any of the
+    /// safety invariants listed below.
+    ///
     /// # Safety
     ///
     /// - `ptr` must be a valid, non-null pointer to a null-terminated C string.
@@ -190,11 +196,6 @@ impl StackStr {
     ///
     /// Violating these requirements causes a panic. If this function is called
     /// from C code, such a panic is undefined behavior.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the C string contains invalid UTF-8 or violates any of the
-    /// safety invariants listed above.
     #[must_use]
     pub unsafe fn from_c_ptr(ptr: *const c_char) -> Self {
         // SAFETY: Caller guarantees ptr is valid and null-terminated

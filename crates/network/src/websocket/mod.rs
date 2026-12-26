@@ -105,6 +105,6 @@ pub use config::{
 pub use consts::{AUTHENTICATION_TIMEOUT_SECS, TEXT_PING, TEXT_PONG};
 pub use subscription::{SubscriptionSnapshot, SubscriptionState, split_topic};
 pub use types::{
-    CloseHandler, EpochMessageHandler, EpochPingHandler, MessageHandler, MessageReader,
-    PingHandler, channel_epoch_message_handler, channel_message_handler,
+    CloseHandler, EpochMessageHandler, EpochPingHandler, HeaderProvider, MessageHandler,
+    MessageReader, PingHandler, channel_epoch_message_handler, channel_message_handler,
 };
