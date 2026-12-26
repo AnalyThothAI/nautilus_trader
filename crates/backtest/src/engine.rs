@@ -61,12 +61,14 @@ use nautilus_core::{
     string::formatting::Separable, time::nanos_since_unix_epoch,
 };
 use nautilus_data::client::DataClientAdapter;
-use nautilus_execution::models::fill::FillModelHandle;
+use nautilus_execution::models::{fill::FillModelHandle, latency::LatencyModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, DataBatch, DataRef, HasTsInit},
+    data::{Data, DataBatch, DataRef, HasTsInit, TradeTick},
     enums::{AccountType, AggregationSource, BarIntervalType, BookType, PriceType},
-    identifiers::{AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TraderId, Venue},
+    identifiers::{
+        AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TradeId, TraderId, Venue,
+    },
     instruments::{Instrument, InstrumentAny},
     position::Position,
 };
@@ -86,7 +88,7 @@ use crate::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     data_client::BacktestDataClient,
     data_iterator::BacktestDataIterator,
-    exchange::{SettlementScope, SimulatedExchange},
+    exchange::{SettlementScope, SimulatedExchange, TradeReplay},
     execution_client::BacktestExecutionClient,
     result::{
         BacktestResult, CanonicalBacktestResult, CanonicalBacktestState, CanonicalDiagnostic,
@@ -387,6 +389,59 @@ impl BacktestEngine {
                 "BacktestEngine::change_fill_model called for unknown venue {venue}, ignoring"
             );
         }
+    }
+
+    /// Changes the latency model for the specified venue.
+    ///
+    /// Commands already in flight keep the arrival time their previous model gave them.
+    pub fn change_latency_model(&mut self, venue: Venue, latency_model: LatencyModelHandle) {
+        if let Some(exchange) = self.venues.get_mut(&venue) {
+            exchange.borrow_mut().set_latency_model(latency_model);
+        } else {
+            log::warn!(
+                "BacktestEngine::change_latency_model called for unknown venue {venue}, ignoring"
+            );
+        }
+    }
+
+    /// Sets a per-run filter for public trades before simulated exchange processing.
+    ///
+    /// This preserves the original strategy data and receive order. A filter can identify
+    /// duplicate execution liquidity or supply an inclusive order submission cutoff on
+    /// the simulator clock. Reset removes the filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the venue is missing or is not a trade-only L2 venue.
+    pub fn set_trade_filter(
+        &mut self,
+        venue: Venue,
+        filter: impl FnMut(&TradeTick) -> anyhow::Result<TradeReplay> + 'static,
+    ) -> anyhow::Result<()> {
+        let Some(exchange) = self.venues.get(&venue) else {
+            anyhow::bail!("No venue for {venue}");
+        };
+        exchange.borrow_mut().set_trade_filter(Box::new(filter))
+    }
+
+    /// Sets the trade IDs whose prints do not consume book liquidity for the given instrument.
+    ///
+    /// See [`SimulatedExchange::set_unconsumed_trade_ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument's venue or matching engine has not been added.
+    pub fn set_unconsumed_trade_ids(
+        &mut self,
+        instrument_id: InstrumentId,
+        trade_ids: AHashSet<TradeId>,
+    ) -> anyhow::Result<()> {
+        let Some(exchange) = self.venues.get(&instrument_id.venue) else {
+            anyhow::bail!("No venue for {instrument_id}");
+        };
+        exchange
+            .borrow_mut()
+            .set_unconsumed_trade_ids(instrument_id, trade_ids)
     }
 
     /// Adds an instrument to the backtest engine for the specified venue.
@@ -5411,6 +5466,7 @@ mod tests {
         crypto_perpetual_ethusdt: CryptoPerpetual,
         #[case] use_message_queue: bool,
         #[values(false, true)] first_reduce_only: bool,
+        #[values(false, true)] preserve_limit_quantity: bool,
     ) {
         let instrument = crypto_perpetual_ethusdt;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
@@ -5421,6 +5477,7 @@ mod tests {
             .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("1_000_000 USDT")])
             .use_message_queue(use_message_queue)
+            .preserve_reduce_only_limit_quantity(preserve_limit_quantity)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .build()
             .unwrap();
@@ -5506,6 +5563,61 @@ mod tests {
                 assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
             }
         }
+
+        if preserve_limit_quantity {
+            for (id, side) in [
+                ("O-GROW-SHORT", OrderSide::Sell),
+                ("O-SHRINK-SHORT", OrderSide::Buy),
+            ] {
+                let adjust = OrderTestBuilder::new(OrderType::Market)
+                    .trader_id(engine.trader_id())
+                    .instrument_id(instrument.id())
+                    .client_order_id(ClientOrderId::from(id))
+                    .side(side)
+                    .quantity(Quantity::from("0.200"))
+                    .build();
+                engine
+                    .kernel
+                    .cache
+                    .borrow_mut()
+                    .add_order(adjust.clone(), None, Some(ClientId::from("BINANCE")), false)
+                    .unwrap();
+                send_execution_command(TradingCommand::SubmitOrder(SubmitOrder::new(
+                    adjust.trader_id(),
+                    Some(ClientId::from("BINANCE")),
+                    adjust.strategy_id(),
+                    adjust.instrument_id(),
+                    adjust.client_order_id(),
+                    adjust.init_event().clone(),
+                    adjust.exec_algorithm_id(),
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                )));
+                engine.drain_command_queues().unwrap();
+                exchange.borrow_mut().process(UnixNanos::default());
+                engine.drain_command_queues().unwrap();
+                let cache = engine.kernel.cache.borrow();
+                let position = cache
+                    .position_for_order(&opening.client_order_id())
+                    .unwrap();
+                let expected = if side == OrderSide::Sell {
+                    "0.700"
+                } else {
+                    "0.500"
+                };
+                assert_eq!(position.quantity, Quantity::from(expected));
+
+                for order in &closing {
+                    let cached = cache.order(&order.client_order_id()).unwrap();
+                    assert_eq!(cached.status(), OrderStatus::Accepted);
+                    assert_eq!(cached.quantity(), order.quantity());
+                    assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
+                }
+            }
+        }
         let modifies = closing
             .iter()
             .map(|order| {
@@ -5557,6 +5669,13 @@ mod tests {
                 Quantity::from("0.000"),
             ),
         );
+
+        if preserve_limit_quantity {
+            let second = cache.order(&closing[1].client_order_id()).unwrap();
+            assert_eq!(second.quantity(), Quantity::from("0.300"));
+            assert_eq!(second.status(), OrderStatus::Canceled);
+            assert_eq!(second.filled_qty(), Quantity::from("0.100"));
+        }
     }
 
     #[rstest]
@@ -7076,6 +7195,130 @@ mod tests {
         assert_ne!(best_ask_after, best_ask_before);
         assert_eq!(best_bid_after, Some(Price::from("2000.00")));
         assert_eq!(best_ask_after, Some(Price::from("2001.00")));
+    }
+
+    #[rstest]
+    fn test_trade_filter_is_opt_in_and_cleared_on_reset(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        use nautilus_execution::matching_engine::config::BookCrossFillPolicy;
+        use nautilus_model::enums::AggressorSide;
+
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        let venue = instrument.id().venue;
+        assert!(
+            engine
+                .set_trade_filter(venue, |_| Ok(TradeReplay::Duplicate))
+                .is_err()
+        );
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .book_cross_fill_policy(BookCrossFillPolicy::Never)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+        engine.add_instrument(&instrument).unwrap();
+        let trade = TradeTick::new(
+            instrument.id(),
+            Price::from("100.00"),
+            Quantity::from("0.100"),
+            AggressorSide::Sell,
+            TradeId::from("FILTER"),
+            10.into(),
+            20.into(),
+        );
+        let exchange = engine.venues.get(&venue).unwrap().clone();
+        engine
+            .set_trade_filter(venue, |_| anyhow::bail!("conflicting trade"))
+            .unwrap();
+        assert!(exchange.borrow_mut().process_trade_tick(&trade).is_err());
+        exchange.borrow_mut().reset().unwrap();
+        exchange.borrow_mut().process_trade_tick(&trade).unwrap();
+    }
+
+    #[rstest]
+    fn test_set_unconsumed_trade_ids_requires_matching_engine(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        let instrument_id = instrument.id();
+        let trade_ids = || AHashSet::from([TradeId::from("T-1")]);
+        assert!(
+            engine
+                .set_unconsumed_trade_ids(instrument_id, trade_ids())
+                .is_err()
+        );
+
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(instrument_id.venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+        assert!(
+            engine
+                .set_unconsumed_trade_ids(instrument_id, trade_ids())
+                .is_err()
+        );
+
+        engine.add_instrument(&instrument).unwrap();
+        engine
+            .set_unconsumed_trade_ids(instrument_id, trade_ids())
+            .unwrap();
+    }
+
+    #[rstest]
+    fn test_change_latency_model_delays_later_commands(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        let mut engine = engine_with_quoted_instrument(&instrument);
+        let venue = instrument.id().venue;
+        let exchange = Rc::clone(&engine.venues[&venue]);
+        let trader_id = engine.trader_id();
+        let submit = |id: &str| {
+            let order = OrderTestBuilder::new(OrderType::Market)
+                .trader_id(trader_id)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from(id))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .build();
+            TradingCommand::SubmitOrder(create_submit_order_command(&order))
+        };
+        let insert_latency = |nanos| {
+            LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::default(),
+                DurationNanos::new(nanos),
+                DurationNanos::default(),
+                DurationNanos::default(),
+            ))
+        };
+
+        engine.change_latency_model(Venue::from("UNKNOWN"), insert_latency(5));
+        exchange.borrow_mut().send(submit("O-1"));
+        assert_eq!(exchange.borrow().max_inflight_command_ts(), None);
+
+        engine.change_latency_model(venue, insert_latency(7));
+        exchange.borrow_mut().send(submit("O-2"));
+        assert_eq!(
+            exchange.borrow().max_inflight_command_ts(),
+            Some(UnixNanos::from(7))
+        );
+
+        engine.change_latency_model(venue, insert_latency(9));
+        exchange.borrow_mut().send(submit("O-3"));
+        assert_eq!(
+            exchange.borrow().max_inflight_command_ts(),
+            Some(UnixNanos::from(9))
+        );
     }
 
     #[rstest]

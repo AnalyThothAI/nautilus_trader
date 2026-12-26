@@ -36,6 +36,7 @@ use std::{
     rc::Rc,
 };
 
+use ahash::AHashSet; // dst-ok: membership lookup only
 use indexmap::{IndexMap, IndexSet};
 use jiff::SignedDuration;
 use nautilus_common::{
@@ -83,7 +84,7 @@ use ustr::Ustr;
 
 use self::{
     book::{ConsumptionJournal, L3Consumption, ReopenPrices, TouchObservation},
-    config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+    config::{BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
     orders::{MatchingOrders, OtoCommand},
@@ -148,12 +149,16 @@ pub struct OrderMatchingEngine {
     l3_consumption: L3Consumption,
     bid_touch: TouchObservation,
     ask_touch: TouchObservation,
+    unconsumed_trade_ids: AHashSet<TradeId>, // dst-ok: only queried by trade ID
     queue_pending: IndexMap<ClientOrderId, PriceRaw>,
     queue_ahead_orders: IndexMap<ClientOrderId, IndexMap<OrderId, QuantityRaw>>,
     queue_ahead_total: IndexMap<ClientOrderId, (PriceRaw, QuantityRaw)>,
     queue_snapshot_in_progress: bool,
     queue_ids_by_price: IndexMap<PriceRaw, IndexSet<ClientOrderId>>,
     queue_excess: IndexMap<ClientOrderId, QuantityRaw>,
+    /// When a book update first crossed each resting maker order still crossed, under
+    /// `BookCrossFillPolicy::Delayed`.
+    book_cross_since: IndexMap<ClientOrderId, UnixNanos>,
     queue_id_scratch: Vec<ClientOrderId>,
     queue_pending_scratch: Vec<(ClientOrderId, PriceRaw)>,
     queue_stale_scratch: Vec<ClientOrderId>,
@@ -252,12 +257,14 @@ impl OrderMatchingEngine {
             l3_consumption: L3Consumption::default(),
             bid_touch: TouchObservation::default(),
             ask_touch: TouchObservation::default(),
+            unconsumed_trade_ids: AHashSet::new(), // dst-ok: empty membership filter
             queue_pending: IndexMap::new(),
             queue_ahead_orders: IndexMap::new(),
             queue_ahead_total: IndexMap::new(),
             queue_snapshot_in_progress: false,
             queue_ids_by_price: IndexMap::new(),
             queue_excess: IndexMap::new(),
+            book_cross_since: IndexMap::new(),
             queue_id_scratch: Vec::new(),
             queue_pending_scratch: Vec::new(),
             queue_stale_scratch: Vec::new(),
@@ -325,6 +332,20 @@ impl OrderMatchingEngine {
         self.orders = orders;
     }
 
+    /// Sets the trade IDs whose prints do not consume book liquidity.
+    ///
+    /// A replay of an account's own history sees that account's taker prints in the public
+    /// trades. The simulated order standing for the same historical order would otherwise find
+    /// the liquidity it took already consumed. Such a print still updates the last price and
+    /// drives trade execution; a simulated fill of that liquidity consumes it as usual. The set
+    /// replaces any previous one and survives [`Self::reset`], like the config.
+    pub fn set_unconsumed_trade_ids(
+        &mut self,
+        trade_ids: AHashSet<TradeId>, // dst-ok: stores the membership filter supplied by the venue
+    ) {
+        self.unconsumed_trade_ids = trade_ids;
+    }
+
     fn dispatch_order_event(&self, event: OrderEventAny) {
         if let Some(handler) = &self.event_handler {
             handler(event);
@@ -366,6 +387,7 @@ impl OrderMatchingEngine {
         self.queue_snapshot_in_progress = false;
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
+        self.book_cross_since.clear();
         self.queue_id_scratch.clear();
         self.queue_pending_scratch.clear();
         self.queue_stale_scratch.clear();
@@ -539,6 +561,7 @@ impl OrderMatchingEngine {
         price_raw: PriceRaw,
         trade_size_raw: QuantityRaw,
         aggressor_side: AggressorSide,
+        submitted_by: Option<UnixNanos>,
     ) {
         if !self.config.queue_position {
             return;
@@ -583,17 +606,21 @@ impl OrderMatchingEngine {
                     &order
                 };
 
-                Some((order.order_side(), order.leaves_qty().raw()))
+                Some((
+                    order.order_side(),
+                    order.leaves_qty().raw(),
+                    submitted_by.is_some_and(|cutoff| submitted_after(order, cutoff)),
+                ))
             });
 
             drop(cache);
 
-            let Some((order_side, leaves_raw)) = order_info else {
+            let Some((order_side, leaves_raw, too_late)) = order_info else {
                 stale.push(client_order_id);
                 continue;
             };
 
-            if order_price_raw != price_raw || ahead_raw == 0 {
+            if too_late || order_price_raw != price_raw || ahead_raw == 0 {
                 continue;
             }
 
@@ -602,6 +629,9 @@ impl OrderMatchingEngine {
                 || (aggressor_side == AggressorSide::Sell && order_side == OrderSide::Buy);
 
             if should_decrement {
+                log::trace!(
+                    "Trade queue: order={client_order_id}, price_raw={price_raw}, ahead_raw={ahead_raw}, size_raw={trade_size_raw}"
+                );
                 entries.push((client_order_id, ahead_raw, leaves_raw));
             }
         }
@@ -1947,6 +1977,19 @@ impl OrderMatchingEngine {
     /// tick does not match resting limit orders or trigger stops that use other trigger
     /// types.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) {
+        self.process_trade_tick_with_cutoff(trade, None);
+    }
+
+    /// Processes a trade with an optional inclusive submission cutoff for trade-only L2 limits.
+    ///
+    /// The cutoff must use the order submission clock. It excludes a later order from
+    /// both queue advancement and fills without hiding the trade from earlier orders.
+    /// The recording's event timestamp alone need not be an execution timestamp.
+    pub fn process_trade_tick_with_cutoff(
+        &mut self,
+        trade: &TradeTick,
+        submitted_by: Option<UnixNanos>,
+    ) {
         log::debug!("Processing {trade}");
 
         if !self.accept_trade_tick(trade) {
@@ -1964,7 +2007,10 @@ impl OrderMatchingEngine {
         let (original_bid, original_ask) = self.update_trade_prices(trade);
         self.start_trade_iteration(trade.size);
 
-        if self.config.liquidity_consumption && self.book_type != BookType::L1_MBP {
+        if self.config.liquidity_consumption
+            && self.book_type != BookType::L1_MBP
+            && !self.unconsumed_trade_ids.contains(&trade.trade_id)
+        {
             self.seed_trade_consumption(
                 trade.price.raw(),
                 trade.size.raw(),
@@ -1973,9 +2019,24 @@ impl OrderMatchingEngine {
             );
         }
 
-        self.iterate(trade.ts_init, aggressor_side);
+        // A previous depth update may have crossed a resting limit that we deliberately
+        // left open. The transient matching references alone cannot identify a trade hit.
+        let mode = if self.trade_only_depth() {
+            OrderMatchMode::TradeOnly {
+                trade,
+                submitted_by,
+            }
+        } else {
+            OrderMatchMode::All
+        };
+        self.iterate_with_mode(trade.ts_init, aggressor_side, mode);
         self.finish_trade_iteration();
         self.restore_trade_prices(trade, original_bid, original_ask);
+    }
+
+    fn trade_only_depth(&self) -> bool {
+        self.book_type == BookType::L2_MBP
+            && self.config.book_cross_fill_policy == BookCrossFillPolicy::Never
     }
 
     fn process_non_executable_trade_tick(&mut self, trade: &TradeTick) {
@@ -3988,12 +4049,12 @@ impl OrderMatchingEngine {
         &mut self,
         timestamp_ns: UnixNanos,
         aggressor_side: AggressorSide,
-        match_mode: OrderMatchMode,
+        match_mode: OrderMatchMode<'_>,
     ) {
         // Any new work required on idle iterations must run before this return
         // or keep the full path active through `has_nothing_to_match`
         if self.has_nothing_to_match(timestamp_ns) {
-            self.process_trade_queue(aggressor_side);
+            self.process_trade_queue(aggressor_side, match_mode.submitted_by());
             self.sync_book_prices();
             return;
         }
@@ -4002,7 +4063,7 @@ impl OrderMatchingEngine {
         self.purge_applied_order_state();
 
         self.expire_gtd_orders(timestamp_ns);
-        self.process_trade_queue(aggressor_side);
+        self.process_trade_queue(aggressor_side, match_mode.submitted_by());
 
         // Only reset bid/ask from book when not processing trade execution
         // (preserves transient trade price override for L2/L3 books). The
@@ -4043,6 +4104,7 @@ impl OrderMatchingEngine {
         // Restore core bid/ask to book values after iteration
         // (during trade execution, transient override was used for matching)
         self.sync_book_prices();
+        self.retain_book_crosses();
 
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
@@ -4062,10 +4124,40 @@ impl OrderMatchingEngine {
         self.purge_applied_oto_terminals();
     }
 
+    /// Forgets the crossing of every order no longer resting or no longer crossed by the book:
+    /// a later crossing starts its delay again.
+    fn retain_book_crosses(&mut self) {
+        if self.book_cross_since.is_empty() {
+            return;
+        }
+        let core = &self.core;
+        self.book_cross_since.retain(|client_order_id, _| {
+            core.get_order(*client_order_id).is_some_and(|order| {
+                order
+                    .limit_price
+                    .is_some_and(|price| core.is_limit_matched(order.order_side, price))
+            })
+        });
+    }
+
+    /// Whether a resting maker order a book update (not a trade) crossed fills now under the
+    /// configured `BookCrossFillPolicy`, recording when a delayed crossing began.
+    fn book_cross_fill_due(&mut self, client_order_id: ClientOrderId) -> bool {
+        match self.config.book_cross_fill_policy {
+            BookCrossFillPolicy::Immediate => true,
+            BookCrossFillPolicy::Never => false,
+            BookCrossFillPolicy::Delayed => {
+                let now = self.clock.borrow().timestamp_ns();
+                let since = *self.book_cross_since.entry(client_order_id).or_insert(now);
+                now.as_u64().saturating_sub(since.as_u64()) >= self.config.book_cross_fill_delay_ns
+            }
+        }
+    }
+
     fn process_match_actions(
         &mut self,
         actions: Vec<MatchAction>,
-        match_mode: OrderMatchMode,
+        match_mode: OrderMatchMode<'_>,
     ) -> bool {
         let mut matched_order = false;
 
@@ -4081,7 +4173,23 @@ impl OrderMatchingEngine {
             };
 
             match action {
-                MatchAction::FillLimit(id) => self.fill_resting_limit_order(id),
+                MatchAction::FillLimit(id) => {
+                    let before = self.trade_consumption;
+                    self.fill_resting_limit_order(id);
+
+                    if let OrderMatchMode::TradeOnly {
+                        trade,
+                        submitted_by,
+                    } = match_mode
+                        && self.trade_consumption > before
+                    {
+                        log::debug!(
+                            "Trade allocation: {trade}, order={id}, submitted_by={submitted_by:?}, raw_consumption={before}->{}, raw_queue_excess={:?}",
+                            self.trade_consumption,
+                            self.queue_excess.get(&id),
+                        );
+                    }
+                }
                 MatchAction::TriggerStop(id) => self.trigger_stop_order(id),
             }
 
@@ -4221,13 +4329,17 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn process_trade_queue(&mut self, aggressor_side: AggressorSide) {
+    fn process_trade_queue(
+        &mut self,
+        aggressor_side: AggressorSide,
+        submitted_by: Option<UnixNanos>,
+    ) {
         let (Some(size), Some(price)) = (self.last_trade_size, self.core.last) else {
             return;
         };
 
         self.resolve_pending_on_trade(price.raw());
-        self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side);
+        self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side, submitted_by);
     }
 
     fn fill_resting_limit_order(&mut self, client_order_id: ClientOrderId) {
@@ -4244,7 +4356,11 @@ impl OrderMatchingEngine {
         self.fill_limit_order(client_order_id);
     }
 
-    fn should_process_match_action(&self, action: MatchAction, match_mode: OrderMatchMode) -> bool {
+    fn should_process_match_action(
+        &self,
+        action: MatchAction,
+        match_mode: OrderMatchMode<'_>,
+    ) -> bool {
         let client_order_id = match action {
             MatchAction::FillLimit(id) | MatchAction::TriggerStop(id) => id,
         };
@@ -4255,6 +4371,35 @@ impl OrderMatchingEngine {
 
         match match_mode {
             OrderMatchMode::All => true,
+            OrderMatchMode::TradeOnly {
+                trade,
+                submitted_by,
+            } => match action {
+                MatchAction::TriggerStop(_) => true,
+                MatchAction::FillLimit(id) => {
+                    let Some(order) = self.core.get_order(id) else {
+                        return false;
+                    };
+                    let Some(limit) = order.limit_price else {
+                        return false;
+                    };
+                    let reaches = match order.order_side {
+                        OrderSide::Buy => {
+                            trade.aggressor_side != AggressorSide::Buy && trade.price <= limit
+                        }
+                        OrderSide::Sell => {
+                            trade.aggressor_side != AggressorSide::Sell && trade.price >= limit
+                        }
+                    };
+                    reaches
+                        && submitted_by.is_none_or(|cutoff| {
+                            self.cache
+                                .borrow()
+                                .order(&id)
+                                .is_some_and(|o| !submitted_after(&o, cutoff))
+                        })
+                }
+            },
             OrderMatchMode::StopTriggers(trigger_type) => match action {
                 MatchAction::TriggerStop(client_order_id) => self
                     .core
@@ -4410,7 +4555,14 @@ impl OrderMatchingEngine {
                 {
                     let fills_at_trade_price = fills.iter().any(|(px, _)| *px == trade_price);
 
-                    if (self.book_type == BookType::L1_MBP || !fills_at_trade_price)
+                    // A suppressed depth cross cannot replenish the current trade's
+                    // budget, even when the crossed level is at the trade price.
+                    let trade_only_maker = self.trade_only_depth()
+                        && order.liquidity_side() == Some(LiquiditySide::Maker);
+
+                    if (self.book_type == BookType::L1_MBP
+                        || trade_only_maker
+                        || !fills_at_trade_price)
                         && self.core.is_limit_matched(order.order_side(), order_price)
                     {
                         // Fill model check for MAKER at limit is already handled in fill_limit_order,
@@ -4452,7 +4604,7 @@ impl OrderMatchingEngine {
                             return vec![(fill_price, fill_qty)];
                         }
 
-                        if self.book_type == BookType::L1_MBP {
+                        if self.book_type == BookType::L1_MBP || trade_only_maker {
                             return Vec::new();
                         }
                     }
@@ -4893,6 +5045,17 @@ impl OrderMatchingEngine {
                 order.filled_qty(),
                 order.leaves_qty(),
             );
+            return;
+        }
+
+        // A book update (not a trade) crossed a resting maker order: the configured policy decides
+        // whether the crossing quote trades against it now
+        if self.last_trade_size.is_none()
+            && order
+                .liquidity_side()
+                .is_some_and(|liquidity_side| liquidity_side == LiquiditySide::Maker)
+            && !self.book_cross_fill_due(order.client_order_id())
+        {
             return;
         }
 
@@ -5370,6 +5533,7 @@ impl OrderMatchingEngine {
         from_synthetic: bool,
     ) -> anyhow::Result<Option<usize>> {
         let mut reduce_only_remaining = self.reduce_only_remaining(order, position)?;
+        let preserve_limit_quantity = self.preserves_reduce_only_limit_quantity(order);
         let required_qty = reduce_only_remaining.map_or(order.leaves_qty(), |remaining| {
             order.leaves_qty().min(remaining)
         });
@@ -5507,7 +5671,7 @@ impl OrderMatchingEngine {
             let reduce_only_exhausts_position =
                 reduce_only_remaining.is_some_and(|remaining| capped_fill_qty >= remaining);
 
-            if reduce_only_exhausts_position {
+            if reduce_only_exhausts_position && !preserve_limit_quantity {
                 let mut reduce_only_target = reduce_only_filled
                     .unwrap_or(initial_total_filled)
                     .checked_add(capped_fill_qty)
@@ -5546,6 +5710,20 @@ impl OrderMatchingEngine {
             }
 
             if reduce_only_exhausts_position {
+                if preserve_limit_quantity && total_filled < order.quantity() {
+                    let current =
+                        self.order_snapshot(order.client_order_id())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Missing reduce-only order {} after fill",
+                                    order.client_order_id()
+                                )
+                            })?;
+
+                    if !current.is_closed() {
+                        self.cancel_order(&current, None);
+                    }
+                }
                 self.purge_cached_filled_qty_if_closed(order.client_order_id());
                 return Ok(None);
             }
@@ -6327,6 +6505,18 @@ impl OrderMatchingEngine {
         order_ids
     }
 
+    // Standalone explicit limit orders keep their submitted or explicitly amended size.
+    // Linked contingent orders retain the existing resizing policy.
+    fn preserves_reduce_only_limit_quantity(&self, order: &OrderAny) -> bool {
+        self.config.preserve_reduce_only_limit_quantity
+            && order.is_reduce_only()
+            && order.order_type() == OrderType::Limit
+            && !order.is_quote_quantity()
+            && order.parent_order_id().is_none()
+            && order.contingency_type().is_none()
+            && order.linked_order_ids().is_none_or(|ids| ids.is_empty())
+    }
+
     fn sync_reduce_only_orders(
         &mut self,
         filled_order: &OrderAny,
@@ -6367,6 +6557,10 @@ impl OrderMatchingEngine {
             let remaining = self.position_quantity_remaining(&order, position.as_ref())?;
             if remaining.is_zero() {
                 self.cancel_reduce_only_order(&order, filled_order.client_order_id())?;
+                continue;
+            }
+
+            if self.preserves_reduce_only_limit_quantity(&order) {
                 continue;
             }
 
@@ -8489,9 +8683,26 @@ enum ModifyOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OrderMatchMode {
+enum OrderMatchMode<'a> {
     All,
+    TradeOnly {
+        trade: &'a TradeTick,
+        submitted_by: Option<UnixNanos>,
+    },
     StopTriggers(TriggerType),
+}
+
+impl OrderMatchMode<'_> {
+    fn submitted_by(self) -> Option<UnixNanos> {
+        match self {
+            Self::TradeOnly { submitted_by, .. } => submitted_by,
+            _ => None,
+        }
+    }
+}
+
+fn submitted_after(order: &OrderAny, cutoff: UnixNanos) -> bool {
+    order.ts_submitted().unwrap_or_else(|| order.ts_init()) > cutoff
 }
 
 #[derive(Debug)]

@@ -40,7 +40,7 @@ use nautilus_execution::{
     matching::RestingOrder,
     matching_engine::{
         OrderMatchingEngine,
-        config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+        config::{BookCrossFillPolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -67,7 +67,7 @@ use nautilus_model::{
         AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
         PositionEvent,
     },
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, TradeId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
@@ -135,6 +135,20 @@ impl PartialOrd for InflightCommand {
     }
 }
 
+/// Execution treatment of a recorded public trade on a trade-only depth venue.
+/// Strategy callbacks always receive the original market data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TradeReplay {
+    /// Duplicate print with no new execution liquidity.
+    Duplicate,
+    /// No independent evidence of execution time.
+    AsRecorded,
+    /// Only orders submitted by this time could have participated in the trade.
+    SubmittedBy(UnixNanos),
+}
+
+type TradeFilter = Box<dyn FnMut(&TradeTick) -> anyhow::Result<TradeReplay>>;
+
 /// Simulated exchange venue for realistic trading execution during backtesting.
 ///
 /// The `SimulatedExchange` provides a simulation of a trading venue,
@@ -165,6 +179,7 @@ pub struct SimulatedExchange {
     pub base_currency: Option<Currency>,
     starting_balances: Vec<Money>,
     book_type: BookType,
+    trade_filter: Option<TradeFilter>,
     default_leverage: Decimal,
     exec_client: Option<Rc<dyn ExecutionClient>>,
     event_handler: Option<Rc<dyn Fn(OrderEventAny)>>,
@@ -204,12 +219,15 @@ pub struct SimulatedExchange {
     use_position_ids: bool,
     use_random_ids: bool,
     use_reduce_only: bool,
+    preserve_reduce_only_limit_quantity: bool,
     use_message_queue: bool,
     use_market_order_acks: bool,
     allow_cash_borrowing: bool,
     frozen_account: bool,
     queue_position: bool,
     order_priority_reset_policy: OrderPriorityResetPolicy,
+    book_cross_fill_policy: BookCrossFillPolicy,
+    book_cross_fill_delay_ns: u64,
     oto_full_trigger: bool,
     defer_option_settlement: bool,
     price_protection_points: u32,
@@ -263,6 +281,7 @@ impl SimulatedExchange {
             base_currency: config.base_currency,
             starting_balances: config.starting_balances,
             book_type: config.book_type,
+            trade_filter: None,
             default_leverage,
             exec_client: None,
             event_handler: None,
@@ -298,12 +317,15 @@ impl SimulatedExchange {
             use_position_ids: config.use_position_ids,
             use_random_ids: config.use_random_ids,
             use_reduce_only: config.use_reduce_only,
+            preserve_reduce_only_limit_quantity: config.preserve_reduce_only_limit_quantity,
             use_message_queue: config.use_message_queue,
             use_market_order_acks: config.use_market_order_acks,
             allow_cash_borrowing: config.allow_cash_borrowing,
             frozen_account: config.frozen_account,
             queue_position: config.queue_position,
             order_priority_reset_policy: config.order_priority_reset_policy,
+            book_cross_fill_policy: config.book_cross_fill_policy,
+            book_cross_fill_delay_ns: config.book_cross_fill_delay_ns,
             oto_full_trigger: config.oto_full_trigger,
             defer_option_settlement: config.defer_option_settlement,
             price_protection_points: config.price_protection_points,
@@ -342,6 +364,35 @@ impl SimulatedExchange {
             log::info!("Setting fill model for {}", matching_engine.venue);
         }
         self.fill_model = fill_model;
+    }
+
+    /// Sets the trade IDs whose prints do not consume book liquidity for the given instrument.
+    ///
+    /// See [`OrderMatchingEngine::set_unconsumed_trade_ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument has no matching engine.
+    pub fn set_unconsumed_trade_ids(
+        &mut self,
+        instrument_id: InstrumentId,
+        trade_ids: AHashSet<TradeId>,
+    ) -> anyhow::Result<()> {
+        let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) else {
+            anyhow::bail!("No matching engine for {instrument_id}");
+        };
+        matching_engine.set_unconsumed_trade_ids(trade_ids);
+        Ok(())
+    }
+
+    pub(crate) fn set_trade_filter(&mut self, filter: TradeFilter) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.book_type == BookType::L2_MBP
+                && self.book_cross_fill_policy == BookCrossFillPolicy::Never,
+            "Trade replay filters require a trade-only L2 venue",
+        );
+        self.trade_filter = Some(filter);
+        Ok(())
     }
 
     /// Sets the latency model for the exchange.
@@ -524,9 +575,12 @@ impl SimulatedExchange {
             .use_position_ids(self.use_position_ids)
             .use_random_ids(self.use_random_ids)
             .use_reduce_only(self.use_reduce_only)
+            .preserve_reduce_only_limit_quantity(self.preserve_reduce_only_limit_quantity)
             .use_market_order_acks(self.use_market_order_acks)
             .queue_position(self.queue_position)
             .order_priority_reset_policy(self.order_priority_reset_policy)
+            .book_cross_fill_policy(self.book_cross_fill_policy)
+            .book_cross_fill_delay_ns(self.book_cross_fill_delay_ns)
             .oto_full_trigger(self.oto_full_trigger)
             .defer_option_settlement(self.defer_option_settlement)
             .maybe_price_protection_points(price_protection)
@@ -1145,9 +1199,18 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
+        let submitted_by = if let Some(filter) = &mut self.trade_filter {
+            match filter(trade)? {
+                TradeReplay::Duplicate => return Ok(()),
+                TradeReplay::AsRecorded => None,
+                TradeReplay::SubmittedBy(cutoff) => Some(cutoff),
+            }
+        } else {
+            None
+        };
         self.pre_process_modules(|| Data::from(*trade))?;
         self.dispatch_market_data(trade.instrument_id, |matching_engine| {
-            matching_engine.process_trade_tick(trade);
+            matching_engine.process_trade_tick_with_cutoff(trade, submitted_by);
             Ok(())
         })
     }
@@ -1871,6 +1934,8 @@ impl SimulatedExchange {
     /// Returns an error if a module or fill model cannot reset, or if an instrument cannot be
     /// restored.
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.trade_filter = None;
+
         if !self.account_at_starting_balances() {
             self.generate_fresh_account_state();
         }
