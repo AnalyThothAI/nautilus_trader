@@ -90,11 +90,14 @@ use ustr::Ustr;
 use super::proxy::{ProxyTarget, WsTarget, tunnel_via_proxy};
 use super::{
     auth::{AuthState, AuthTracker},
-    config::{InitialConnectRetryPolicy, TransportBackend, WebSocketConfig},
+    config::{
+        FastestConnectionPolicy, InitialConnectRetryPolicy, TransportBackend, WebSocketConfig,
+    },
     consts::{
         CONNECTION_STATE_CHECK_INTERVAL_MS, GRACEFUL_SHUTDOWN_DELAY_MS,
         GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
     },
+    fastest::connect_fastest,
     frame::FrameStream,
     types::{
         CloseHandler, EpochMessageHandler, EpochPingHandler, HeaderProvider, MessageHandler,
@@ -188,6 +191,7 @@ pub struct WebSocketClientInner {
     reconnect_buffer_waits_for_auth: Arc<AtomicBool>,
     state_sink: Option<SocketStateSink>,
     connection_rate_limit: Option<ConnectionRateLimit>,
+    fastest_connection: Option<FastestConnectionPolicy>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,9 +210,10 @@ impl ConnectionRateLimit {
 }
 
 #[derive(Default)]
-struct InitialConnectOptions {
+struct ConnectOptions {
     retry_policy: Option<InitialConnectRetryPolicy>,
     cancellation_token: Option<CancellationToken>,
+    fastest_connection: Option<FastestConnectionPolicy>,
 }
 
 type HeaderResolver<'a> =
@@ -390,6 +395,7 @@ impl WebSocketClientInner {
             reconnect_buffer_waits_for_auth,
             state_sink,
             connection_rate_limit: None,
+            fastest_connection: None,
         })
     }
 
@@ -414,7 +420,7 @@ impl WebSocketClientInner {
             None,
             None,
             None,
-            InitialConnectOptions::default(),
+            ConnectOptions::default(),
         )
         .await
     }
@@ -431,7 +437,7 @@ impl WebSocketClientInner {
         header_provider: Option<HeaderProvider>,
         state_sink: Option<SocketStateSink>,
         connection_rate_limit: Option<ConnectionRateLimit>,
-        initial_connect_options: InitialConnectOptions,
+        connect_options: ConnectOptions,
     ) -> Result<Self, TransportError> {
         install_cryptographic_provider();
 
@@ -472,26 +478,31 @@ impl WebSocketClientInner {
             TransportError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
         })?;
 
-        let cancellation_token = initial_connect_options
-            .cancellation_token
-            .unwrap_or_default();
-        let retry_policy = initial_connect_options.retry_policy;
+        let cancellation_token = connect_options.cancellation_token.unwrap_or_default();
+        let retry_policy = connect_options.retry_policy;
+        let fastest_connection = connect_options.fastest_connection;
         let max_attempts = retry_policy
             .as_ref()
             .map_or(1, |policy| policy.max_attempts.get());
         let retry_manager = RetryManager::new(initial_connect_retry_config(retry_policy.as_ref())?);
         let attempt = AtomicU32::new(0);
         let operation = || {
-            attempt.fetch_add(1, Ordering::Relaxed);
+            let is_first = attempt.fetch_add(1, Ordering::Relaxed) == 0;
+            let fastest = fastest_for_attempt(fastest_connection, is_first);
 
-            async {
-                await_initial_connect_attempt(&cancellation_token, async {
-                    if let Some(rate_limit) = &connection_rate_limit {
+            // Shadow the captures so that the future moves only the per-attempt policy
+            let (cancellation_token, connection_rate_limit) =
+                (&cancellation_token, &connection_rate_limit);
+            let (config, frame_activity) = (&config, &frame_activity);
+            let header_provider = &header_provider;
+
+            async move {
+                await_initial_connect_attempt(cancellation_token, async {
+                    if let Some(rate_limit) = connection_rate_limit {
                         rate_limit.acquire().await?;
                     }
 
                     let resolver = header_provider.as_ref().map(|provider| {
-                        let cancellation_token = &cancellation_token;
                         move || -> Result<Vec<(String, SecretString)>, ConnectAttemptError> {
                             if cancellation_token.is_cancelled() {
                                 return Err(ConnectAttemptError::Aborted);
@@ -506,15 +517,17 @@ impl WebSocketClientInner {
                     });
 
                     // Bound only the dial: the connection rate-limit wait has its own venue timing
-                    Self::connect_with_config(
-                        &config,
-                        config.headers.clone(),
-                        frame_activity.clone(),
+                    Self::establish(
+                        config,
+                        &config.headers,
+                        frame_activity.as_ref(),
                         connect_timeout,
                         "connection",
                         resolver
                             .as_ref()
                             .map(|resolver| resolver as &HeaderResolver<'_>),
+                        fastest,
+                        connection_rate_limit.as_ref(),
                     )
                     .await
                     .map_err(ConnectAttemptError::into_initial_connect_error)
@@ -641,6 +654,7 @@ impl WebSocketClientInner {
             reconnect_buffer_waits_for_auth,
             state_sink,
             connection_rate_limit,
+            fastest_connection,
         })
     }
 
@@ -686,6 +700,45 @@ impl WebSocketClientInner {
         )
         .await
         .map_err(ConnectAttemptError::into_transport_error)
+    }
+
+    /// Opens one connection, or keeps the fastest of several when a policy is given.
+    ///
+    /// The caller holds the permit of one connection. Each further candidate waits for its own
+    /// before it dials, so the connections reach the venue at the rate that the limiter allows.
+    #[expect(clippy::too_many_arguments, reason = "each dial preserves the handshake and rate limits")]
+    async fn establish(
+        config: &WebSocketConfig,
+        headers: &[(String, String)],
+        frame_activity: Option<&Arc<AtomicBool>>,
+        timeout: Duration,
+        operation: &str,
+        resolver: Option<&HeaderResolver<'_>>,
+        fastest: Option<FastestConnectionPolicy>,
+        rate_limit: Option<&ConnectionRateLimit>,
+    ) -> Result<(MessageWriter, MessageReader), ConnectAttemptError> {
+        let dial = |candidate: usize| async move {
+            if candidate > 0
+                && let Some(rate_limit) = rate_limit
+            {
+                rate_limit.acquire().await?;
+            }
+
+            Self::connect_with_config(
+                config,
+                headers.to_vec(),
+                frame_activity.cloned(),
+                timeout,
+                operation,
+                resolver,
+            )
+            .await
+        };
+
+        match fastest {
+            Some(policy) => Box::pin(connect_fastest(&policy, dial)).await,
+            None => dial(0).await,
+        }
     }
 
     async fn connect_with_config(
@@ -1254,6 +1307,14 @@ fn duration_to_millis(field: &str, duration: Duration) -> Result<u64, TransportE
     })
 }
 
+/// Returns the policy when this attempt may compare connections and the policy asks for several.
+fn fastest_for_attempt(
+    policy: Option<FastestConnectionPolicy>,
+    may_compare: bool,
+) -> Option<FastestConnectionPolicy> {
+    policy.filter(|policy| may_compare && policy.candidates.get() > 1)
+}
+
 async fn await_initial_connect_attempt<F, T>(
     cancellation_token: &CancellationToken,
     attempt: F,
@@ -1629,6 +1690,12 @@ impl WebSocketClientInner {
             return Ok(ReconnectOutcome::Aborted);
         }
 
+        // The controller counts this attempt before it starts. A retry or a flapping connection
+        // opens one connection, which keeps it to the attempt rate that the throttle allows.
+        let may_compare =
+            self.reconnect_attempt_count <= 1 && !self.reconnect_throttle.is_tripped();
+        let fastest = fastest_for_attempt(self.fastest_connection, may_compare);
+
         if let Some(rate_limit) = &self.connection_rate_limit {
             rate_limit.acquire().await?;
         }
@@ -1656,15 +1723,17 @@ impl WebSocketClientInner {
         });
 
         // Keep the replacement reader available during the writer swap
-        let (new_writer, reader) = match Self::connect_with_config(
+        let (new_writer, reader) = match Self::establish(
             &self.config,
-            self.reconnect_headers.snapshot(),
-            frame_activity.clone(),
+            &self.reconnect_headers.snapshot(),
+            frame_activity.as_ref(),
             self.connect_timeout,
             "reconnection",
             resolver
                 .as_ref()
                 .map(|resolver| resolver as &HeaderResolver<'_>),
+            fastest,
+            self.connection_rate_limit.as_ref(),
         )
         .await
         {
@@ -3159,6 +3228,7 @@ impl WebSocketClient {
         #[builder(default)] connection_rate_keys: Arc<[Ustr]>,
         initial_connect_retry_policy: Option<InitialConnectRetryPolicy>,
         cancellation_token: Option<CancellationToken>,
+        fastest_connection: Option<FastestConnectionPolicy>,
     ) -> Result<Self, TransportError> {
         let rate_limiter = Self::resolve_rate_limiter(default_quota, keyed_quotas, rate_limiter)?;
         let connection_rate_limit =
@@ -3172,9 +3242,10 @@ impl WebSocketClient {
             rate_limiter,
             state_sink,
             connection_rate_limit,
-            InitialConnectOptions {
+            ConnectOptions {
                 retry_policy: initial_connect_retry_policy,
                 cancellation_token,
+                fastest_connection,
             },
         )
         .await
@@ -3226,6 +3297,7 @@ impl WebSocketClient {
         #[builder(default)] connection_rate_keys: Arc<[Ustr]>,
         initial_connect_retry_policy: Option<InitialConnectRetryPolicy>,
         cancellation_token: Option<CancellationToken>,
+        fastest_connection: Option<FastestConnectionPolicy>,
     ) -> Result<Self, TransportError> {
         let ping_handler = match (ping_handler, epoch_ping_handler) {
             (Some(_), Some(_)) => {
@@ -3251,9 +3323,10 @@ impl WebSocketClient {
             rate_limiter,
             state_sink,
             connection_rate_limit,
-            InitialConnectOptions {
+            ConnectOptions {
                 retry_policy: initial_connect_retry_policy,
                 cancellation_token,
+                fastest_connection,
             },
         )
         .await
@@ -3319,7 +3392,7 @@ impl WebSocketClient {
         rate_limiter: Arc<RateLimiter<Ustr, MonotonicClock>>,
         state_sink: Option<SocketStateSink>,
         connection_rate_limit: Option<ConnectionRateLimit>,
-        initial_connect_options: InitialConnectOptions,
+        connect_options: ConnectOptions,
     ) -> Result<Self, TransportError> {
         log::debug!("Connecting");
         let inner = WebSocketClientInner::connect_url_with_handler(
@@ -3330,7 +3403,7 @@ impl WebSocketClient {
             header_provider,
             state_sink,
             connection_rate_limit,
-            initial_connect_options,
+            connect_options,
         )
         .await?;
 
@@ -4199,7 +4272,7 @@ mod tests {
     #[cfg(feature = "transport-sockudo")]
     use super::SockudoTarget;
     use super::{
-        ConnectAttemptError, InboundConfig, IncomingHandler, InitialConnectOptions,
+        ConnectAttemptError, InboundConfig, IncomingHandler, ConnectOptions,
         tungstenite_request, wait_backoff,
     };
     use crate::{
@@ -5922,7 +5995,7 @@ mod tests {
             Some(provider),
             None,
             None,
-            InitialConnectOptions::default(),
+            ConnectOptions::default(),
         ));
         tokio::time::timeout(Duration::from_secs(3), connect_seen_rx.recv())
             .await
@@ -6301,6 +6374,7 @@ mod tests {
 #[cfg(not(all(feature = "simulation", madsim)))] // These tests drive real localhost sockets
 mod rust_tests {
     use std::{
+        num::NonZeroUsize,
         pin::Pin,
         sync::{
             Arc, OnceLock,
@@ -7020,7 +7094,7 @@ mod rust_tests {
             None,
             None,
             Some(rate_limit),
-            InitialConnectOptions::default(),
+            ConnectOptions::default(),
         );
         tokio::pin!(initial);
         assert!(futures_util::poll!(&mut initial).is_pending());
@@ -7075,9 +7149,10 @@ mod rust_tests {
             None,
             None,
             Some(rate_limit),
-            InitialConnectOptions {
+            ConnectOptions {
                 retry_policy: None,
                 cancellation_token: Some(token.clone()),
+                ..Default::default()
             },
         );
 
@@ -7579,7 +7654,7 @@ mod rust_tests {
             None,
             None,
             None,
-            InitialConnectOptions::default(),
+            ConnectOptions::default(),
         )
         .await
         .unwrap();
@@ -7600,6 +7675,62 @@ mod rust_tests {
             .expect("epoch handler channel closed");
         assert_eq!(epoch, 1);
         assert_eq!(message, WsMessage::Text("replacement".into()));
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::first_attempt(1, 1, 3)]
+    #[case::retry(2, 2, 1)]
+    #[case::two_stable_connections_in_two_minutes(1, 2, 3)]
+    #[case::three_stable_connections_in_two_minutes(1, 3, 1)]
+    #[tokio::test]
+    async fn test_reconnect_compares_connections_unless_retrying_or_flapping(
+        #[case] cycle_attempts: u32,
+        #[case] recent_attempts: usize,
+        #[case] expected_connections: usize,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let server_accepted = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                server_accepted.fetch_add(1, Ordering::Relaxed);
+
+                tokio::spawn(async move {
+                    let mut websocket = accept_async(stream).await.unwrap();
+                    while let Some(Ok(_)) = websocket.next().await {}
+                });
+            }
+        });
+
+        let (handler, _rx) = channel_message_handler();
+        let mut inner =
+            WebSocketClientInner::connect_url(reconnect_test_config(port), Some(handler), None)
+                .await
+                .unwrap();
+        assert_eq!(accepted.swap(0, Ordering::Relaxed), 1);
+
+        inner.fastest_connection = Some(FastestConnectionPolicy {
+            candidates: NonZeroUsize::new(3).unwrap(),
+            pings: NonZeroUsize::MIN,
+            ping_interval: None,
+            timeout: Duration::from_secs(1),
+        });
+        inner.reconnect_attempt_count = cycle_attempts;
+        for _ in 0..recent_attempts {
+            inner.reconnect_throttle.record_attempt();
+        }
+        inner
+            .connection_mode
+            .store(ConnectionMode::Reconnect.as_u8(), Ordering::SeqCst);
+
+        let outcome = inner.reconnect_with_outcome().await.unwrap();
+
+        assert_eq!(outcome, ReconnectOutcome::Reconnected);
+        assert_eq!(accepted.load(Ordering::Relaxed), expected_connections);
         server.abort();
     }
 

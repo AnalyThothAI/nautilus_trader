@@ -48,6 +48,13 @@
 //! registered authentication state, and reports the loss before reconnecting; stream mode returns
 //! [`crate::mode::ReconnectRequestOutcome::Unsupported`].
 //!
+//! # Choosing a connection
+//!
+//! An optional [`FastestConnectionPolicy`] opens several connections for the first attempt of the
+//! initial connection and of each reconnect, and keeps the one with the shortest Ping round trip,
+//! or the shortest mean of several paced Pings. Messages read during the measurement are delivered
+//! before those still on the wire.
+//!
 //! # Reconnection and sends
 //!
 //! The writer task serializes sends and is the sole owner of the active sink. Ordinary application
@@ -84,6 +91,7 @@ pub mod proxy;
 pub mod subscription;
 pub mod types;
 
+mod fastest;
 mod frame;
 
 // Re-export main types for convenience
@@ -91,7 +99,9 @@ pub use auth::AuthTracker;
 pub use client::{
     ReconnectHeaders, WebSocketClient, WebSocketClientInner, WebSocketReconnectHandle,
 };
-pub use config::{InitialConnectRetryPolicy, TransportBackend, WebSocketConfig};
+pub use config::{
+    FastestConnectionPolicy, InitialConnectRetryPolicy, TransportBackend, WebSocketConfig,
+};
 pub use consts::{AUTHENTICATION_TIMEOUT_SECS, TEXT_PING, TEXT_PONG};
 pub use subscription::{SubscriptionSnapshot, SubscriptionState, split_topic};
 pub use types::{

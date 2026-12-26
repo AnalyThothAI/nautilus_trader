@@ -28,7 +28,11 @@
 //! seconds resets its attempt count and backoff delay; shorter-lived connections continue the
 //! current cycle.
 
-use std::{fmt::Debug, num::NonZeroU32, time::Duration};
+use std::{
+    fmt::Debug,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 
 use nautilus_core::string::secret::REDACTED;
 use serde::{Deserialize, Serialize};
@@ -446,6 +450,36 @@ pub struct InitialConnectRetryPolicy {
     pub backoff_factor: f64,
     /// Maximum random jitter added to each delay, in milliseconds.
     pub jitter_ms: u64,
+}
+
+/// Opens several connections at once and keeps the one with the shortest ping round trip.
+///
+/// Connections to one endpoint can differ in latency for as long as they live, because a load
+/// balancer may hand each to a different server or path. The round trip of a WebSocket ping shows
+/// the difference before any application message is sent. Ping frames carry no application data.
+///
+/// A server can be farther away, which every ping shows, or answer some requests late, which only
+/// the mean over several pings shows. `ping_interval` selects what is compared.
+///
+/// The policy applies to the first attempt of the initial connection and of each reconnect. A retry
+/// opens one connection, and so does a reconnect once three attempts fall within two minutes, so an
+/// endpoint that refuses or drops connections is not asked for several at a time. Each candidate
+/// waits for its own permit from a connection rate limiter before it dials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastestConnectionPolicy {
+    /// Connections opened at the same time. A value of 1 opens one connection without measuring it.
+    pub candidates: NonZeroUsize,
+    /// Pings sent on each connection. One that leaves a ping unanswered ranks last.
+    pub pings: NonZeroUsize,
+    /// Time from one ping to the next.
+    ///
+    /// With `None` each ping waits for the answer to the one before, and the shortest round trip
+    /// counts. With an interval the pings go out at that pace whether or not the earlier ones are
+    /// answered, and the mean round trip counts.
+    pub ping_interval: Option<Duration>,
+    /// Maximum wait for the other connections after the first one opens. Also the maximum time for
+    /// the pings that follow, which starts with the last ping when `ping_interval` is set.
+    pub timeout: Duration,
 }
 
 #[cfg(test)]

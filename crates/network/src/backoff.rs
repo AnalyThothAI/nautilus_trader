@@ -70,13 +70,17 @@ impl ReconnectThrottle {
     /// [`RECONNECT_MIN_DELAY`] while the rolling window holds at least
     /// [`RECONNECT_MIN_DELAY_ATTEMPTS`] attempts.
     pub(crate) fn gated_delay(&mut self, backoff_delay: Duration) -> Duration {
-        self.prune_expired();
-
-        if self.recent_attempts.len() >= RECONNECT_MIN_DELAY_ATTEMPTS {
+        if self.is_tripped() {
             backoff_delay.max(RECONNECT_MIN_DELAY)
         } else {
             backoff_delay
         }
+    }
+
+    /// Returns whether the rolling window holds at least [`RECONNECT_MIN_DELAY_ATTEMPTS`] attempts.
+    pub(crate) fn is_tripped(&mut self) -> bool {
+        self.prune_expired();
+        self.recent_attempts.len() >= RECONNECT_MIN_DELAY_ATTEMPTS
     }
 
     /// Records a reconnect attempt at the current time.
