@@ -46,6 +46,9 @@ pub use self::{
 /// Parameter indicating that a conditional order should close the whole position at trigger time.
 pub const PARAMS_CLOSE_POSITION: &str = "close_position";
 
+/// Marks a reduce-only IOC limit order for the exact remaining base quantity.
+pub const PARAMS_EXACT_REDUCE_ONLY_IOC: &str = "exact_reduce_only_ioc";
+
 /// Execution report variants for reconciliation.
 #[derive(Clone, Debug)]
 pub enum ExecutionReport {

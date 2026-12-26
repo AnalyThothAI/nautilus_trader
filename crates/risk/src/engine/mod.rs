@@ -28,8 +28,8 @@ use nautilus_common::{
     logging::{CMD, EVT, RECV},
     messages::{
         execution::{
-            BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, SubmitOrder, SubmitOrderList,
-            TradingCommand,
+            BatchModifyOrders, ModifyOrder, PARAMS_CLOSE_POSITION, PARAMS_EXACT_REDUCE_ONLY_IOC,
+            SubmitOrder, SubmitOrderList, TradingCommand,
         },
         system::trading::TradingStateChanged,
     },
@@ -55,7 +55,7 @@ use nautilus_model::{
         OrderDenied, OrderDeniedReason, OrderEventAny, OrderModifyDenied, OrderPriceField,
         OrderUpdated, PositionEvent,
     },
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES},
     types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
@@ -540,17 +540,20 @@ impl RiskEngine {
             );
         }
 
-        let mut full_position_exit_venues = self
-            .config
-            .full_position_exit_venues
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        full_position_exit_venues.sort_unstable();
-        map.insert(
-            "full_position_exit_venues".to_string(),
-            full_position_exit_venues.join(","),
-        );
+        for (key, venues) in [
+            (
+                "full_position_exit_venues",
+                &self.config.full_position_exit_venues,
+            ),
+            (
+                "exact_reduce_only_ioc_venues",
+                &self.config.exact_reduce_only_ioc_venues,
+            ),
+        ] {
+            let mut names = venues.iter().map(ToString::to_string).collect::<Vec<_>>();
+            names.sort_unstable();
+            map.insert(key.to_string(), names.join(","));
+        }
 
         map.insert("debug".to_string(), self.config.debug.to_string());
         map
@@ -651,15 +654,24 @@ impl RiskEngine {
             return; // Denied
         };
 
-        let full_position_exit = self.is_full_position_exit(&command, &instrument, &order);
-        if !self.check_order(&instrument, &order, full_position_exit) {
+        let Some(exit) = self.position_exit(&command, &instrument, &order) else {
+            self.deny_command(
+                TradingCommand::SubmitOrder(command),
+                &OrderDeniedReason::ValidationFailed {
+                    detail: "exact_reduce_only_ioc requires an enabled venue and the full bound position".to_string(),
+                }.to_string(),
+            );
+            return;
+        };
+
+        if !self.check_order(&instrument, &order, exit) {
             return; // Denied
         }
 
         let Some(reservations) = self.check_orders_risk(
             &instrument,
             &[order],
-            full_position_exit,
+            exit,
             RiskCheck::Submit,
             command.client_id,
         ) else {
@@ -669,43 +681,52 @@ impl RiskEngine {
         self.execution_gateway(TradingCommand::SubmitOrder(command), reservations);
     }
 
-    fn is_full_position_exit(
+    fn position_exit(
         &self,
         command: &SubmitOrder,
         instrument: &InstrumentAny,
         order: &OrderAny,
-    ) -> bool {
-        if !self
-            .config
-            .full_position_exit_venues
-            .contains(&instrument.id().venue)
+    ) -> Option<PositionExit> {
+        let Some(params) = &command.params else {
+            return Some(PositionExit::Regular);
+        };
+        let venue = instrument.id().venue;
+        let conditional = params.get_bool(PARAMS_CLOSE_POSITION) == Some(true);
+
+        // An explicit exact close must never fall back to an ordinary reduce-only
+        // submission, even when only its notional is below the minimum.
+        if params.get_bool(PARAMS_EXACT_REDUCE_ONLY_IOC) == Some(true) {
+            if conditional
+                || !self.config.exact_reduce_only_ioc_venues.contains(&venue)
+                || order.order_type() != OrderType::Limit
+                || order.time_in_force() != TimeInForce::Ioc
+                || order.is_post_only()
+                || order.is_quote_quantity()
+                || !matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+                || instrument.is_inverse()
+            {
+                return None;
+            }
+            let (quantity, strategy_id) = self.reducing_position(command, order)?;
+            return (command.strategy_id == strategy_id
+                && order.strategy_id() == strategy_id
+                && order.quantity() == quantity)
+                .then_some(PositionExit::ExactIoc);
+        }
+
+        if conditional
+            && self.config.full_position_exit_venues.contains(&venue)
+            && matches!(
+                order.order_type(),
+                OrderType::StopMarket | OrderType::MarketIfTouched
+            )
+            && order.trigger_price().is_some()
+            && Self::is_full_position_exit_instrument(instrument)
+            && self.reducing_position(command, order).is_some()
         {
-            return false;
+            return Some(PositionExit::Conditional);
         }
-
-        if !Self::has_full_position_exit_intent(command) {
-            return false;
-        }
-
-        if command.instrument_id != order.instrument_id() {
-            return false;
-        }
-
-        if !Self::is_full_position_exit_instrument(instrument)
-            || !Self::is_full_position_exit_order(order)
-        {
-            return false;
-        }
-
-        self.reduces_identified_open_position(command, order)
-    }
-
-    fn has_full_position_exit_intent(command: &SubmitOrder) -> bool {
-        command
-            .params
-            .as_ref()
-            .and_then(|params| params.get_bool(PARAMS_CLOSE_POSITION))
-            .unwrap_or(false)
+        Some(PositionExit::Regular)
     }
 
     fn is_full_position_exit_instrument(instrument: &InstrumentAny) -> bool {
@@ -716,67 +737,33 @@ impl RiskEngine {
         }
     }
 
-    fn is_full_position_exit_order(order: &OrderAny) -> bool {
-        matches!(
-            order.order_type(),
-            OrderType::StopMarket | OrderType::MarketIfTouched
-        ) && order.trigger_price().is_some()
-            && order.is_reduce_only()
-            && order.quantity().is_positive()
-    }
-
     fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
-        order.is_reduce_only()
-            && order.quantity().is_positive()
-            && command.instrument_id == order.instrument_id()
-            && self
-                .identified_open_position(command, order)
-                .is_some_and(|(side, quantity)| {
-                    order.would_reduce_only(side, quantity) && order.quantity() <= quantity
-                })
+        self.reducing_position(command, order)
+            .is_some_and(|(quantity, _)| order.quantity() <= quantity)
     }
 
-    fn reduces_identified_open_position(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
-        self.identified_open_position(command, order)
-            .is_some_and(|(side, quantity)| order.would_reduce_only(side, quantity))
-    }
-
-    fn identified_open_position(
+    fn reducing_position(
         &self,
         command: &SubmitOrder,
         order: &OrderAny,
-    ) -> Option<(PositionSide, Quantity)> {
+    ) -> Option<(Quantity, StrategyId)> {
+        if !order.is_reduce_only()
+            || !order.quantity().is_positive()
+            || command.instrument_id != order.instrument_id()
+        {
+            return None;
+        }
         let position_id = command.position_id?;
         let account_id =
-            self.order_account_id(order, command.client_id, command.instrument_id.venue);
-
-        let position = {
-            let cache = self.cache.borrow();
-            if cache.position_id(&order.client_order_id()).copied() != Some(position_id) {
-                return None;
-            }
-
-            cache
-                .position(&position_id)
-                .filter(|position| account_id == Some(position.account_id))
-                .map(|position| {
-                    (
-                        position.is_open(),
-                        position.instrument_id,
-                        position.side,
-                        position.quantity,
-                    )
-                })
-        };
-        let (is_open, position_instrument_id, position_side, position_quantity) = position?;
-
-        (is_open
-            && position_instrument_id == order.instrument_id()
-            && matches!(
-                (order.order_side(), position_side),
-                (OrderSide::Buy, PositionSide::Short) | (OrderSide::Sell, PositionSide::Long)
-            ))
-        .then_some((position_side, position_quantity))
+            self.order_account_id(order, command.client_id, command.instrument_id.venue)?;
+        let cache = self.cache.borrow();
+        let position = cache.position_for_order_ref(&order.client_order_id())?;
+        (position.id == position_id
+            && position.account_id == account_id
+            && position.is_open()
+            && position.instrument_id == order.instrument_id()
+            && order.would_reduce_only(position.side, position.quantity))
+        .then_some((position.quantity, position.strategy_id))
     }
 
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
@@ -799,6 +786,22 @@ impl RiskEngine {
                 .to_string(),
             );
             return; // Denied
+        }
+
+        if command
+            .params
+            .as_ref()
+            .and_then(|p| p.get_bool(PARAMS_EXACT_REDUCE_ONLY_IOC))
+            == Some(true)
+        {
+            self.deny_order_list(
+                &orders,
+                &OrderDeniedReason::ValidationFailed {
+                    detail: "exact_reduce_only_ioc requires a single order".to_string(),
+                }
+                .to_string(),
+            );
+            return;
         }
 
         // Per-order checks use each order's own instrument; the cumulative
@@ -834,7 +837,7 @@ impl RiskEngine {
                 return; // Denied
             };
 
-            if !self.check_order(instrument, order, false) {
+            if !self.check_order(instrument, order, PositionExit::Regular) {
                 let reason = OrderDeniedReason::OrderListDenied {
                     order_list_id: command.order_list.id,
                 }
@@ -862,7 +865,7 @@ impl RiskEngine {
         let Some(reservations) = self.check_orders_risk(
             &representative,
             &orders,
-            false,
+            PositionExit::Regular,
             RiskCheck::Submit,
             command.client_id,
         ) else {
@@ -1066,7 +1069,7 @@ impl RiskEngine {
             &instrument,
             command.quantity,
             order.is_quote_quantity(),
-            false,
+            PositionExit::Regular,
         );
 
         if let Some(reason) = reason {
@@ -1149,18 +1152,24 @@ impl RiskEngine {
             return false;
         };
 
-        self.check_orders_risk(&instrument, &orders, false, check, client_id)
-            .is_some()
+        self.check_orders_risk(
+            &instrument,
+            &orders,
+            PositionExit::Regular,
+            check,
+            client_id,
+        )
+        .is_some()
     }
 
     fn check_order(
         &self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        full_position_exit: bool,
+        exit: PositionExit,
     ) -> bool {
         if !self.check_order_price(instrument, order)
-            || !self.check_order_quantity(instrument, order, full_position_exit)
+            || !self.check_order_quantity(instrument, order, exit)
         {
             return false; // Denied
         }
@@ -1215,13 +1224,13 @@ impl RiskEngine {
         &self,
         instrument: &InstrumentAny,
         order: &OrderAny,
-        full_position_exit: bool,
+        exit: PositionExit,
     ) -> bool {
         let reason = Self::check_quantity(
             instrument,
             Some(order.quantity()),
             order.is_quote_quantity(),
-            full_position_exit,
+            exit,
         );
 
         if let Some(reason) = reason {
@@ -1236,7 +1245,7 @@ impl RiskEngine {
         &self,
         instrument: &InstrumentAny,
         orders: &[OrderAny],
-        full_position_exit: bool,
+        exit: PositionExit,
         check: RiskCheck<'_>,
         client_id: Option<ClientId>,
     ) -> Option<Vec<Reservation>> {
@@ -1257,7 +1266,7 @@ impl RiskEngine {
                 account_orders,
                 *account_id,
                 client_id,
-                full_position_exit,
+                exit,
                 check,
             )?);
         }
@@ -1359,7 +1368,7 @@ impl RiskEngine {
         orders: &[&OrderAny],
         account_id: Option<AccountId>,
         client_id: Option<ClientId>,
-        full_position_exit: bool,
+        exit: PositionExit,
         check: RiskCheck<'_>,
     ) -> Option<Vec<Reservation>> {
         let max_notional = match self.order_notional_limit(instrument) {
@@ -1441,7 +1450,7 @@ impl RiskEngine {
             account,
             check,
             orders,
-            full_position_exit,
+            exit,
             max_notional,
             allow_borrowing,
             available_long_qty_raw,
@@ -1769,7 +1778,7 @@ impl RiskEngine {
         instrument: &InstrumentAny,
         quantity: Option<Quantity>,
         is_quote_quantity: bool,
-        full_position_exit: bool,
+        exit: PositionExit,
     ) -> Option<OrderDeniedReason> {
         let quantity_val = quantity?;
 
@@ -1782,9 +1791,17 @@ impl RiskEngine {
             });
         }
 
-        // Base-quantity bounds do not apply to quote-denominated or validated whole-position
-        // exits. Applicable quote-quantity notional limits are checked during account risk.
-        if is_quote_quantity || full_position_exit {
+        Self::check_quantity_bounds(instrument, quantity_val, is_quote_quantity, exit)
+    }
+
+    fn check_quantity_bounds(
+        instrument: &InstrumentAny,
+        quantity_val: Quantity,
+        is_quote_quantity: bool,
+        exit: PositionExit,
+    ) -> Option<OrderDeniedReason> {
+        // Quote quantities and conditional placeholders have no applicable base limits
+        if is_quote_quantity || exit == PositionExit::Conditional {
             return None;
         }
 
@@ -1799,7 +1816,8 @@ impl RiskEngine {
         }
 
         // Check minimum quantity
-        if let Some(min_quantity) = instrument.min_quantity()
+        if exit != PositionExit::ExactIoc
+            && let Some(min_quantity) = instrument.min_quantity()
             && quantity_val < min_quantity
         {
             return Some(OrderDeniedReason::QuantityBelowMinimum {
@@ -2024,6 +2042,13 @@ impl Reservation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionExit {
+    Regular,
+    Conditional,
+    ExactIoc,
+}
+
 #[derive(Clone, Copy)]
 enum RiskCheck<'a> {
     Submit,
@@ -2080,7 +2105,7 @@ struct AccountRisk<'a> {
     account: AccountAny,
     check: RiskCheck<'a>,
     orders: &'a [&'a OrderAny],
-    full_position_exit: bool,
+    exit: PositionExit,
     max_notional: Option<Money>,
     allow_borrowing: bool,
     available_long_qty_raw: QuantityRaw,
@@ -2474,43 +2499,14 @@ impl AccountRisk<'_> {
         effective_quantity: Quantity,
         last_px: Price,
     ) -> bool {
-        // Base-quantity bounds (`min_quantity`/`max_quantity`) do not apply to
-        // quote-denominated orders: the client-side conversion uses an estimated
-        // price and may differ from the venue fill, and some venues enforce
-        // distinct per-order-type minimums. The venue is authoritative for
-        // quote-denominated sizing; rely on `min_notional`/`max_notional` below.
-        if !order.is_quote_quantity() && !self.full_position_exit {
-            if let Some(max_quantity) = self.instrument.max_quantity()
-                && effective_quantity > max_quantity
-            {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::QuantityExceedsMaximum {
-                        effective_quantity,
-                        max_quantity,
-                    }
-                    .to_string(),
-                );
-
-                return false; // Denied
-            }
-
-            if let Some(min_quantity) = self.instrument.min_quantity()
-                && effective_quantity < min_quantity
-            {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::QuantityBelowMinimum {
-                        effective_quantity,
-                        min_quantity,
-                    }
-                    .to_string(),
-                );
-
-                return false; // Denied
-            }
+        if let Some(reason) = RiskEngine::check_quantity_bounds(
+            self.instrument,
+            effective_quantity,
+            order.is_quote_quantity(),
+            self.exit,
+        ) {
+            self.check.reject(self.engine, order, &reason.to_string());
+            return false;
         }
 
         // Limits apply to exposure, so a negative price must not reduce the notional
@@ -2539,7 +2535,7 @@ impl AccountRisk<'_> {
         }
 
         // Check MAX notional per order limit
-        if !self.full_position_exit
+        if self.exit != PositionExit::Conditional
             && let Some(max_notional_value) = self.max_notional
             && notional > max_notional_value
         {
@@ -2559,7 +2555,7 @@ impl AccountRisk<'_> {
         // Whole-position and reduce-only orders may close residual positions below the
         // venue minimum
         if !order.is_reduce_only()
-            && !self.full_position_exit
+            && self.exit != PositionExit::Conditional
             && let Some(min_notional) = self.instrument.min_notional()
             && notional.currency == min_notional.currency
             && notional < min_notional
@@ -2578,7 +2574,7 @@ impl AccountRisk<'_> {
         }
 
         // Check MAX notional instrument limit
-        if !self.full_position_exit
+        if self.exit != PositionExit::Conditional
             && let Some(max_notional) = self.instrument.max_notional()
             && notional.currency == max_notional.currency
             && notional > max_notional
@@ -2883,7 +2879,7 @@ impl AccountRisk<'_> {
             OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.available_long_qty_raw),
         };
 
-        let reducing = self.full_position_exit
+        let reducing = self.exit == PositionExit::Conditional
             || (order.is_reduce_only()
                 && (matches!(self.account, AccountAny::Margin(_)) || order.is_sell()))
             || *cumulative + quantity.raw() <= available;
