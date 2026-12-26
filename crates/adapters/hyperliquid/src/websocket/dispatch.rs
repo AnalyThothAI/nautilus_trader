@@ -85,7 +85,7 @@ use nautilus_common::cache::fifo::FifoCache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
-    enums::{OrderStatus, OrderType},
+    enums::{OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderRejected,
         OrderTriggered, OrderUpdated,
@@ -1791,7 +1791,7 @@ fn handle_canceled(
     // Keep a reduction that precedes its POST on the submission. The reply
     // supplies totalSz, then the usual pending-cancel path waits for real fills.
     if context.is_reduce_only
-        && context.time_in_force == nautilus_model::enums::TimeInForce::Ioc
+        && context.time_in_force == TimeInForce::Ioc
         && state.defer_submission_terminal(client_order_id, report, || {})
     {
         return DispatchOutcome::Skip;

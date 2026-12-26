@@ -21761,13 +21761,16 @@ async fn test_partly_filled_resting_order_stays_open_after_its_answer() {
 }
 
 #[rstest]
-#[case::position_closed("0.0", OrderStatus::Filled, IOC_FILLED)]
-#[case::remainder_canceled("0.00003", OrderStatus::Canceled, "0.0001")]
+#[case::position_closed("0.0", OrderStatus::Filled, IOC_FILLED, IOC_FILLED, false)]
+#[case::remainder_canceled("0.00003", OrderStatus::Canceled, "0.0001", IOC_FILLED, false)]
+#[case::terminal_before_partial_close("0.00001", OrderStatus::Canceled, "0.0001", "0.00003", true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
     #[case] remaining: &str,
     #[case] expected_status: OrderStatus,
     #[case] expected_qty: &str,
+    #[case] filled: &str,
+    #[case] terminal_first: bool,
 ) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -21781,16 +21784,38 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
 
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
 
-    for frame in [
-        ioc_fill_frame(&order, ts_ms),
-        ioc_rows_frame(&order, remaining, ts_ms),
-    ] {
+    // Ten lots submitted, only four available to close. A terminal
+    // before a three-lot fill must leave one short lot and one fee.
+    let mut trade = ioc_fill(&order, ts_ms);
+    trade["sz"] = json!(filled);
+    let rows = ioc_rows_frame(&order, remaining, ts_ms);
+    let mut position = if terminal_first {
+        trade["startPosition"] = json!("-0.00004");
+        let mut entry = held_bracket_fill("O-SHORT", OrderSide::Sell);
+        entry.last_qty = Quantity::from("0.00004");
+        let cache = cache.borrow();
+        let instrument = cache.instrument(&order.instrument_id()).unwrap();
+        Some(Position::new(instrument, entry))
+    } else {
+        None
+    };
+    let fills = json!({"channel": "user", "data": {"fills": [trade]}});
+    let frames = if terminal_first {
+        [rows, fills]
+    } else {
+        [fills, rows]
+    };
+
+    for frame in frames {
         state.stream_frames.send(frame).unwrap();
     }
 
     for event in
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await
     {
+        if let (Some(position), OrderEventAny::Filled(fill)) = (&mut position, &event) {
+            position.apply(fill);
+        }
         order.apply(event).unwrap();
     }
     assert_eq!(order.status(), OrderStatus::PartiallyFilled);
@@ -21800,7 +21825,7 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
     answer["order"]["orderType"] = json!("Limit");
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await = Some(json!({"status": "order", "order": answer}));
-    *state.user_fills_response.lock().await = Some(json!([ioc_fill(&order, ts_ms)]));
+    *state.user_fills_response.lock().await = Some(json!([trade]));
     client
         .query_order(make_query_order_cmd(
             order.client_order_id(),
@@ -21831,7 +21856,15 @@ async fn test_reduce_only_ioc_past_the_position_closes_from_a_query(
 
     assert_eq!(order.status(), expected_status);
     assert_eq!(order.quantity(), Quantity::from(expected_qty));
-    assert_eq!(order.filled_qty(), Quantity::from(IOC_FILLED));
+    assert_eq!(order.filled_qty(), Quantity::from(filled));
+    if let Some(position) = position {
+        assert_eq!(position.quantity, Quantity::from("0.00001"));
+        assert_eq!(position.side, PositionSide::Short);
+        assert_eq!(
+            order.commissions().get(&Currency::USDC()),
+            Some(&Money::from("0.01 USDC"))
+        );
+    }
 
     client.disconnect().await.unwrap();
 }

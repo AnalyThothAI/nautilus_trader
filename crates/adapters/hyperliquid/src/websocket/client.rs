@@ -3872,7 +3872,7 @@ pub(crate) mod tests {
             let publication_observer = observer.clone();
             race_command_with_publication(
                 Arc::clone(&ws_client.cmd_tx),
-                ws_client.connect(),
+                Box::pin(ws_client.connect()),
                 move || {
                     assert!(!publication_observer.is_active());
                     command
